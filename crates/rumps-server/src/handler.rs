@@ -90,6 +90,30 @@ pub(crate) async fn get(
     }))
 }
 
+pub(crate) async fn set(
+    ctx: &impl Context,
+    name: &Name,
+    key: wire::Key,
+    val: wire::Value,
+) -> Result<response::Response> {
+    let key = Key::from(key);
+    ctx.set(name, &key, Value::from(val)).await?;
+    Ok(response::Response::Ok(response::Ok {}))
+}
+
+pub(crate) async fn increment(
+    ctx: &impl Context,
+    name: &Name,
+    key: wire::Key,
+    amt: wire::Increment,
+) -> Result<response::Response> {
+    let key = Key::from(key);
+    let val = ctx.increment(name, &key, Increment::from(amt)).await?;
+    Ok(response::Response::Increment(response::Increment {
+        value: wire::Value::from(val),
+    }))
+}
+
 // All sessions share a single in-memory `Database` for locals. Isolation is
 // achieved by keying on the session's monotonic internal ID: a user key
 // `[A, B]` is stored as `[iid, A, B]`. This context handles the
