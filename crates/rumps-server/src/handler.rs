@@ -6,7 +6,7 @@ use rumps_storage::{Database, Transaction};
 use rumps_types::{DataStatus, Increment, Key, Name, Subscript, Value};
 
 use crate::error::Result;
-use crate::{response, session, Id};
+use crate::{response, session, wire, Id};
 
 /// Abstraction over `Transaction` (globals) and session-scoped `Database`
 /// (locals), allowing shared handler implementations for both namespaces.
@@ -76,6 +76,18 @@ impl Context for Transaction {
     ) -> Result<Option<Key>> {
         Ok(self.query(name, after).await?)
     }
+}
+
+pub(crate) async fn get(
+    ctx: &impl Context,
+    name: &Name,
+    key: wire::Key,
+) -> Result<response::Response> {
+    let key = Key::from(key);
+    let val = ctx.get(name, &key).await?;
+    Ok(response::Response::Value(response::Value {
+        value: val.map(wire::Value::from),
+    }))
 }
 
 // All sessions share a single in-memory `Database` for locals. Isolation is

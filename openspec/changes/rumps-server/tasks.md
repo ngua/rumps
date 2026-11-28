@@ -60,7 +60,7 @@ Implement for both `&Transaction` and session-scoped `&Database`. Each op handle
 - [x] 6.1 Create `src/handler.rs`; define `handler::Context` trait with the methods above
 - [x] 6.2 Implement `handler::Context` for `Transaction` (delegates to `Transaction::get`, etc.)
 - [x] 6.3 Implement `handler::Context` for session-local context: wraps the shared in-memory `Database` and the session's internal `u64` ID. Prepends the session ID to keys on the way in, strips it on the way out. Tracks used local names in the session's `HashSet<SmolStr>` on write ops.
-- [ ] 6.4 Implement shared `get` handler: deserialize `wire::Key`, call `Context::get`, serialize response
+- [x] 6.4 Implement shared `get` handler: deserialize `wire::Key`, call `Context::get`, serialize response
 - [ ] 6.5 Implement shared `set` handler: deserialize `wire::Key` + `wire::Value`, call `Context::set`
 - [ ] 6.6 Implement shared `increment` handler: deserialize `wire::Key` + `wire::Increment`, call `Context::increment`, serialize new value
 - [ ] 6.7 Implement shared `kill` handler: deserialize `wire::Key`, call `Context::kill`
