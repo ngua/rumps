@@ -63,11 +63,11 @@ Implement for both `&Transaction` and session-scoped `&Database`. Each op handle
 - [x] 6.4 Implement shared `get` handler: deserialize `wire::Key`, call `Context::get`, serialize response
 - [x] 6.5 Implement shared `set` handler: deserialize `wire::Key` + `wire::Value`, call `Context::set`
 - [x] 6.6 Implement shared `increment` handler: deserialize `wire::Key` + `wire::Increment`, call `Context::increment`, serialize new value
-- [ ] 6.7 Implement shared `kill` handler: deserialize `wire::Key`, call `Context::kill`
-- [ ] 6.8 Implement shared `data` handler: deserialize `wire::Key`, call `Context::data`, serialize `wire::DataStatus`
-- [ ] 6.9 Implement shared `order` handler: deserialize `wire::Key` (prefix) + optional `wire::Subscript` (after), call `Context::order`, serialize response
-- [ ] 6.10 Implement shared `query` handler: deserialize optional `wire::Key` (after), call `Context::query`, serialize response
-- [ ] 6.11 Implement `global.list`: call `Database::list_globals`, serialize response. This op does not use `Context`.
+- [x] 6.7 Implement shared `kill` handler: deserialize `wire::Key`, call `Context::kill`
+- [x] 6.8 Implement shared `data` handler: deserialize `wire::Key`, call `Context::data`, serialize `wire::DataStatus`
+- [x] 6.9 Implement shared `order` handler: deserialize `wire::Key` (prefix) + optional `wire::Subscript` (after), call `Context::order`, serialize response
+- [x] 6.10 Implement shared `query` handler: deserialize optional `wire::Key` (after), call `Context::query`, serialize response
+- [x] 6.11 Implement `global.list`: call `Database::list_globals`, serialize response. This op does not use `Context`.
 
 ## 7. Global/Local Dispatch Wiring
 

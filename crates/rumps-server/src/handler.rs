@@ -78,40 +78,107 @@ impl Context for Transaction {
     }
 }
 
-pub(crate) async fn get(
-    ctx: &impl Context,
-    name: &Name,
-    key: wire::Key,
-) -> Result<response::Response> {
-    let key = Key::from(key);
-    let val = ctx.get(name, &key).await?;
-    Ok(response::Response::Value(response::Value {
-        value: val.map(wire::Value::from),
-    }))
+/// Per-request handle binding a [`Context`] and variable name. Methods
+/// accept wire types, convert to storage types for the operation, and
+/// wrap the result in the appropriate [`response::Response`] variant.
+pub(crate) struct Handler<'a, C> {
+    ctx: &'a C,
+    name: &'a Name,
 }
 
-pub(crate) async fn set(
-    ctx: &impl Context,
-    name: &Name,
-    key: wire::Key,
-    val: wire::Value,
-) -> Result<response::Response> {
-    let key = Key::from(key);
-    ctx.set(name, &key, Value::from(val)).await?;
-    Ok(response::Response::Ok(response::Ok {}))
-}
+impl<'a, C: Context> Handler<'a, C> {
+    pub(crate) fn new(ctx: &'a C, name: &'a Name) -> Self {
+        Self { ctx, name }
+    }
 
-pub(crate) async fn increment(
-    ctx: &impl Context,
-    name: &Name,
-    key: wire::Key,
-    amt: wire::Increment,
-) -> Result<response::Response> {
-    let key = Key::from(key);
-    let val = ctx.increment(name, &key, Increment::from(amt)).await?;
-    Ok(response::Response::Increment(response::Increment {
-        value: wire::Value::from(val),
-    }))
+    pub(crate) async fn get(
+        &self,
+        key: wire::Key,
+    ) -> Result<response::Response> {
+        let key = Key::from(key);
+        let val = self.ctx.get(self.name, &key).await?;
+        Ok(response::Response::Value(response::Value {
+            value: val.map(wire::Value::from),
+        }))
+    }
+
+    pub(crate) async fn set(
+        &self,
+        key: wire::Key,
+        val: wire::Value,
+    ) -> Result<response::Response> {
+        let key = Key::from(key);
+        self.ctx.set(self.name, &key, Value::from(val)).await?;
+        Ok(response::Response::Ok(response::Ok {}))
+    }
+
+    pub(crate) async fn increment(
+        &self,
+        key: wire::Key,
+        amt: wire::Increment,
+    ) -> Result<response::Response> {
+        let key = Key::from(key);
+        let val = self
+            .ctx
+            .increment(self.name, &key, Increment::from(amt))
+            .await?;
+        Ok(response::Response::Increment(response::Increment {
+            value: wire::Value::from(val),
+        }))
+    }
+
+    pub(crate) async fn kill(
+        &self,
+        key: wire::Key,
+    ) -> Result<response::Response> {
+        let key = Key::from(key);
+        self.ctx.kill(self.name, &key).await?;
+        Ok(response::Response::Ok(response::Ok {}))
+    }
+
+    pub(crate) async fn data(
+        &self,
+        key: wire::Key,
+    ) -> Result<response::Response> {
+        let key = Key::from(key);
+        let status = self.ctx.data(self.name, &key).await?;
+        Ok(response::Response::Data(response::Data {
+            status: wire::DataStatus::from(status),
+        }))
+    }
+
+    pub(crate) async fn order(
+        &self,
+        prefix: wire::Key,
+        after: Option<wire::Subscript>,
+    ) -> Result<response::Response> {
+        let prefix = Key::from(prefix);
+        let after = after.map(Subscript::from);
+        let next = self.ctx.order(self.name, &prefix, after.as_ref()).await?;
+        Ok(response::Response::Order(response::Order {
+            next: next.map(wire::Subscript::from),
+        }))
+    }
+
+    pub(crate) async fn query(
+        &self,
+        after: Option<wire::Key>,
+    ) -> Result<response::Response> {
+        let after = after.map(Key::from);
+        let next = self.ctx.query(self.name, after.as_ref()).await?;
+        Ok(response::Response::Query(response::Query {
+            next: next.map(wire::Key::from),
+        }))
+    }
+
+    pub(crate) async fn list_globals(
+        db: &Database,
+    ) -> Result<response::Response> {
+        let globals = db.list_globals().await;
+        Ok(response::Response::ListGlobals(response::ListGlobals {
+            globals,
+        }))
+    }
 }
 
 // All sessions share a single in-memory `Database` for locals. Isolation is
