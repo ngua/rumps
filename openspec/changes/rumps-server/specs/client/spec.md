@@ -146,32 +146,28 @@ The `name` parameter SHALL be `&str` (the global name without `^` prefix; the cl
 - **THEN** the underlying HTTP connection is closed; no resource leak occurs
 
 ### Requirement: Convenience reads on Client
-`Client` SHALL expose convenience read methods that mirror `Database`'s read API. Each method (except `collect`) starts an ephemeral transaction (`txn.start`), performs the read, and rolls back (`txn.rollback`). `Client::collect()` returns a `CollectStream` wrapper that owns the ephemeral transaction token; the transaction is rolled back when the stream is dropped or fully consumed.
+`Client` SHALL expose convenience read methods that mirror `Database`'s read API. Each method sends the corresponding `global.*` RPC without a `"txn"` field; the server reads via an implicit snapshot. No ephemeral transaction management is needed.
 
-| Method                               | Delegates to              |
-|--------------------------------------|---------------------------|
-| `get(name, key)`                     | `RemoteTxn::get`          |
-| `data(name, key)`                    | `RemoteTxn::data`         |
-| `order(name, prefix, after)`         | `RemoteTxn::order`        |
-| `query(name, after)`                 | `RemoteTxn::query`        |
-| `collect(name, scan)`                | `RemoteTxn::collect`      |
-| `list_globals()`                     | `global.list` (no txn)    |
-
-`list_globals()` is the exception: it sends `global.list` directly without a transaction (the server does not require one).
+| Method                               | RPC Op               | Return Type                              |
+|--------------------------------------|----------------------|------------------------------------------|
+| `get(name, key)`                     | `global.get`         | `Result<Option<Value>>`                  |
+| `data(name, key)`                    | `global.data`        | `Result<DataStatus>`                     |
+| `order(name, prefix, after)`         | `global.order`       | `Result<Option<Subscript>>`              |
+| `query(name, after)`                 | `global.query`       | `Result<Option<Key>>`                    |
+| `collect(name, scan)`                | `global.collect`     | `Result<impl Stream<Item = Result<...>>>`|
+| `list_globals()`                     | `global.list`        | `Result<Vec<String>>`                    |
 
 #### Scenario: Convenience get
 - **WHEN** `client.get("PATIENT", &key![123, "NAME"]).await` is called
-- **THEN** the client sends `txn.start`, then `global.get`, then `txn.rollback`, and returns the value
+- **THEN** the client sends `{"op": "global.get", "name": "PATIENT", "key": [123, "NAME"]}` (no `"txn"` field) and returns the value
 
-#### Scenario: Convenience collect (stream-owned transaction)
+#### Scenario: Convenience collect
 - **WHEN** `client.collect("PATIENT", None).await?` is called
-- **THEN** the client sends `txn.start`, then `global.collect`, and returns a `CollectStream` that owns the transaction token
-- **AND WHEN** the stream is dropped or fully consumed
-- **THEN** the `CollectStream` sends `txn.rollback` (fire-and-forget via `tokio::spawn` if dropped)
+- **THEN** the client sends `{"op": "global.collect", "name": "PATIENT"}` (no `"txn"` field) and returns a stream of NDJSON-parsed entries
 
 #### Scenario: list_globals
 - **WHEN** `client.list_globals().await` is called
-- **THEN** the client sends `{"op": "global.list"}` (no transaction) and returns `Vec<String>`
+- **THEN** the client sends `{"op": "global.list"}` and returns `Vec<String>`
 
 ### Requirement: Local operations on Client
 `Client` SHALL expose local variable operations as `local_*` methods. These do not require a transaction and map to `local.*` RPC ops.

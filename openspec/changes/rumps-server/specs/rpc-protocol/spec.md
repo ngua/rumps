@@ -16,11 +16,15 @@ All operations (except admin endpoints) SHALL be dispatched through `POST /rpc` 
 - **THEN** the server returns `400` with an error indicating the `op` field is required
 
 ### Requirement: Op namespace convention
-Operations SHALL be namespaced with dot-separated prefixes: `session.*`, `txn.*`, `global.*`, `local.*`. The namespace determines validation rules (e.g. `global.*` requires `txn` field).
+Operations SHALL be namespaced with dot-separated prefixes: `session.*`, `txn.*`, `global.*`, `local.*`. The namespace determines validation rules: `global.*` write ops (`set`, `increment`, `kill`) require a `"txn"` field; `global.*` read ops (`get`, `data`, `order`, `query`, `collect`) accept an optional `"txn"` field.
 
-#### Scenario: Namespace determines txn requirement
+#### Scenario: Write op requires txn
+- **WHEN** a request contains `{"op": "global.set", "name": "PATIENT", "key": [123, "NAME"], "value": "Alice"}` without a `"txn"` field
+- **THEN** the server returns `400` with `{"error": "global write operations require a transaction token"}`
+
+#### Scenario: Read op without txn
 - **WHEN** a request contains `{"op": "global.get", "name": "PATIENT", "key": [123]}` without a `"txn"` field
-- **THEN** the server returns `400` with `{"error": "global operations require a transaction token"}`
+- **THEN** the server reads directly from the `Database` (implicit read-only snapshot) and returns the value
 
 ### Requirement: Session operations
 The system SHALL support `session.start` and `session.end` operations. `session.start` SHALL return a UUID session token. `session.end` SHALL require the `X-Session-Id` header and destroy the session, its locals, and any active transactions.
@@ -53,25 +57,29 @@ All operations except `session.start`, `GET /health`, and `GET /status` SHALL re
 - **THEN** `session::Gate` resolves to `None`, `session.start` does not call `require()`, and the request succeeds normally
 
 ### Requirement: Global operations
-The system SHALL support the following `global.*` ops, each requiring a `"txn"` field with a valid transaction token and a `"name"` field with the global variable name:
+The system SHALL support the following `global.*` ops. Write ops (`set`, `increment`, `kill`) require a `"txn"` field with a valid transaction token. Read ops (`get`, `data`, `order`, `query`, `collect`) accept an optional `"txn"` field: when present, the read executes within that transaction's snapshot; when absent, the read delegates to `Database` directly (implicit read-only snapshot). All ops except `global.list` require a `"name"` field.
 
-| Op                 | Required Fields       | Response                    | Rust API                 |
-|--------------------|-----------------------|-----------------------------|--------------------------|
-| `global.get`       | `name`, `key`         | `{"value": ...}`            | `Transaction::get`       |
-| `global.set`       | `name`, `key`, `value`| `{"ok": true}`              | `Transaction::set`       |
-| `global.increment` | `name`, `key`, `amount`| `{"value": ...}`           | `Transaction::increment` |
-| `global.kill`      | `name`, `key`         | `{"ok": true}`              | `Transaction::kill`      |
-| `global.data`      | `name`, `key`         | `{"status": "..."}`         | `Transaction::data`      |
-| `global.order`     | `name`, `prefix`      | `{"subscript": ...}`        | `Transaction::order`     |
-| `global.query`     | `name`                | `{"key": [...]}`            | `Transaction::query`     |
-| `global.collect`   | `name`                | NDJSON stream               | `Transaction::collect`   |
-| `global.list`      | (none)                | `{"globals": [...]}`        | `Database::list_globals` |
+| Op                 | `txn`        | Other Required Fields   | Response             | Rust API (txn) / (no txn)                    |
+|--------------------|--------------|-------------------------|----------------------|----------------------------------------------|
+| `global.get`       | optional     | `name`, `key`           | `{"value": ...}`     | `Transaction::get` / `Database::get`         |
+| `global.set`       | **required** | `name`, `key`, `value`  | `{"ok": true}`       | `Transaction::set`                           |
+| `global.increment` | **required** | `name`, `key`, `amount` | `{"value": ...}`     | `Transaction::increment`                     |
+| `global.kill`      | **required** | `name`, `key`           | `{"ok": true}`       | `Transaction::kill`                          |
+| `global.data`      | optional     | `name`, `key`           | `{"status": "..."}`  | `Transaction::data` / `Database::data`       |
+| `global.order`     | optional     | `name`, `prefix`        | `{"subscript": ...}` | `Transaction::order` / `Database::order`     |
+| `global.query`     | optional     | `name`                  | `{"key": [...]}`     | `Transaction::query` / `Database::query`     |
+| `global.collect`   | optional     | `name`                  | NDJSON stream        | `Transaction::collect` / `Database::collect` |
+| `global.list`      | n/a          | (none)                  | `{"globals": [...]}` | `Database::list_globals`                     |
 
-`global.list` is the exception: it operates at the database level and SHALL NOT require a `txn` field. It still requires a valid session (i.e. `X-Session-Id` header).
+`global.list` operates at the database level and SHALL NOT accept a `txn` field. It still requires a valid session (i.e. `X-Session-Id` header).
 
-#### Scenario: global.get
+#### Scenario: global.get with transaction
 - **WHEN** a request contains `{"op": "global.get", "txn": "<token>", "name": "PATIENT", "key": [123, "NAME"]}`
 - **THEN** the server calls `Transaction::get` and returns `{"value": "Alice"}` or `{"value": null}`
+
+#### Scenario: global.get without transaction
+- **WHEN** a request contains `{"op": "global.get", "name": "PATIENT", "key": [123, "NAME"]}` with no `"txn"` field
+- **THEN** the server calls `Database::get` and returns `{"value": "Alice"}` or `{"value": null}`
 
 #### Scenario: global.set
 - **WHEN** a request contains `{"op": "global.set", "txn": "<token>", "name": "PATIENT", "key": [123, "NAME"], "value": "Alice"}`
@@ -85,9 +93,13 @@ The system SHALL support the following `global.*` ops, each requiring a `"txn"` 
 - **WHEN** a request contains `{"op": "global.kill", "txn": "<token>", "name": "PATIENT", "key": [123]}`
 - **THEN** the server calls `Transaction::kill` and returns `{"ok": true}`
 
-#### Scenario: global.data
+#### Scenario: global.data with transaction
 - **WHEN** a request contains `{"op": "global.data", "txn": "<token>", "name": "PATIENT", "key": [123]}`
 - **THEN** the server calls `Transaction::data` and returns `{"status": "both"}`
+
+#### Scenario: global.data without transaction
+- **WHEN** a request contains `{"op": "global.data", "name": "PATIENT", "key": [123]}` with no `"txn"` field
+- **THEN** the server calls `Database::data` and returns `{"status": "both"}`
 
 #### Scenario: global.order
 - **WHEN** a request contains `{"op": "global.order", "txn": "<token>", "name": "PATIENT", "prefix": [], "after": 123}`

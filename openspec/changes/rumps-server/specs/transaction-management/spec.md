@@ -38,11 +38,19 @@
 - **THEN** the server calls `Transaction::rollback().await` and returns `{"ok": true}`
 
 ### Requirement: Transaction token binding
-All `global.*` ops (except `global.list`) SHALL require a `"txn"` field containing a valid transaction UUID. The server SHALL look up the `Transaction` by this token and use it for the operation. An invalid or expired token SHALL return `410`.
+`global.*` write ops (`set`, `increment`, `kill`) SHALL require a `"txn"` field containing a valid transaction UUID. `global.*` read ops (`get`, `data`, `order`, `query`, `collect`) SHALL accept an optional `"txn"` field; when present, the read executes within that transaction's snapshot; when absent, the server reads directly from the `Database`. An invalid or expired token SHALL return `410`.
 
 #### Scenario: Valid transaction token
+- **WHEN** a `global.set` request includes a valid `"txn"` token
+- **THEN** the server uses the corresponding `Transaction` to execute the write
+
+#### Scenario: Read with transaction token
 - **WHEN** a `global.get` request includes a valid `"txn"` token
-- **THEN** the server uses the corresponding `Transaction` to execute the operation
+- **THEN** the server uses the corresponding `Transaction` to execute the read (snapshot isolation within that transaction)
+
+#### Scenario: Read without transaction token
+- **WHEN** a `global.get` request omits the `"txn"` field
+- **THEN** the server reads directly from the `Database` (implicit read-only snapshot)
 
 #### Scenario: Invalid transaction token
 - **WHEN** a `global.get` request includes a `"txn"` token that does not match any active transaction

@@ -74,6 +74,15 @@ Implement for both `&Transaction` and session-scoped `&Database`. Each op handle
 - [x] 7.1 Wire `global.*` variants in the `rpc::Request` match to resolve the `Transaction` from the `txn` token and call the shared handler with the transaction as `handler::Context`
 - [x] 7.2 Wire `local.*` variants in the `rpc::Request` match to resolve the session's local `Database` and call the shared handler with it as `handler::Context`
 
+## 7.5. Optional Transaction on Read-Only Global Ops
+
+Read-only `global.*` ops (`get`, `data`, `order`, `query`, `collect`) currently require a `txn` field. This diverges from the native Rust API where `Database::get`, etc. read via implicit snapshots without a transaction. Retrofit the server to accept `txn` as optional on these ops.
+
+- [ ] 7.5.1 Implement `handler::Context` for `Database` (read methods delegate to `Database::get`, etc.; write methods return an error). This allows `Handler` to be used with either `Transaction` or `Database` as the context.
+- [ ] 7.5.2 Change `txn` from `Id<Txn>` to `Option<Id<Txn>>` on `GlobalGet`, `GlobalData`, `GlobalOrder`, `GlobalQuery`, `GlobalCollect` in `rpc::Request`. Write ops (`GlobalSet`, `GlobalIncrement`, `GlobalKill`) keep `txn: Id<Txn>`.
+- [ ] 7.5.3 Update dispatch for read-only global ops: when `txn` is `Some`, resolve the transaction and use it as `Context`; when `None`, use `&state.db` as `Context`.
+- [ ] 7.5.4 Update tests: the `deser_global_get_missing_txn_rejected` test becomes a success case; add tests for txn-less reads dispatching to `Database` and txn-ful reads dispatching to `Transaction`.
+
 ## 8. NDJSON Streaming (collect)
 
 - [ ] 8.1 Implement `Scan` construction from wire fields using `rumps-types` types: `start`/`end` -> `Bounds::new(...)` with `Bound::Included`/`Bound::Excluded`/`Bound::Unbounded`; `dir` -> `Dir::Forward`/`Dir::Reverse` (see wire-encoding `Dir` spec); combine into `Scan::new(bounds, dir)`. Default to `Bounds::full()` and `Dir::Forward`.
@@ -138,6 +147,6 @@ Implement for both `&Transaction` and session-scoped `&Database`. Each op handle
 - [ ] 16.7 Implement `TxnBuilder` with `.timeout(ms)`, `.isolation(level)`. Implement `.begin(|txn| async { ... })` (CPS) and `.start().await` (RAII, returns `RemoteTxn`). Wire `Client::build_transaction()` and `Client::start_txn()`.
 - [ ] 16.8 Implement `RemoteTxn` data operations: `.get()`, `.set()`, `.kill()`, `.increment()`, `.data()`, `.order()`, `.query()`. Each sends the corresponding `global.*` RPC with the stored transaction token and deserializes the response into the appropriate `rumps_types` type via `wire` conversions.
 - [ ] 16.9 Implement `RemoteTxn::collect()`: sends `global.collect` with optional `Scan` parameters, returns `impl Stream<Item = client::Result<(Key, Option<Value>)>>` by parsing the NDJSON response body line-by-line from the `reqwest` byte stream.
-- [ ] 16.10 Implement convenience read methods on `Client`: `.get()`, `.data()`, `.order()`, `.query()` (each starts an ephemeral transaction, performs the read, rolls back). Implement `.collect()` returning a `CollectStream` wrapper that owns the ephemeral transaction token and sends `txn.rollback` on drop/exhaustion. Implement `.list_globals()` (sends `global.list` directly, no transaction).
+- [ ] 16.10 Implement convenience read methods on `Client`: `.get()`, `.data()`, `.order()`, `.query()`, `.collect()` (each sends the corresponding `global.*` RPC without a `"txn"` field; the server reads via implicit snapshot). Implement `.list_globals()` (sends `global.list` directly).
 - [ ] 16.11 Implement local ops on `Client`: `.local_get()`, `.local_set()`, `.local_kill()`, `.local_increment()`, `.local_data()`, `.local_order()`, `.local_query()`, `.local_collect()`. Each sends the corresponding `local.*` RPC.
 - [ ] 16.12 Integration tests: `ClientBuilder` connect/close lifecycle, CPS transaction commit/rollback, RAII transaction commit/rollback/drop, convenience reads, local ops round-trip, collect streaming, error propagation (server errors, transport errors)

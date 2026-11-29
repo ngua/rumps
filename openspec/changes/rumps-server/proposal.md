@@ -25,7 +25,7 @@ RUMPS currently only supports embedded access via the Rust API. Remote clients (
 - `ndjson-streaming`: NDJSON response streaming for `collect` ops; `Scan`-based parameterization (bounds, direction, limit) over the wire
 - `server-auth`: Tower-layered authentication middleware; built-in bearer token scheme; `--no-auth` escape hatch; designed for user extension (mTLS, OAuth, etc.)
 - `server-errors`: Mapping from `rumps_types::Error`/`StorageError` to HTTP status codes and JSON error bodies
-- `client`: First-party Rust HTTP client (`rumps_server::client`) mirroring the native `Database`/`Transaction` API; builder-pattern construction, auto-managed sessions, CPS and RAII transaction styles, convenience reads via ephemeral transactions, local ops, NDJSON streaming for `collect`
+- `client`: First-party Rust HTTP client (`rumps_server::client`) mirroring the native `Database`/`Transaction` API; builder-pattern construction, auto-managed sessions, CPS and RAII transaction styles, convenience reads (no transaction needed; server supports txn-less reads), local ops, NDJSON streaming for `collect`
 
 ### Modified Capabilities
 

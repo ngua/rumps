@@ -117,10 +117,11 @@ enum Request {
     #[serde(rename = "txn.rollback")]
     TxnRollback { txn: Uuid },
     #[serde(rename = "global.get")]
-    GlobalGet { txn: Uuid, name: String, key: wire::Key },
+    GlobalGet { txn: Option<Uuid>, name: String, key: wire::Key },
     #[serde(rename = "global.set")]
     GlobalSet { txn: Uuid, name: String, key: wire::Key, value: wire::Value },
-    // ... remaining variants follow the same pattern
+    // ... read ops (get, data, order, query, collect) take txn: Option<Uuid>;
+    // write ops (set, increment, kill) require txn: Uuid
 }
 ```
 
@@ -180,7 +181,7 @@ A first-party Rust client in `rumps_server::client` provides an ergonomic API th
 
 `client.build_transaction()` returns a `TxnBuilder` with `.timeout(ms)` and `.isolation(level)`, then either `.begin(|txn| async { ... })` (CPS) or `.start().await` (RAII).
 
-**Convenience reads on `Client`:** The native API allows reads outside transactions (`db.get(...)`, `db.query(...)`, etc.) because it creates implicit read-only snapshots internally. The server requires a `txn` token for all `global.*` ops. The client bridges this gap: convenience methods like `client.get(name, key)` start an ephemeral transaction, perform the read, and roll it back. Since no writes occurred, rollback is cheap and identical in outcome to commit. This keeps the client API congruent with the native `Database` API. The exception is `Client::collect()`: because the read is a stream, the ephemeral transaction must remain open for the stream's lifetime. `collect()` returns a wrapper stream (`CollectStream`) that owns the transaction token and sends `txn.rollback` when dropped or exhausted.
+**Convenience reads on `Client`:** The server accepts `txn` as optional on read-only `global.*` ops, mirroring the native API where `Database::get(...)`, `Database::query(...)`, etc. read via implicit snapshots without requiring a transaction. Convenience methods on `Client` (`.get()`, `.data()`, `.order()`, `.query()`, `.collect()`) send the RPC without a `txn` field, so no ephemeral transaction management is needed. `RemoteTxn` also exposes these same read methods, which include the transaction token for snapshot-consistent reads within that transaction.
 
 **NDJSON streaming:** `RemoteTxn::collect()` and `Client::collect()` return a `futures::Stream` of `Result<(Key, Option<Value>)>`. The underlying `reqwest` response body is read as a byte stream; each newline-delimited JSON line is parsed into the typed tuple. Backpressure is handled by TCP flow control; the stream is lazy.
 
@@ -197,8 +198,6 @@ A first-party Rust client in `rumps_server::client` provides an ergonomic API th
 **[Type inference ambiguity at JSON boundaries]** `serde_json` represents both `42` and `42.0` as `Number`. The `is_i64()` / `is_f64()` methods on `serde_json::Number` are used to distinguish them, but some JSON producers may not preserve this distinction. Mitigation: Explicit tags (`$int`, `$float`) are always available as a fallback.
 
 **[Single-threaded dispatch per request]** Each RPC request is handled in a single Tokio task. For `collect` streams this means one task per stream. This is fine for expected concurrency levels but could be a bottleneck under extreme load. Mitigation: Tokio's work-stealing scheduler distributes tasks across cores.
-
-**[Ephemeral transactions for convenience reads]** Each convenience read on `Client` (`.get()`, `.query()`, etc.) starts and rolls back a transaction. Under high read throughput, this doubles the RPC round-trips compared to batching reads in a single transaction. Mitigation: Users who need batched reads can use `client.transaction(|txn| async { ... })` explicitly. The convenience methods optimize for ergonomics, not throughput.
 
 **[Fire-and-forget cleanup on Drop]** `Client::drop` and `RemoteTxn::drop` spawn background tasks to send `session.end` / `txn.rollback`. If the tokio runtime is shutting down, the spawn may fail silently, leaving the server to reap stale sessions/transactions. Mitigation: The server already has reaper tasks; the cleanup RPCs are an optimization, not a correctness requirement.
 
