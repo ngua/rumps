@@ -17,24 +17,6 @@ use crate::handler::{Handler, LocalContext};
 use crate::session::Gate;
 use crate::{response, wire, AppState, Id};
 
-/// Wire-format scan direction; `"fwd"` or `"rev"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub(crate) enum Dir {
-    #[serde(rename = "fwd")]
-    Forward,
-    #[serde(rename = "rev")]
-    Reverse,
-}
-
-impl From<Dir> for rumps_types::Dir {
-    fn from(d: Dir) -> Self {
-        match d {
-            Dir::Forward => Self::Forward,
-            Dir::Reverse => Self::Reverse,
-        }
-    }
-}
-
 /// An RPC request dispatched by the `"op"` field.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op")]
@@ -113,7 +95,7 @@ pub(crate) enum Request {
         start_exclusive: bool,
         #[serde(rename = "end-inclusive", default)]
         end_inclusive: bool,
-        dir: Option<Dir>,
+        dir: Option<wire::Dir>,
         limit: Option<u64>,
     },
     #[serde(rename = "global.list")]
@@ -158,7 +140,7 @@ pub(crate) enum Request {
         start_exclusive: bool,
         #[serde(rename = "end-inclusive", default)]
         end_inclusive: bool,
-        dir: Option<Dir>,
+        dir: Option<wire::Dir>,
         limit: Option<u64>,
     },
 }
@@ -678,7 +660,7 @@ mod tests {
                 end: Some(_),
                 start_exclusive: true,
                 end_inclusive: true,
-                dir: Some(Dir::Reverse),
+                dir: Some(wire::Dir::Reverse),
                 limit: Some(50),
                 ..
             }
@@ -831,28 +813,5 @@ mod tests {
             "key": [123]
         }))
         .is_err());
-    }
-
-    #[test]
-    fn deser_dir_forward() {
-        let d = serde_json::from_value::<Dir>(json!("fwd")).unwrap();
-        assert_eq!(d, Dir::Forward);
-    }
-
-    #[test]
-    fn deser_dir_reverse() {
-        let d = serde_json::from_value::<Dir>(json!("rev")).unwrap();
-        assert_eq!(d, Dir::Reverse);
-    }
-
-    #[test]
-    fn deser_dir_invalid_rejected() {
-        assert!(serde_json::from_value::<Dir>(json!("backward")).is_err());
-    }
-
-    #[test]
-    fn dir_into_rumps() {
-        assert_eq!(rumps_types::Dir::Forward, Dir::Forward.into());
-        assert_eq!(rumps_types::Dir::Reverse, Dir::Reverse.into());
     }
 }

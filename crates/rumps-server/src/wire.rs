@@ -4,7 +4,10 @@
 //! that use JSON primitive inference for the common case and `$`-prefixed
 //! tags for exotic types (`Char`, `Json`).
 
+use std::ops::Bound;
+
 use ordered_float::OrderedFloat;
+use rumps_types::Bounds;
 use serde::ser::SerializeMap;
 use serde::{de, Deserialize, Serialize};
 
@@ -460,6 +463,62 @@ impl<'de> Deserialize<'de> for DataStatus {
                 "invalid `data` code `{n}`; expected `0`, `1`, `10`, or `11`"
             ))),
         }
+    }
+}
+
+/// Wire-format scan direction; `"fwd"` or `"rev"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) enum Dir {
+    #[serde(rename = "fwd")]
+    Forward,
+    #[serde(rename = "rev")]
+    Reverse,
+}
+
+impl From<Dir> for rumps_types::Dir {
+    fn from(d: Dir) -> Self {
+        match d {
+            Dir::Forward => Self::Forward,
+            Dir::Reverse => Self::Reverse,
+        }
+    }
+}
+
+/// Wire-format wrapper for [`rumps_types::Scan`].
+///
+/// Constructed from the individual collect request fields and converted
+/// to `rumps_types::Scan` via `From`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Scan(rumps_types::Scan);
+
+impl Scan {
+    pub(crate) fn new(
+        start: Option<Key>,
+        end: Option<Key>,
+        start_exclusive: bool,
+        end_inclusive: bool,
+        dir: Option<Dir>,
+    ) -> Self {
+        let lo = match start.map(rumps_types::Key::from) {
+            Some(k) if start_exclusive => Bound::Excluded(k),
+            Some(k) => Bound::Included(k),
+            None => Bound::Unbounded,
+        };
+        let hi = match end.map(rumps_types::Key::from) {
+            Some(k) if end_inclusive => Bound::Included(k),
+            Some(k) => Bound::Excluded(k),
+            None => Bound::Unbounded,
+        };
+        Self(rumps_types::Scan::new(
+            Bounds::new(lo, hi),
+            dir.map_or(rumps_types::Dir::Forward, Into::into),
+        ))
+    }
+}
+
+impl From<Scan> for rumps_types::Scan {
+    fn from(w: Scan) -> Self {
+        w.0
     }
 }
 
@@ -1048,5 +1107,123 @@ mod tests {
         let r: Result<Value, _> =
             serde_json::from_value(json!({"$int": 1, "$float": 2.0}));
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn dir_deser_forward() {
+        let d = serde_json::from_value::<Dir>(json!("fwd")).unwrap();
+        assert_eq!(d, Dir::Forward);
+    }
+
+    #[test]
+    fn dir_deser_reverse() {
+        let d = serde_json::from_value::<Dir>(json!("rev")).unwrap();
+        assert_eq!(d, Dir::Reverse);
+    }
+
+    #[test]
+    fn dir_deser_invalid_rejected() {
+        assert!(serde_json::from_value::<Dir>(json!("backward")).is_err());
+    }
+
+    #[test]
+    fn dir_into_rumps() {
+        assert_eq!(rumps_types::Dir::Forward, Dir::Forward.into());
+        assert_eq!(rumps_types::Dir::Reverse, Dir::Reverse.into());
+    }
+
+    #[test]
+    fn scan_defaults_to_full_forward() {
+        let scan =
+            rumps_types::Scan::from(Scan::new(None, None, false, false, None));
+        assert_eq!(scan, rumps_types::Scan::forward(..));
+    }
+
+    #[test]
+    fn scan_inclusive_start_exclusive_end() {
+        let start: Key = serde_json::from_value(json!([100])).unwrap();
+        let end: Key = serde_json::from_value(json!([200])).unwrap();
+        let scan = rumps_types::Scan::from(Scan::new(
+            Some(start),
+            Some(end),
+            false,
+            false,
+            None,
+        ));
+        assert_eq!(
+            scan,
+            rumps_types::Scan::forward(
+                rumps_types::key![100]..rumps_types::key![200]
+            )
+        );
+    }
+
+    #[test]
+    fn scan_exclusive_start() {
+        let start: Key = serde_json::from_value(json!([5])).unwrap();
+        let scan = rumps_types::Scan::from(Scan::new(
+            Some(start),
+            None,
+            true,
+            false,
+            None,
+        ));
+        assert_eq!(
+            scan.bounds().start(),
+            &Bound::Excluded(rumps_types::key![5])
+        );
+        assert_eq!(scan.bounds().end(), &Bound::Unbounded);
+    }
+
+    #[test]
+    fn scan_inclusive_end() {
+        let end: Key = serde_json::from_value(json!([10])).unwrap();
+        let scan = rumps_types::Scan::from(Scan::new(
+            None,
+            Some(end),
+            false,
+            true,
+            None,
+        ));
+        assert_eq!(scan.bounds().start(), &Bound::Unbounded);
+        assert_eq!(
+            scan.bounds().end(),
+            &Bound::Included(rumps_types::key![10])
+        );
+    }
+
+    #[test]
+    fn scan_reverse() {
+        let scan = rumps_types::Scan::from(Scan::new(
+            None,
+            None,
+            false,
+            false,
+            Some(Dir::Reverse),
+        ));
+        assert_eq!(scan, rumps_types::Scan::reverse(..));
+    }
+
+    #[test]
+    fn scan_bounded_reverse() {
+        let start: Key = serde_json::from_value(json!([1])).unwrap();
+        let end: Key = serde_json::from_value(json!([10])).unwrap();
+        let scan = rumps_types::Scan::from(Scan::new(
+            Some(start),
+            Some(end),
+            true,
+            true,
+            Some(Dir::Reverse),
+        ));
+        assert_eq!(
+            scan,
+            rumps_types::Scan::new(
+                rumps_types::Bounds::new(
+                    Bound::Excluded(rumps_types::key![1]),
+                    Bound::Included(rumps_types::key![10]),
+                ),
+                rumps_types::Dir::Reverse,
+            )
+        );
     }
 }
