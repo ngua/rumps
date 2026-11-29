@@ -25,6 +25,7 @@ RUMPS currently only supports embedded access via the Rust API. Remote clients (
 - `ndjson-streaming`: NDJSON response streaming for `collect` ops; `Scan`-based parameterization (bounds, direction, limit) over the wire
 - `server-auth`: Tower-layered authentication middleware; built-in bearer token scheme; `--no-auth` escape hatch; designed for user extension (mTLS, OAuth, etc.)
 - `server-errors`: Mapping from `rumps_types::Error`/`StorageError` to HTTP status codes and JSON error bodies
+- `client`: First-party Rust HTTP client (`rumps_server::client`) mirroring the native `Database`/`Transaction` API; builder-pattern construction, auto-managed sessions, CPS and RAII transaction styles, convenience reads via ephemeral transactions, local ops, NDJSON streaming for `collect`
 
 ### Modified Capabilities
 
@@ -33,4 +34,7 @@ RUMPS currently only supports embedded access via the Rust API. Remote clients (
 - New crate: `crates/rumps-server/` with `Cargo.toml`, `src/lib.rs`, `src/main.rs`
 - `Cargo.toml` (workspace root): add `rumps-server` to members, add `axum`, `uuid`, `tower`, `tower-http` to workspace dependencies
 - `rumps-types`: may need `serde_json` `Serialize`/`Deserialize` impls for wire-format variants of `Subscript`, `Value`, `Key`, `Increment`, `DataStatus`, `Dir`, `Bounds` (or new wrapper types in `rumps-server` to avoid coupling)
+- `Cargo.toml` (workspace root): add `reqwest` and `futures` to workspace dependencies
+- `crates/rumps-server/Cargo.toml`: add `client` feature flag gating `reqwest` (with `json` and `stream` features) and `futures` as optional dependencies; `#[cfg(feature = "client")]` on the `client` module
+- `crates/rumps-server/src/client.rs`: new client module (`Client`, `ClientBuilder`, `RemoteTxn`, `TxnBuilder`)
 - No changes to `rumps-storage` internals; server depends on its public API only

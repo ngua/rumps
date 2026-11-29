@@ -19,7 +19,7 @@ The existing API surface (`Database`, `Transaction`, `TransactionBuilder`) is we
 - TLS termination (defer to reverse proxy)
 - Query language support (lives in `rumps-query`)
 - Batch/pipeline requests (single op per request for v1)
-- Client libraries (server-only; clients use raw HTTP)
+- Non-Rust client libraries (other languages use raw HTTP)
 
 ## Decisions
 
@@ -161,6 +161,33 @@ token = "my-secret-token"
 
 CLI args override config file values. `--no-auth` overrides `[auth]` section.
 
+### 9. Rust client module (`client`)
+
+A first-party Rust client in `rumps_server::client` provides an ergonomic API that mirrors the native `Database`/`Transaction` interface. The primary motivation for choosing HTTP was ease of writing clients; shipping a Rust client that exploits the wire types already in the crate is the natural complement.
+
+**Why in-crate:** The client reuses `wire::Subscript`, `wire::Value`, `wire::Key`, and other serde types already defined in the server crate. A separate crate would either duplicate these types or require extracting them into a shared crate; keeping the client in `rumps_server` avoids both.
+
+**Feature gating:** The client module and its dependencies (`reqwest`, `futures`) are behind a `client` cargo feature flag, off by default. Users who only embed the server or run the binary do not pull `reqwest`.
+
+**HTTP client:** `reqwest` (async API). De-facto Rust HTTP client; supports streaming response bodies (needed for NDJSON `collect`) and integrates with `tokio`.
+
+**Session auto-management:** `Client` owns a server session. `ClientBuilder::connect()` sends `session.start` and stores the token; `Client::close()` sends `session.end`. The `X-Session-Id` header is attached to every request automatically. On `Drop`, if the session has not been explicitly closed, a background `tokio::spawn` sends `session.end` as best-effort cleanup; the server's reaper handles the case where this fails.
+
+**Transaction styles:** Two styles, mirroring the native API:
+
+1. **CPS (closure-passing):** `client.transaction(|txn| async { ... }).await` sends `txn.start`, passes a `&RemoteTxn` to the closure, sends `txn.commit` on `Ok(T)`, sends `txn.rollback` on `Err`. This is the primary API.
+2. **RAII (manual):** `client.start_txn().await` returns a `RemoteTxn` directly. The caller calls `.commit()` or `.rollback()` explicitly. If dropped without either, the `Drop` impl spawns a background `txn.rollback`. This is for cases where the closure style doesn't fit (e.g. transactions spanning multiple method calls).
+
+`client.build_transaction()` returns a `TxnBuilder` with `.timeout(ms)` and `.isolation(level)`, then either `.begin(|txn| async { ... })` (CPS) or `.start().await` (RAII).
+
+**Convenience reads on `Client`:** The native API allows reads outside transactions (`db.get(...)`, `db.query(...)`, etc.) because it creates implicit read-only snapshots internally. The server requires a `txn` token for all `global.*` ops. The client bridges this gap: convenience methods like `client.get(name, key)` start an ephemeral transaction, perform the read, and roll it back. Since no writes occurred, rollback is cheap and identical in outcome to commit. This keeps the client API congruent with the native `Database` API. The exception is `Client::collect()`: because the read is a stream, the ephemeral transaction must remain open for the stream's lifetime. `collect()` returns a wrapper stream (`CollectStream`) that owns the transaction token and sends `txn.rollback` when dropped or exhausted.
+
+**NDJSON streaming:** `RemoteTxn::collect()` and `Client::collect()` return a `futures::Stream` of `Result<(Key, Option<Value>)>`. The underlying `reqwest` response body is read as a byte stream; each newline-delimited JSON line is parsed into the typed tuple. Backpressure is handled by TCP flow control; the stream is lazy.
+
+**Drop semantics:** Both `Client` and `RemoteTxn` may need async cleanup (`session.end`, `txn.rollback`). Since `Drop` cannot be async, both use `tokio::spawn` to fire-and-forget the cleanup RPC. This is best-effort; the server's reapers handle the failure case. Explicit `.close()` / `.commit()` / `.rollback()` are preferred and return `Result` for error visibility.
+
+**Ownership:** `Client` is not `Clone`. It owns a single server session, and `Drop` sends `session.end`; shared ownership would require last-clone-closes semantics. Users who need shared access should wrap in `Arc` and manage the lifecycle explicitly. `RemoteTxn` is similarly not `Clone`; `commit()` and `rollback()` consume `self` by move, so the `Drop` impl only runs in the un-resolved case (neither was called).
+
 ## Risks / Trade-offs
 
 **[Transaction holding across HTTP requests]** Transactions are held in server memory between requests. If a client starts a transaction and disappears, the transaction holds resources until reaped. Mitigation: Aggressive default timeout (30s), background reaper task.
@@ -170,6 +197,10 @@ CLI args override config file values. `--no-auth` overrides `[auth]` section.
 **[Type inference ambiguity at JSON boundaries]** `serde_json` represents both `42` and `42.0` as `Number`. The `is_i64()` / `is_f64()` methods on `serde_json::Number` are used to distinguish them, but some JSON producers may not preserve this distinction. Mitigation: Explicit tags (`$int`, `$float`) are always available as a fallback.
 
 **[Single-threaded dispatch per request]** Each RPC request is handled in a single Tokio task. For `collect` streams this means one task per stream. This is fine for expected concurrency levels but could be a bottleneck under extreme load. Mitigation: Tokio's work-stealing scheduler distributes tasks across cores.
+
+**[Ephemeral transactions for convenience reads]** Each convenience read on `Client` (`.get()`, `.query()`, etc.) starts and rolls back a transaction. Under high read throughput, this doubles the RPC round-trips compared to batching reads in a single transaction. Mitigation: Users who need batched reads can use `client.transaction(|txn| async { ... })` explicitly. The convenience methods optimize for ergonomics, not throughput.
+
+**[Fire-and-forget cleanup on Drop]** `Client::drop` and `RemoteTxn::drop` spawn background tasks to send `session.end` / `txn.rollback`. If the tokio runtime is shutting down, the spawn may fail silently, leaving the server to reap stale sessions/transactions. Mitigation: The server already has reaper tasks; the cleanup RPCs are an optimization, not a correctness requirement.
 
 ## Resolved Questions
 

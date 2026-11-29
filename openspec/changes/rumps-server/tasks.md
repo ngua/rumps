@@ -126,3 +126,18 @@ Implement for both `&Transaction` and session-scoped `&Database`. Each op handle
 ## 15. Request Safety
 
 - [ ] 15.1 Add `tower-http` `RequestBodyLimit` layer to cap request body size (default 1 MB, configurable). This prevents unbounded memory allocation from oversized request bodies.
+
+## 16. Client Module (`rumps_server::client`)
+
+- [ ] 16.1 Add `reqwest` (with `json`, `stream` features) and `futures` as optional workspace/crate dependencies behind a `client` feature flag; gate `src/client.rs` module with `#[cfg(feature = "client")]`. Create `Client` struct (holds `reqwest::Client`, base URL, session token, optional auth token; not `Clone`) and `pub(crate)` RPC helper method that attaches `X-Session-Id` and `Authorization` headers, sends `POST /rpc`, and deserializes the response (or maps error bodies to `client::Error`)
+- [ ] 16.2 Define `client::Error` enum covering transport errors (`reqwest::Error`), server errors (HTTP status + `{"error": "..."}` body), and deserialization failures. Implement `From<reqwest::Error>`, `std::error::Error`, and accessors `.status()` / `.message()`. Define `client::Result<T>` alias.
+- [ ] 16.3 Implement `ClientBuilder` with `.url()`, `.auth(token)`, `.timeout(duration)`, `.connect().await` (sends `session.start`, stores token). Implement `Client::connect(url)` shorthand.
+- [ ] 16.4 Implement `Client::close()` (sends `session.end`, consumes `Client`). Implement `Drop` for `Client`: if not explicitly closed, `tokio::spawn` a fire-and-forget `session.end` request.
+- [ ] 16.5 Implement `RemoteTxn` struct (holds reference to client internals + transaction token; not `Clone`). Implement `RemoteTxn::commit(self)` and `RemoteTxn::rollback(self)` (both consume `self` by move; send `txn.commit` / `txn.rollback`). Implement `Drop`: if neither commit nor rollback consumed the value, spawn background `txn.rollback`.
+- [ ] 16.6 Implement `Client::transaction()` (CPS-style): sends `txn.start`, constructs `RemoteTxn`, passes `&RemoteTxn` to the closure, commits on `Ok`, rolls back on `Err` or panic.
+- [ ] 16.7 Implement `TxnBuilder` with `.timeout(ms)`, `.isolation(level)`. Implement `.begin(|txn| async { ... })` (CPS) and `.start().await` (RAII, returns `RemoteTxn`). Wire `Client::build_transaction()` and `Client::start_txn()`.
+- [ ] 16.8 Implement `RemoteTxn` data operations: `.get()`, `.set()`, `.kill()`, `.increment()`, `.data()`, `.order()`, `.query()`. Each sends the corresponding `global.*` RPC with the stored transaction token and deserializes the response into the appropriate `rumps_types` type via `wire` conversions.
+- [ ] 16.9 Implement `RemoteTxn::collect()`: sends `global.collect` with optional `Scan` parameters, returns `impl Stream<Item = client::Result<(Key, Option<Value>)>>` by parsing the NDJSON response body line-by-line from the `reqwest` byte stream.
+- [ ] 16.10 Implement convenience read methods on `Client`: `.get()`, `.data()`, `.order()`, `.query()` (each starts an ephemeral transaction, performs the read, rolls back). Implement `.collect()` returning a `CollectStream` wrapper that owns the ephemeral transaction token and sends `txn.rollback` on drop/exhaustion. Implement `.list_globals()` (sends `global.list` directly, no transaction).
+- [ ] 16.11 Implement local ops on `Client`: `.local_get()`, `.local_set()`, `.local_kill()`, `.local_increment()`, `.local_data()`, `.local_order()`, `.local_query()`, `.local_collect()`. Each sends the corresponding `local.*` RPC.
+- [ ] 16.12 Integration tests: `ClientBuilder` connect/close lifecycle, CPS transaction commit/rollback, RAII transaction commit/rollback/drop, convenience reads, local ops round-trip, collect streaming, error propagation (server errors, transport errors)
