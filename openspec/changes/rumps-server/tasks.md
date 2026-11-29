@@ -72,7 +72,7 @@ Implement for both `&Transaction` and session-scoped `&Database`. Each op handle
 ## 7. Global/Local Dispatch Wiring
 
 - [x] 7.1 Wire `global.*` variants in the `rpc::Request` match to resolve the `Transaction` from the `txn` token and call the shared handler with the transaction as `handler::Context`
-- [ ] 7.2 Wire `local.*` variants in the `rpc::Request` match to resolve the session's local `Database` and call the shared handler with it as `handler::Context`
+- [x] 7.2 Wire `local.*` variants in the `rpc::Request` match to resolve the session's local `Database` and call the shared handler with it as `handler::Context`
 
 ## 8. NDJSON Streaming (collect)
 

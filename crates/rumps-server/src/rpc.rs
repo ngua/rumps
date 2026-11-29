@@ -13,7 +13,7 @@ use rumps_types::Name;
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
-use crate::handler::Handler;
+use crate::handler::{Handler, LocalContext};
 use crate::session::Gate;
 use crate::{response, wire, AppState, Id};
 
@@ -174,7 +174,9 @@ impl Request {
                 let id = state.sessions.create();
                 Ok(response::Response::Session(response::Session { id }))
             }
-
+            // This somewhat ugly pattern (catch-all `other` and then `match`ing
+            // on it) is necessary for the `session::Gate::require` before any
+            // handler runs. Obviously this does not apply to a session start
             other => {
                 let sess = gate.require()?;
                 match other {
@@ -310,13 +312,80 @@ impl Request {
                     Self::GlobalList => {
                         Handler::<Transaction>::list_globals(&state.db).await
                     }
-                    Self::LocalGet { .. } => todo!(),
-                    Self::LocalSet { .. } => todo!(),
-                    Self::LocalIncrement { .. } => todo!(),
-                    Self::LocalKill { .. } => todo!(),
-                    Self::LocalData { .. } => todo!(),
-                    Self::LocalOrder { .. } => todo!(),
-                    Self::LocalQuery { .. } => todo!(),
+                    Self::LocalGet { name, key } => {
+                        let ctx = LocalContext::new(
+                            &state.sessions.locals_db,
+                            &state.sessions,
+                            sess.id,
+                            sess.internal_id,
+                        );
+                        let name = Name::local(&name);
+                        Handler::new(&ctx, &name).get(key).await
+                    }
+                    Self::LocalSet { name, key, value } => {
+                        let ctx = LocalContext::new(
+                            &state.sessions.locals_db,
+                            &state.sessions,
+                            sess.id,
+                            sess.internal_id,
+                        );
+                        let name = Name::local(&name);
+                        Handler::new(&ctx, &name).set(key, value).await
+                    }
+                    Self::LocalIncrement { name, key, amount } => {
+                        let ctx = LocalContext::new(
+                            &state.sessions.locals_db,
+                            &state.sessions,
+                            sess.id,
+                            sess.internal_id,
+                        );
+                        let name = Name::local(&name);
+                        Handler::new(&ctx, &name).increment(key, amount).await
+                    }
+                    Self::LocalKill { name, key } => {
+                        let ctx = LocalContext::new(
+                            &state.sessions.locals_db,
+                            &state.sessions,
+                            sess.id,
+                            sess.internal_id,
+                        );
+                        let name = Name::local(&name);
+                        Handler::new(&ctx, &name).kill(key).await
+                    }
+                    Self::LocalData { name, key } => {
+                        let ctx = LocalContext::new(
+                            &state.sessions.locals_db,
+                            &state.sessions,
+                            sess.id,
+                            sess.internal_id,
+                        );
+                        let name = Name::local(&name);
+                        Handler::new(&ctx, &name).data(key).await
+                    }
+                    Self::LocalOrder {
+                        name,
+                        prefix,
+                        after,
+                    } => {
+                        let ctx = LocalContext::new(
+                            &state.sessions.locals_db,
+                            &state.sessions,
+                            sess.id,
+                            sess.internal_id,
+                        );
+                        let name = Name::local(&name);
+                        Handler::new(&ctx, &name).order(prefix, after).await
+                    }
+                    Self::LocalQuery { name, after } => {
+                        let ctx = LocalContext::new(
+                            &state.sessions.locals_db,
+                            &state.sessions,
+                            sess.id,
+                            sess.internal_id,
+                        );
+                        let name = Name::local(&name);
+                        Handler::new(&ctx, &name).query(after).await
+                    }
                     Self::LocalCollect { .. } => todo!(),
                 }
             }
