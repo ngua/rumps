@@ -24,6 +24,8 @@ pub enum Error {
     SessionRequired,
     #[error("session expired or not found")]
     SessionExpired,
+    #[error("transaction required for write operations")]
+    TxnRequired,
     #[error("transaction not found or expired")]
     TxnNotFound,
     #[error("transaction is busy (concurrent operation in flight)")]
@@ -44,6 +46,7 @@ impl IntoResponse for Error {
                 (StatusCode::UNAUTHORIZED, self.to_string())
             }
             Self::SessionExpired => (StatusCode::GONE, self.to_string()),
+            Self::TxnRequired => (StatusCode::FORBIDDEN, self.to_string()),
             Self::TxnNotFound => (StatusCode::GONE, self.to_string()),
             Self::TxnBusy => (StatusCode::CONFLICT, self.to_string()),
             Self::Storage(_) => {

@@ -1952,7 +1952,7 @@ impl Drop for Transaction {
         let still_active = self
             .state
             .try_read()
-            .map_or(false, |s| *s == TransactionState::Active);
+            .is_ok_and(|s| *s == TransactionState::Active);
         if still_active {
             if let Ok(mut s) = self.state.try_write() {
                 *s = TransactionState::Aborted;

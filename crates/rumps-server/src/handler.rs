@@ -5,11 +5,11 @@ use std::iter;
 use rumps_storage::{Database, Transaction};
 use rumps_types::{DataStatus, Increment, Key, Name, Subscript, Value};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::{response, session, wire, Id};
 
-/// Abstraction over `Transaction` (globals) and session-scoped `Database`
-/// (locals), allowing shared handler implementations for both namespaces.
+/// Abstraction over `Transaction`, `Database`, and session-scoped `Database`
+/// for locals, allowing shared handler implementations for all namespaces.
 pub(crate) trait Context {
     async fn get(&self, name: &Name, key: &Key) -> Result<Option<Value>>;
     async fn set(&self, name: &Name, key: &Key, val: Value) -> Result<()>;
@@ -32,6 +32,56 @@ pub(crate) trait Context {
         name: &Name,
         after: Option<&Key>,
     ) -> Result<Option<Key>>;
+}
+
+// For read-only operations that do NOT require a `txn` token. Hence the
+// `Error::TxnRequired`s for any operations that mutate the DB. Without this,
+// one would need to create a dummy transaction just to read from the DB.
+//
+// This mirrors `rumps-storage` native Rust API, along with `Transaction`
+// below.
+impl Context for Database {
+    async fn get(&self, name: &Name, key: &Key) -> Result<Option<Value>> {
+        Ok(self.get(name, key).await?)
+    }
+
+    async fn set(&self, _: &Name, _: &Key, _: Value) -> Result<()> {
+        Err(Error::TxnRequired)
+    }
+
+    async fn increment(
+        &self,
+        _: &Name,
+        _: &Key,
+        _: Increment,
+    ) -> Result<Value> {
+        Err(Error::TxnRequired)
+    }
+
+    async fn kill(&self, _: &Name, _: &Key) -> Result<()> {
+        Err(Error::TxnRequired)
+    }
+
+    async fn data(&self, name: &Name, key: &Key) -> Result<DataStatus> {
+        Ok(self.data(name, key).await?)
+    }
+
+    async fn order(
+        &self,
+        name: &Name,
+        prefix: &Key,
+        after: Option<&Subscript>,
+    ) -> Result<Option<Subscript>> {
+        Ok(self.order(name, prefix, after).await?)
+    }
+
+    async fn query(
+        &self,
+        name: &Name,
+        after: Option<&Key>,
+    ) -> Result<Option<Key>> {
+        Ok(self.query(name, after).await?)
+    }
 }
 
 impl Context for Transaction {

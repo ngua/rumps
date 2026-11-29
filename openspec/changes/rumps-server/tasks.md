@@ -78,7 +78,7 @@ Implement for both `&Transaction` and session-scoped `&Database`. Each op handle
 
 Read-only `global.*` ops (`get`, `data`, `order`, `query`, `collect`) currently require a `txn` field. This diverges from the native Rust API where `Database::get`, etc. read via implicit snapshots without a transaction. Retrofit the server to accept `txn` as optional on these ops.
 
-- [ ] 7.5.1 Implement `handler::Context` for `Database` (read methods delegate to `Database::get`, etc.; write methods return an error). This allows `Handler` to be used with either `Transaction` or `Database` as the context.
+- [x] 7.5.1 Implement `handler::Context` for `Database` (read methods delegate to `Database::get`, etc.; write methods return an error). This allows `Handler` to be used with either `Transaction` or `Database` as the context.
 - [ ] 7.5.2 Change `txn` from `Id<Txn>` to `Option<Id<Txn>>` on `GlobalGet`, `GlobalData`, `GlobalOrder`, `GlobalQuery`, `GlobalCollect` in `rpc::Request`. Write ops (`GlobalSet`, `GlobalIncrement`, `GlobalKill`) keep `txn: Id<Txn>`.
 - [ ] 7.5.3 Update dispatch for read-only global ops: when `txn` is `Some`, resolve the transaction and use it as `Context`; when `None`, use `&state.db` as `Context`.
 - [ ] 7.5.4 Update tests: the `deser_global_get_missing_txn_rejected` test becomes a success case; add tests for txn-less reads dispatching to `Database` and txn-ful reads dispatching to `Transaction`.
