@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use dashmap::mapref::one::RefMut;
 use dashmap::DashMap;
 use futures::future;
 use rumps_storage::Transaction;
@@ -16,7 +15,7 @@ use crate::{response, session, Id};
 /// A stored transaction entry with its owning session and last-use timestamp.
 pub(crate) struct Entry {
     pub(crate) session: Id<response::Session>,
-    pub(crate) txn: Transaction,
+    pub(crate) txn: Arc<Transaction>,
     pub(crate) last_use: Instant,
 }
 
@@ -43,7 +42,7 @@ impl Store {
             id,
             Entry {
                 session,
-                txn,
+                txn: Arc::new(txn),
                 last_use: Instant::now(),
             },
         );
@@ -52,16 +51,17 @@ impl Store {
 
     /// Looks up a transaction, verifying session ownership.
     ///
-    /// Returns a mutable ref to the entry with its last-use timestamp updated.
+    /// Clones the `Arc<Transaction>` and drops the shard lock before
+    /// returning, so the handle is safe to hold across `.await`.
     pub(crate) fn get(
         &self,
         id: &Id<response::Txn>,
         session: Id<response::Session>,
-    ) -> Result<RefMut<'_, Id<response::Txn>, Entry>> {
+    ) -> Result<Arc<Transaction>> {
         let mut entry = self.txns.get_mut(id).ok_or(Error::TxnNotFound)?;
         if entry.session == session {
             entry.last_use = Instant::now();
-            Ok(entry)
+            Ok(Arc::clone(&entry.txn))
         } else {
             Err(Error::TxnNotFound)
         }
@@ -128,11 +128,19 @@ impl Store {
                             if let Some(mut sess) = sessions.get(&sid) {
                                 sess.txns.remove(&tid);
                             }
-                            if let Err(e) = entry.txn.rollback().await {
-                                tracing::warn!(
+                            match Arc::try_unwrap(entry.txn) {
+                                Ok(txn) => {
+                                    if let Err(e) = txn.rollback().await {
+                                        tracing::warn!(
+                                            txn = %tid,
+                                            "rollback on txn reap failed: {e}"
+                                        );
+                                    }
+                                }
+                                Err(_) => tracing::warn!(
                                     txn = %tid,
-                                    "rollback on txn reap failed: {e}"
-                                );
+                                    "skipped reap rollback: op in flight"
+                                ),
                             }
                             tracing::info!(txn = %tid, "reaped idle transaction");
                         }

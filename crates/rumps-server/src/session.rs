@@ -204,7 +204,9 @@ impl Manager {
                             owned
                                 .iter()
                                 .filter_map(|tid| {
-                                    txns.remove_unchecked(tid).map(|e| e.txn)
+                                    txns.remove_unchecked(tid).and_then(|e| {
+                                        Arc::try_unwrap(e.txn).ok()
+                                    })
                                 })
                                 .map(|txn| async move {
                                     if let Err(e) = txn.rollback().await {

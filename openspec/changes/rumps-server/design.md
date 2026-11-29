@@ -69,13 +69,15 @@ The external token (UUID v4, returned to client) maps to the internal `u64` ID. 
 
 **Alternative considered:** Per-session `Database::in_memory()`. Rejected; each instance allocates a full `BTree`, `TransactionManager`, and root map. The shared-DB approach scales to thousands of sessions with constant overhead.
 
-### 4. Transaction management: server-held `Transaction` objects
+### 4. Transaction management: `Arc<Transaction>` in a `DashMap`
 
-The server holds `Transaction` objects in a `DashMap<Uuid, (SessionId, Transaction)>`. On `txn.start`, a `TransactionBuilder` is configured and `.start().await` is called, yielding a `Transaction` that is stored. On `global.*` ops, the `Transaction` is looked up by token and borrowed for the operation. On `txn.commit`/`txn.rollback`, the `Transaction` is removed from the map and `.commit()`/`.rollback()` is called.
+The server holds transactions in a `DashMap<Id<Txn>, Entry>` where `Entry.txn` is `Arc<Transaction>`. On `txn.start`, a `TransactionBuilder` is configured and `.start().await` is called, yielding a `Transaction` wrapped in `Arc` and stored. On `global.*` ops, `Store::get` clones the `Arc` (cheap ref-count bump) and drops the `DashMap` shard lock before returning; callers hold only the `Arc` across `.await`, never a shard guard. On `txn.commit`/`txn.rollback`, the entry is removed from the map and `Arc::try_unwrap` extracts the owned `Transaction` for the consuming `.commit()`/`.rollback()` call. If `try_unwrap` fails (another operation holds an `Arc` clone), the server returns a `409 TxnBusy` error; this means the client issued a commit/rollback while a concurrent data op was still in flight.
 
-**Why `Transaction` is `Clone`:** The existing `Transaction` type uses `Arc`-wrapped internal state, so cloning is cheap and multiple `global.*` ops can reference the same transaction concurrently.
+**Why `Arc<Transaction>` instead of borrowing from the `DashMap`:** `DashMap::get_mut` returns a `RefMut` guard that holds a shard write-lock. Holding that guard across `.await` (the storage operation) blocks all unrelated transactions hashing to the same shard. With `Arc`, the shard lock is held only for the duration of the ownership check, timestamp update, and `Arc::clone`; the actual I/O runs lock-free.
 
-**Reaping:** A background `tokio` task runs periodically (e.g. every 5s), iterating the transaction map and rolling back any transaction whose last-use timestamp exceeds the idle timeout.
+**Why not `Clone` directly:** `Transaction` derives `Clone` and all fields are `Arc`-wrapped, so clones are cheap. However, `Transaction` has a `Drop` impl that aborts active transactions. A cloned `Transaction` dropped after a data op would set the shared `TransactionState` to `Aborted`, corrupting the live transaction. Using `ManuallyDrop` to suppress this would leak the clone's `Arc` ref counts (the fields are private to `rumps-storage`, so individual field destructors cannot be run separately). `Arc<Transaction>` avoids both problems: the ref count manages the lifecycle, and `Drop` runs exactly once when the last clone is released.
+
+**Reaping:** A background `tokio` task runs periodically (e.g. every `timeout / 10`), iterating the transaction map and removing any entry whose last-use timestamp exceeds the idle timeout. After removal, `Arc::try_unwrap` attempts to extract the owned `Transaction` for explicit rollback. If a concurrent op is in flight (the `Arc` has other clones), the reaper skips the explicit rollback; `Transaction`'s `Drop` impl will handle cleanup when the last clone is released.
 
 ### 5. NDJSON streaming with no pagination
 

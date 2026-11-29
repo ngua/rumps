@@ -5,11 +5,15 @@
 //! [`Request`] is deserialized; serde handles both dispatch and field extraction
 //! in a single step.
 
+use std::sync::Arc;
+
 use futures::future;
-use rumps_storage::IsolationLevel;
+use rumps_storage::{IsolationLevel, Transaction};
+use rumps_types::Name;
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
+use crate::handler::Handler;
 use crate::session::Gate;
 use crate::{response, wire, AppState, Id};
 
@@ -181,10 +185,9 @@ impl Request {
                             txn_ids
                                 .iter()
                                 .filter_map(|id| {
-                                    state
-                                        .txns
-                                        .remove_unchecked(id)
-                                        .map(|e| e.txn)
+                                    state.txns.remove_unchecked(id).and_then(
+                                        |e| Arc::try_unwrap(e.txn).ok(),
+                                    )
                                 })
                                 .map(|txn| async move {
                                     if let Err(e) = txn.rollback().await {
@@ -234,7 +237,10 @@ impl Request {
                             s.txns.remove(&txn);
                         }
 
-                        entry.txn.commit().await?;
+                        Arc::try_unwrap(entry.txn)
+                            .map_err(|_| Error::TxnBusy)?
+                            .commit()
+                            .await?;
                         Ok(response::Response::Ok(response::Ok {}))
                     }
                     Self::TxnRollback { txn } => {
@@ -244,18 +250,66 @@ impl Request {
                             s.txns.remove(&txn);
                         }
 
-                        entry.txn.rollback().await?;
+                        Arc::try_unwrap(entry.txn)
+                            .map_err(|_| Error::TxnBusy)?
+                            .rollback()
+                            .await?;
                         Ok(response::Response::Ok(response::Ok {}))
                     }
-                    Self::GlobalGet { .. } => todo!(),
-                    Self::GlobalSet { .. } => todo!(),
-                    Self::GlobalIncrement { .. } => todo!(),
-                    Self::GlobalKill { .. } => todo!(),
-                    Self::GlobalData { .. } => todo!(),
-                    Self::GlobalOrder { .. } => todo!(),
-                    Self::GlobalQuery { .. } => todo!(),
+                    Self::GlobalGet { txn, name, key } => {
+                        let txn = state.txns.get(&txn, sess.id)?;
+                        let name = Name::global(&name);
+                        Handler::new(&*txn, &name).get(key).await
+                    }
+                    Self::GlobalSet {
+                        txn,
+                        name,
+                        key,
+                        value,
+                    } => {
+                        let txn = state.txns.get(&txn, sess.id)?;
+                        let name = Name::global(&name);
+                        Handler::new(&*txn, &name).set(key, value).await
+                    }
+                    Self::GlobalIncrement {
+                        txn,
+                        name,
+                        key,
+                        amount,
+                    } => {
+                        let txn = state.txns.get(&txn, sess.id)?;
+                        let name = Name::global(&name);
+                        Handler::new(&*txn, &name).increment(key, amount).await
+                    }
+                    Self::GlobalKill { txn, name, key } => {
+                        let txn = state.txns.get(&txn, sess.id)?;
+                        let name = Name::global(&name);
+                        Handler::new(&*txn, &name).kill(key).await
+                    }
+                    Self::GlobalData { txn, name, key } => {
+                        let txn = state.txns.get(&txn, sess.id)?;
+                        let name = Name::global(&name);
+                        Handler::new(&*txn, &name).data(key).await
+                    }
+                    Self::GlobalOrder {
+                        txn,
+                        name,
+                        prefix,
+                        after,
+                    } => {
+                        let txn = state.txns.get(&txn, sess.id)?;
+                        let name = Name::global(&name);
+                        Handler::new(&*txn, &name).order(prefix, after).await
+                    }
+                    Self::GlobalQuery { txn, name, after } => {
+                        let txn = state.txns.get(&txn, sess.id)?;
+                        let name = Name::global(&name);
+                        Handler::new(&*txn, &name).query(after).await
+                    }
                     Self::GlobalCollect { .. } => todo!(),
-                    Self::GlobalList => todo!(),
+                    Self::GlobalList => {
+                        Handler::<Transaction>::list_globals(&state.db).await
+                    }
                     Self::LocalGet { .. } => todo!(),
                     Self::LocalSet { .. } => todo!(),
                     Self::LocalIncrement { .. } => todo!(),

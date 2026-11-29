@@ -26,6 +26,8 @@ pub enum Error {
     SessionExpired,
     #[error("transaction not found or expired")]
     TxnNotFound,
+    #[error("transaction is busy (concurrent operation in flight)")]
+    TxnBusy,
     #[error("{0}")]
     Storage(#[from] rumps_storage::Error),
     #[error("invalid bind address: {0}")]
@@ -43,6 +45,7 @@ impl IntoResponse for Error {
             }
             Self::SessionExpired => (StatusCode::GONE, self.to_string()),
             Self::TxnNotFound => (StatusCode::GONE, self.to_string()),
+            Self::TxnBusy => (StatusCode::CONFLICT, self.to_string()),
             Self::Storage(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, self.to_string())
             }

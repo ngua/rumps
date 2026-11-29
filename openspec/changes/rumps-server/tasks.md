@@ -32,10 +32,10 @@
 
 ## 5. Transaction Management
 
-- [x] 5.1 Create `src/transaction.rs`; define `transaction::Entry` struct (`session: Id<Session>`, `txn: Transaction`, `last_use: Instant`); implement `transaction::Store` with `DashMap<Id<Txn>, Entry>` (txn token -> entry)
+- [x] 5.1 Create `src/transaction.rs`; define `transaction::Entry` struct (`session: Id<Session>`, `txn: Arc<Transaction>`, `last_use: Instant`); implement `transaction::Store` with `DashMap<Id<Txn>, Entry>` (txn token -> entry). `Store::get` clones the `Arc` and drops the shard guard before returning, so callers never hold a `DashMap` lock across `.await`.
 - [x] 5.2 Implement `txn.start` handler: build transaction from `Database`, optional isolation/timeout, store in `transaction::Store`
-- [x] 5.3 Implement `txn.commit` handler: remove the `Transaction` from the `DashMap` first (taking ownership), then call `.commit()` on the removed value. Removal must happen before the async commit call to avoid holding a `DashMap` ref across an await.
-- [x] 5.4 Implement `txn.rollback` handler: remove the `Transaction` from the `DashMap` first (taking ownership), then call `.rollback()` on the removed value. Same ownership constraint as commit.
+- [x] 5.3 Implement `txn.commit` handler: remove the entry from the `DashMap`, then `Arc::try_unwrap` to extract the owned `Transaction` for `.commit()`. Returns `409 TxnBusy` if a concurrent op holds an `Arc` clone.
+- [x] 5.4 Implement `txn.rollback` handler: same pattern as commit; `Arc::try_unwrap` then `.rollback()`, `409 TxnBusy` on contention.
 - [x] 5.5 Implement transaction token validation: lookup in store, verify session ownership, update last-use timestamp
 - [x] 5.6 Implement transaction reaper: background task that rolls back idle transactions
 
@@ -71,7 +71,7 @@ Implement for both `&Transaction` and session-scoped `&Database`. Each op handle
 
 ## 7. Global/Local Dispatch Wiring
 
-- [ ] 7.1 Wire `global.*` variants in the `rpc::Request` match to resolve the `Transaction` from the `txn` token and call the shared handler with the transaction as `handler::Context`
+- [x] 7.1 Wire `global.*` variants in the `rpc::Request` match to resolve the `Transaction` from the `txn` token and call the shared handler with the transaction as `handler::Context`
 - [ ] 7.2 Wire `local.*` variants in the `rpc::Request` match to resolve the session's local `Database` and call the shared handler with it as `handler::Context`
 
 ## 8. NDJSON Streaming (collect)
