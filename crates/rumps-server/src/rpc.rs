@@ -60,7 +60,7 @@ pub(crate) enum Request {
     // Global ops
     #[serde(rename = "global.get")]
     GlobalGet {
-        txn: Id<response::Txn>,
+        txn: Option<Id<response::Txn>>,
         name: String,
         key: wire::Key,
     },
@@ -86,26 +86,26 @@ pub(crate) enum Request {
     },
     #[serde(rename = "global.data")]
     GlobalData {
-        txn: Id<response::Txn>,
+        txn: Option<Id<response::Txn>>,
         name: String,
         key: wire::Key,
     },
     #[serde(rename = "global.order")]
     GlobalOrder {
-        txn: Id<response::Txn>,
+        txn: Option<Id<response::Txn>>,
         name: String,
         prefix: wire::Key,
         after: Option<wire::Subscript>,
     },
     #[serde(rename = "global.query")]
     GlobalQuery {
-        txn: Id<response::Txn>,
+        txn: Option<Id<response::Txn>>,
         name: String,
         after: Option<wire::Key>,
     },
     #[serde(rename = "global.collect")]
     GlobalCollect {
-        txn: Id<response::Txn>,
+        txn: Option<Id<response::Txn>>,
         name: String,
         start: Option<wire::Key>,
         end: Option<wire::Key>,
@@ -259,9 +259,16 @@ impl Request {
                         Ok(response::Response::Ok(response::Ok {}))
                     }
                     Self::GlobalGet { txn, name, key } => {
-                        let txn = state.txns.get(&txn, sess.id)?;
                         let name = Name::global(&name);
-                        Handler::new(&*txn, &name).get(key).await
+                        match txn {
+                            Some(id) => {
+                                let txn = state.txns.get(&id, sess.id)?;
+                                Handler::new(&*txn, &name).get(key).await
+                            }
+                            None => {
+                                Handler::new(&state.db, &name).get(key).await
+                            }
+                        }
                     }
                     Self::GlobalSet {
                         txn,
@@ -289,9 +296,16 @@ impl Request {
                         Handler::new(&*txn, &name).kill(key).await
                     }
                     Self::GlobalData { txn, name, key } => {
-                        let txn = state.txns.get(&txn, sess.id)?;
                         let name = Name::global(&name);
-                        Handler::new(&*txn, &name).data(key).await
+                        match txn {
+                            Some(id) => {
+                                let txn = state.txns.get(&id, sess.id)?;
+                                Handler::new(&*txn, &name).data(key).await
+                            }
+                            None => {
+                                Handler::new(&state.db, &name).data(key).await
+                            }
+                        }
                     }
                     Self::GlobalOrder {
                         txn,
@@ -299,14 +313,34 @@ impl Request {
                         prefix,
                         after,
                     } => {
-                        let txn = state.txns.get(&txn, sess.id)?;
                         let name = Name::global(&name);
-                        Handler::new(&*txn, &name).order(prefix, after).await
+                        match txn {
+                            Some(id) => {
+                                let txn = state.txns.get(&id, sess.id)?;
+                                Handler::new(&*txn, &name)
+                                    .order(prefix, after)
+                                    .await
+                            }
+                            None => {
+                                Handler::new(&state.db, &name)
+                                    .order(prefix, after)
+                                    .await
+                            }
+                        }
                     }
                     Self::GlobalQuery { txn, name, after } => {
-                        let txn = state.txns.get(&txn, sess.id)?;
                         let name = Name::global(&name);
-                        Handler::new(&*txn, &name).query(after).await
+                        match txn {
+                            Some(id) => {
+                                let txn = state.txns.get(&id, sess.id)?;
+                                Handler::new(&*txn, &name).query(after).await
+                            }
+                            None => {
+                                Handler::new(&state.db, &name)
+                                    .query(after)
+                                    .await
+                            }
+                        }
                     }
                     Self::GlobalCollect { .. } => todo!(),
                     Self::GlobalList => {
@@ -485,7 +519,7 @@ mod tests {
         assert!(matches!(
             req,
             Request::GlobalGet { txn, ref name, .. }
-            if txn == Id::from(id) && name == "PATIENT"
+            if txn == Some(Id::from(id)) && name == "PATIENT"
         ));
     }
 
@@ -773,13 +807,18 @@ mod tests {
     }
 
     #[test]
-    fn deser_global_get_missing_txn_rejected() {
-        assert!(serde_json::from_value::<Request>(json!({
+    fn deser_global_get_without_txn() {
+        let req = serde_json::from_value::<Request>(json!({
             "op": "global.get",
             "name": "PATIENT",
             "key": [123]
         }))
-        .is_err());
+        .unwrap();
+        assert!(matches!(
+            req,
+            Request::GlobalGet { txn: None, ref name, .. }
+            if name == "PATIENT"
+        ));
     }
 
     #[test]
