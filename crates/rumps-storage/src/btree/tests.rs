@@ -3,7 +3,7 @@
 mod tests {
     use std::sync::Arc;
 
-    use futures::{future, StreamExt};
+    use futures::{future, StreamExt, TryStreamExt};
     use rumps_types::{key, value, Scan, Value};
     use smallvec::smallvec;
     use tokio::task;
@@ -1455,13 +1455,8 @@ mod tests {
             let root = btree.create_tree().await.unwrap();
 
             let results: Vec<Value> = btree
-                .collect_at(
-                    root,
-                    Scan::from(None),
-                    |_, _| true,
-                    |_, data| data.value.clone(),
-                    None,
-                )
+                .collect_at(root, Scan::from(None), None)
+                .try_filter_map(|(_, data)| future::ready(Ok(data.value)))
                 .try_collect()
                 .await
                 .unwrap();
@@ -1490,13 +1485,8 @@ mod tests {
                 .await;
 
             let results: Vec<Value> = btree
-                .collect_at(
-                    r,
-                    Scan::from(None),
-                    |_, data| data.value.is_some(),
-                    |_, data| data.value.clone(),
-                    None,
-                )
+                .collect_at(r, Scan::from(None), None)
+                .try_filter_map(|(_, data)| future::ready(Ok(data.value)))
                 .try_collect()
                 .await
                 .unwrap();
@@ -1526,25 +1516,14 @@ mod tests {
 
             // Only collect even numbers
             let results: Vec<i64> = btree
-                .collect_at(
-                    r,
-                    Scan::from(None),
-                    |_, data| {
-                        data.value
-                            .as_ref()
-                            .map(|v| {
-                                matches!(v, Value::Integer(i) if i % 2 == 0)
-                            })
-                            .unwrap_or(false)
-                    },
-                    |_, data| {
-                        data.value.as_ref().and_then(|v| match v {
-                            Value::Integer(i) => Some(*i),
-                            _ => None,
-                        })
-                    },
-                    None,
-                )
+                .collect_at(r, Scan::from(None), None)
+                .try_filter_map(|(_, data)| {
+                    let out = data.value.and_then(|v| match v {
+                        Value::Integer(i) if i % 2 == 0 => Some(i),
+                        _ => None,
+                    });
+                    future::ready(Ok(out))
+                })
                 .try_collect()
                 .await
                 .unwrap();
@@ -2033,7 +2012,8 @@ mod tests {
             root: NodeId,
             scan: Scan,
         ) -> Vec<Key> {
-            bt.collect_at(root, scan, |_, _| true, |k, _| Some(k.clone()), None)
+            bt.collect_at(root, scan, None)
+                .map_ok(|(k, _)| k)
                 .try_collect()
                 .await
                 .unwrap()
@@ -2236,12 +2216,13 @@ mod tests {
             prefix: &Key,
             dir: Dir,
         ) -> Vec<Key> {
-            bt.collect_prefix_at(root, prefix, dir, |k, d| {
-                d.value.as_ref().map(|_| k.clone())
-            })
-            .try_collect()
-            .await
-            .unwrap()
+            bt.collect_prefix_at(root, prefix, dir)
+                .try_filter_map(|(k, data)| {
+                    future::ready(Ok(data.value.map(|_| k)))
+                })
+                .try_collect()
+                .await
+                .unwrap()
         }
 
         #[tokio::test]

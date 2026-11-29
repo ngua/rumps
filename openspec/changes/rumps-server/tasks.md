@@ -86,7 +86,7 @@ Read-only `global.*` ops (`get`, `data`, `order`, `query`, `collect`) currently 
 ## 8. NDJSON Streaming (collect)
 
 - [x] 8.1 Implement `Scan` construction from wire fields using `rumps-types` types: `start`/`end` -> `Bounds::new(...)` with `Bound::Included`/`Bound::Excluded`/`Bound::Unbounded`; `dir` -> `Dir::Forward`/`Dir::Reverse` (see wire-encoding `Dir` spec); combine into `Scan::new(bounds, dir)`. Default to `Bounds::full()` and `Dir::Forward`.
-- [ ] 8.2 Implement `global.collect`: build `Scan`, call `Transaction::collect` with `pred: |_, _| true` and `extract: |k: &Key, v: &Option<Value>| -> Option<(wire::Key, Option<wire::Value>)> { Some((wire::Key::from(k.clone()), v.as_ref().map(wire::Value::from))) }`. Note: `collect` takes `pred: Fn(&Key, &Option<Value>) -> bool` and `extract: Fn(&Key, &Option<Value>) -> Option<T>`. Map the resulting stream items to JSON lines and return via `Body::from_stream()`.
+- [ ] 8.2 Implement `global.collect`: build `Scan`, call `Transaction::collect` (which returns `Stream<Item = Result<(Key, Option<Value>)>>`). Map stream items to `(wire::Key, Option<wire::Value>)` using `.map_ok(...)`, serialize each to a JSON line, and return via `Body::from_stream()`.
 - [ ] 8.3 Implement `local.collect`: same as above but on the shared in-memory `Database`. Prepend session internal ID to scan bounds, strip the session ID prefix from keys in the NDJSON output.
 - [ ] 8.4 Implement `limit` support: wrap stream in `.take(limit)` when present
 - [ ] 8.5 Integration test: stream multiple entries, verify NDJSON format and ordering

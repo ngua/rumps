@@ -166,18 +166,18 @@ RUMPS is experimental and under active development. For production systems that 
       let status = db.data(&patients, &key![1]).await?;
       assert_eq!(status, DataStatus::HasDescendants);
 
-      // `collect`: stream records; ALWAYS yields in sorted key order
-      // (sorting is inherent to RUMPS data storage)
+      // `collect`: stream `(Key, Option<Value>)` pairs in sorted key order
+      // (sorting is inherent to RUMPS data storage);
+      // use standard stream combinators to filter/transform
       let names: Vec<String> = db
-          .collect(
-              &patients,
-              None,
-              // Predicate to extract data
-              |k, _| k.len() == 2 && k.get(1) == Some(&subscript!("NAME")),
-              // Mapping/transformation of data
-              |_, v| v.as_ref()?.as_str().map(str::to_uppercase),
-          )
+          .collect(&patients, None)
           .await?
+          .try_filter_map(|(k, v)| {
+              let out = (k.len() == 2 && k.get(1) == Some(&subscript!("NAME")))
+                  .then(|| v.as_ref()?.as_str().map(str::to_uppercase))
+                  .flatten();
+              std::future::ready(Ok(out))
+          })
           .try_collect()
           .await?;
 

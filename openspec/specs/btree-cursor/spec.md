@@ -81,12 +81,12 @@ Stepping backward means: if the current node is a leaf, decrement the key index.
 `collect_internal` SHALL use a `Cursor` instead of calling `get_next_internal` per entry. The cursor direction is determined by the `Dir` in the `Scan` parameter: `Dir::Forward` uses `seek` + `advance`, `Dir::Reverse` uses `seek_back` + `advance_back`. `collect_prefix_internal` SHALL likewise use the cursor with prefix-based early termination.
 
 #### Scenario: collect produces identical results
-- **WHEN** `collect` is called with a forward `Scan` and any predicate and extractor
+- **WHEN** `collect` is called with a forward `Scan`
 - **THEN** the yielded entries are identical in order and content to the previous `get_next_internal`-based implementation
 
 #### Scenario: collect in reverse yields descending order
 - **WHEN** `collect` is called with `Scan { dir: Dir::Reverse, .. }`
-- **THEN** entries are yielded from largest to smallest key, filtered by `pred`
+- **THEN** entries are yielded from largest to smallest key
 
 #### Scenario: collect_prefix forward terminates at prefix boundary
 - **WHEN** `collect_prefix` is called with a prefix and `Dir::Forward`

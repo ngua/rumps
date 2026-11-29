@@ -104,55 +104,55 @@ After each advance, the stream checks the opposing bound (the one not used for s
 
 ### Requirement: Unified collect signature at Database and Transaction layers
 
-`Database::collect` and `Transaction::collect` SHALL accept `impl Into<Scan>` in place of the current `start: Option<&Key>`. Existing call sites passing `None` or `Some(&key)` SHALL continue to compile unchanged via `From<Option<&Key>>` (after the `collects` -> `collect` rename). The `collects_vec` and `collects_prefix_vec` methods SHALL be removed; callers use `.try_collect().await` on the returned stream.
+`Database::collect` and `Transaction::collect` SHALL accept `(name, impl Into<Scan>)` and return `Stream<Item = Result<(Key, Option<Value>)>>`. No predicate or extractor parameters; callers apply stream combinators for filtering and transformation. Existing call sites passing `None` or `Some(&key)` as the scan SHALL continue to compile via `From<Option<&Key>>` (after the `collects` -> `collect` rename). The `collects_vec` and `collects_prefix_vec` methods SHALL be removed; callers use `.try_collect().await` on the returned stream.
 
 #### Scenario: Existing forward call site (post-rename)
-- **WHEN** `db.collect(name, None, pred, extract)` is called
+- **WHEN** `db.collect(name, None)` is called
 - **THEN** it compiles and behaves identically to the pre-change `collects`
 
 #### Scenario: Existing after-key call site (post-rename)
-- **WHEN** `db.collect(name, Some(&key), pred, extract)` is called
+- **WHEN** `db.collect(name, Some(&key))` is called
 - **THEN** it compiles and yields entries after `key` in forward order, same as before
 
 #### Scenario: Full forward scan
-- **WHEN** `db.collect(name, Scan::forward(..), pred, extract)` is called
+- **WHEN** `db.collect(name, Scan::forward(..))` is called
 - **THEN** all entries are yielded smallest to largest
 
 #### Scenario: Full reverse scan
-- **WHEN** `db.collect(name, Scan::reverse(..), pred, extract)` is called
+- **WHEN** `db.collect(name, Scan::reverse(..))` is called
 - **THEN** all entries are yielded largest to smallest
 
 #### Scenario: Half-open forward range
-- **WHEN** `db.collect(name, Scan::forward(key_a..key_b), pred, extract)` is called
-- **THEN** only keys in `[key_a, key_b)` satisfying `pred` are yielded, smallest to largest
+- **WHEN** `db.collect(name, Scan::forward(key_a..key_b))` is called
+- **THEN** only keys in `[key_a, key_b)` are yielded, smallest to largest
 
 #### Scenario: Half-open reverse range
-- **WHEN** `db.collect(name, Scan::reverse(key_a..key_b), pred, extract)` is called
-- **THEN** only keys in `[key_a, key_b)` satisfying `pred` are yielded, largest to smallest
+- **WHEN** `db.collect(name, Scan::reverse(key_a..key_b))` is called
+- **THEN** only keys in `[key_a, key_b)` are yielded, largest to smallest
 
 #### Scenario: Closed forward range
-- **WHEN** `db.collect(name, Scan::forward(key_a..=key_b), pred, extract)` is called
-- **THEN** only keys in `[key_a, key_b]` satisfying `pred` are yielded, smallest to largest
+- **WHEN** `db.collect(name, Scan::forward(key_a..=key_b))` is called
+- **THEN** only keys in `[key_a, key_b]` are yielded, smallest to largest
 
 #### Scenario: Closed reverse range
-- **WHEN** `db.collect(name, Scan::reverse(key_a..=key_b), pred, extract)` is called
-- **THEN** only keys in `[key_a, key_b]` satisfying `pred` are yielded, largest to smallest
+- **WHEN** `db.collect(name, Scan::reverse(key_a..=key_b))` is called
+- **THEN** only keys in `[key_a, key_b]` are yielded, largest to smallest
 
 #### Scenario: From-range forward
-- **WHEN** `db.collect(name, Scan::forward(key_a..), pred, extract)` is called
-- **THEN** only keys >= `key_a` satisfying `pred` are yielded, smallest to largest
+- **WHEN** `db.collect(name, Scan::forward(key_a..))` is called
+- **THEN** only keys >= `key_a` are yielded, smallest to largest
 
 #### Scenario: To-range forward
-- **WHEN** `db.collect(name, Scan::forward(..key_b), pred, extract)` is called
-- **THEN** only keys < `key_b` satisfying `pred` are yielded, smallest to largest
+- **WHEN** `db.collect(name, Scan::forward(..key_b))` is called
+- **THEN** only keys < `key_b` are yielded, smallest to largest
 
 #### Scenario: To-inclusive reverse
-- **WHEN** `db.collect(name, Scan::reverse(..=key_b), pred, extract)` is called
-- **THEN** only keys <= `key_b` satisfying `pred` are yielded, largest to smallest
+- **WHEN** `db.collect(name, Scan::reverse(..=key_b))` is called
+- **THEN** only keys <= `key_b` are yielded, largest to smallest
 
 #### Scenario: Excluded-start forward (explicit bounds)
-- **WHEN** `db.collect(name, Scan::forward(Bounds::new(Excluded(key_a), Excluded(key_b))), pred, extract)` is called
-- **THEN** only keys in `(key_a, key_b)` satisfying `pred` are yielded, smallest to largest
+- **WHEN** `db.collect(name, Scan::forward(Bounds::new(Excluded(key_a), Excluded(key_b))))` is called
+- **THEN** only keys in `(key_a, key_b)` are yielded, smallest to largest
 
 #### Scenario: Transaction merges buffered writes within range
 - **WHEN** `Transaction::collect` is called with a bounded `Scan` and the transaction has buffered writes within and outside that range

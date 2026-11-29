@@ -574,44 +574,31 @@ impl BTree {
     /// Creates a stream of key-value pairs from the tree (RUMPS `$COLLECT`).
     ///
     /// This is a RUMPS extension (not in traditional MUMPS) that provides
-    /// stream-based iteration over tree entries. The stream yields entries
-    /// that match the predicate, transformed by the extract function.
+    /// stream-based iteration over tree entries.
     ///
     /// Always reads committed state. Transaction context for metadata only.
-    pub(crate) fn collect_at<'a, P, F, T>(
-        &'a self,
+    pub(crate) fn collect_at(
+        &self,
         root: NodeId,
         scan: Scan,
-        pred: P,
-        extract: F,
-        _ctx: Option<&'a crate::TransactionContext>,
-    ) -> impl Stream<Item = Result<T>> + Send + 'a
-    where
-        P: Fn(&Key, &NodeData) -> bool + Send + Sync + 'a,
-        F: Fn(&Key, &NodeData) -> Option<T> + Send + Sync + 'a,
-        T: Send + 'a,
-    {
-        self.collect_internal(root, scan, pred, extract)
+        _ctx: Option<&crate::TransactionContext>,
+    ) -> impl Stream<Item = Result<(Key, NodeData)>> + Send + '_ {
+        self.collect_internal(root, scan)
     }
 
     /// Creates a stream of entries matching a key prefix.
     ///
-    /// This method efficiently iterates entries whose keys start with `prefix`,
-    /// terminating as soon as a non-matching key is encountered. The iteration
-    /// seeks to the prefix position first (O(log n)), then yields matching
+    /// Efficiently iterates entries whose keys start with `prefix`,
+    /// terminating as soon as a non-matching key is encountered. Seeks
+    /// to the prefix position first (O(log n)), then yields matching
     /// entries until the prefix range ends.
-    pub(crate) fn collect_prefix_at<'a, F, T>(
+    pub(crate) fn collect_prefix_at<'a>(
         &'a self,
         root: NodeId,
         prefix: &'a Key,
         dir: Dir,
-        extract: F,
-    ) -> impl Stream<Item = Result<T>> + Send + 'a
-    where
-        F: Fn(&Key, &NodeData) -> Option<T> + Send + Sync + 'a,
-        T: Send + 'a,
-    {
-        self.collect_prefix_internal(root, prefix, dir, extract)
+    ) -> impl Stream<Item = Result<(Key, NodeData)>> + Send + 'a {
+        self.collect_prefix_internal(root, prefix, dir)
     }
 }
 
@@ -1949,19 +1936,13 @@ impl BTree {
         }
     }
 
-    /// Advances the cursor, skipping entries outside `scan` bounds or
-    /// rejected by `pred`/`extract`, and returns the first accepted
-    /// item. `None` signals exhaustion or early termination.
-    async fn scan_advance<P, F, T>(
+    /// Advances the cursor, skipping entries outside `scan` bounds,
+    /// and returns the next in-bounds entry. `None` signals exhaustion
+    /// or early termination.
+    async fn scan_advance(
         cursor: &mut Cursor<'_>,
         scan: &Scan,
-        pred: &P,
-        extract: &F,
-    ) -> Option<Result<T>>
-    where
-        P: Fn(&Key, &NodeData) -> bool,
-        F: Fn(&Key, &NodeData) -> Option<T>,
-    {
+    ) -> Option<Result<(Key, NodeData)>> {
         let mut found = None;
         let mut again = Some(());
 
@@ -1978,13 +1959,8 @@ impl BTree {
                         // past far bound; early termination
                     } else if !scan.bounds().contains(&key) {
                         again = Some(());
-                    } else if pred(&key, &data) {
-                        match extract(&key, &data) {
-                            Some(val) => found = Some(Ok(val)),
-                            None => again = Some(()),
-                        }
                     } else {
-                        again = Some(());
+                        found = Some(Ok((key, NodeData::clone(&data))));
                     }
                 }
             }
@@ -1993,17 +1969,13 @@ impl BTree {
         found
     }
 
-    /// Advances the cursor within a prefix range, returning the first
-    /// extracted item. `None` signals exhaustion or prefix termination.
-    async fn prefix_advance<F, T>(
+    /// Advances the cursor within a prefix range, returning the next
+    /// entry. `None` signals exhaustion or prefix termination.
+    async fn prefix_advance(
         cursor: &mut Cursor<'_>,
         prefix: &Key,
         dir: Dir,
-        extract: &F,
-    ) -> Option<Result<T>>
-    where
-        F: Fn(&Key, &NodeData) -> Option<T>,
-    {
+    ) -> Option<Result<(Key, NodeData)>> {
         let mut found = None;
         let mut again = Some(());
 
@@ -2016,10 +1988,7 @@ impl BTree {
                 Err(e) => found = Some(Err(e)),
                 Ok(None) => {}
                 Ok(Some((key, data))) if key.starts_with(prefix) => {
-                    match extract(&key, &data) {
-                        Some(val) => found = Some(Ok(val)),
-                        None => again = Some(()),
-                    }
+                    found = Some(Ok((key, NodeData::clone(&data))));
                 }
                 Ok(Some((key, _)))
                     if matches!(dir, Dir::Reverse) && key > *prefix =>
@@ -2038,25 +2007,14 @@ impl BTree {
     /// Uses a `Cursor` for `O(1)` amortized iteration instead of per-entry
     /// root-to-leaf descent. The `Scan` controls direction, range bounds,
     /// and the initial seek target.
-    fn collect_internal<'a, P, F, T>(
-        &'a self,
+    fn collect_internal(
+        &self,
         root: NodeId,
         scan: Scan,
-        pred: P,
-        extract: F,
-    ) -> impl Stream<Item = Result<T>> + Send + 'a
-    where
-        P: Fn(&Key, &NodeData) -> bool + Send + Sync + 'a,
-        F: Fn(&Key, &NodeData) -> Option<T> + Send + Sync + 'a,
-        T: Send + 'a,
-    {
-        let pred = Arc::new(pred);
-        let extract = Arc::new(extract);
+    ) -> impl Stream<Item = Result<(Key, NodeData)>> + Send + '_ {
         let scan = Arc::new(scan);
 
         futures::stream::unfold(CollectState::NeedSeek, move |state| {
-            let pred = Arc::clone(&pred);
-            let extract = Arc::clone(&extract);
             let scan = Arc::clone(&scan);
 
             async move {
@@ -2090,33 +2048,25 @@ impl BTree {
 
                         match res {
                             Err(e) => Some((Err(e), CollectState::Done)),
-                            Ok(mut cur) => Self::scan_advance(
-                                &mut cur,
-                                &scan,
-                                pred.as_ref(),
-                                extract.as_ref(),
-                            )
-                            .await
-                            .map(|item| match item {
-                                Ok(v) => (
-                                    Ok(v),
-                                    CollectState::Scanning(Box::new(cur)),
-                                ),
-                                Err(e) => (Err(e), CollectState::Done),
-                            }),
+                            Ok(mut cur) => Self::scan_advance(&mut cur, &scan)
+                                .await
+                                .map(|item| match item {
+                                    Ok(v) => (
+                                        Ok(v),
+                                        CollectState::Scanning(Box::new(cur)),
+                                    ),
+                                    Err(e) => (Err(e), CollectState::Done),
+                                }),
                         }
                     }
-                    CollectState::Scanning(mut cur) => Self::scan_advance(
-                        &mut cur,
-                        &scan,
-                        pred.as_ref(),
-                        extract.as_ref(),
-                    )
-                    .await
-                    .map(|item| match item {
-                        Ok(v) => (Ok(v), CollectState::Scanning(cur)),
-                        Err(e) => (Err(e), CollectState::Done),
-                    }),
+                    CollectState::Scanning(mut cur) => {
+                        Self::scan_advance(&mut cur, &scan).await.map(|item| {
+                            match item {
+                                Ok(v) => (Ok(v), CollectState::Scanning(cur)),
+                                Err(e) => (Err(e), CollectState::Done),
+                            }
+                        })
+                    }
                 }
             }
         })
@@ -2129,23 +2079,15 @@ impl BTree {
     /// when `!key.starts_with(prefix)`. For `Dir::Reverse`: computes
     /// `prefix.prefix_upper_bound()` as the seek target and advances
     /// backward with the same termination check.
-    fn collect_prefix_internal<'a, F, T>(
+    fn collect_prefix_internal<'a>(
         &'a self,
         root: NodeId,
         prefix: &'a Key,
         dir: Dir,
-        extract: F,
-    ) -> impl Stream<Item = Result<T>> + Send + 'a
-    where
-        F: Fn(&Key, &NodeData) -> Option<T> + Send + Sync + 'a,
-        T: Send + 'a,
-    {
-        let extract = Arc::new(extract);
-
-        futures::stream::unfold(CollectState::NeedSeek, move |state| {
-            let extract = Arc::clone(&extract);
-
-            async move {
+    ) -> impl Stream<Item = Result<(Key, NodeData)>> + Send + 'a {
+        futures::stream::unfold(
+            CollectState::NeedSeek,
+            move |state| async move {
                 match state {
                     CollectState::Done => None,
                     CollectState::NeedSeek => {
@@ -2164,36 +2106,32 @@ impl BTree {
                         };
                         match res {
                             Err(e) => Some((Err(e), CollectState::Done)),
-                            Ok(mut cur) => Self::prefix_advance(
-                                &mut cur,
-                                prefix,
-                                dir,
-                                extract.as_ref(),
-                            )
-                            .await
-                            .map(|item| match item {
-                                Ok(v) => (
-                                    Ok(v),
-                                    CollectState::Scanning(Box::new(cur)),
-                                ),
-                                Err(e) => (Err(e), CollectState::Done),
-                            }),
+                            Ok(mut cur) => {
+                                Self::prefix_advance(&mut cur, prefix, dir)
+                                    .await
+                                    .map(|item| match item {
+                                        Ok(v) => (
+                                            Ok(v),
+                                            CollectState::Scanning(Box::new(
+                                                cur,
+                                            )),
+                                        ),
+                                        Err(e) => (Err(e), CollectState::Done),
+                                    })
+                            }
                         }
                     }
-                    CollectState::Scanning(mut cur) => Self::prefix_advance(
-                        &mut cur,
-                        prefix,
-                        dir,
-                        extract.as_ref(),
-                    )
-                    .await
-                    .map(|item| match item {
-                        Ok(v) => (Ok(v), CollectState::Scanning(cur)),
-                        Err(e) => (Err(e), CollectState::Done),
-                    }),
+                    CollectState::Scanning(mut cur) => {
+                        Self::prefix_advance(&mut cur, prefix, dir).await.map(
+                            |item| match item {
+                                Ok(v) => (Ok(v), CollectState::Scanning(cur)),
+                                Err(e) => (Err(e), CollectState::Done),
+                            },
+                        )
+                    }
                 }
-            }
-        })
+            },
+        )
     }
 
     /// Finds the leftmost (smallest) key in the subtree rooted at `node_id`.
