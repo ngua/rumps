@@ -89,7 +89,7 @@ Read-only `global.*` ops (`get`, `data`, `order`, `query`, `collect`) currently 
 - [x] 8.2 Implement `global.collect`: build `Scan`, call `Transaction::collect` (which returns `Stream<Item = Result<(Key, Option<Value>)>>`). Map stream items to `(wire::Key, Option<wire::Value>)` using `.map_ok(...)`, serialize each to a JSON line, and return via `Body::from_stream()`.
 - [x] 8.3 Implement `local.collect`: same as above but on the shared in-memory `Database`. Prepend session internal ID to scan bounds, strip the session ID prefix from keys in the NDJSON output.
 - [x] 8.4 Implement `limit` support: wrap stream in `.take(limit)` when present
-- [ ] 8.5 Integration test: stream multiple entries, verify NDJSON format and ordering
+- [x] 8.5 Integration test: stream multiple entries, verify NDJSON format and ordering
 
 ## 9. Authentication
 
