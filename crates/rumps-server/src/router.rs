@@ -5,6 +5,7 @@ use axum::routing::{get, post};
 use axum::Json;
 use bytes::Bytes;
 
+use crate::auth::Auth;
 use crate::error::{Error, Result};
 use crate::rpc::Request;
 use crate::session::Gate;
@@ -34,6 +35,7 @@ impl Router {
 
     async fn rpc(
         State(state): State<AppState>,
+        _: Auth,
         gate: Gate,
         body: Bytes,
     ) -> Result<axum::response::Response> {
