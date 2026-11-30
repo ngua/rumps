@@ -87,8 +87,8 @@ Read-only `global.*` ops (`get`, `data`, `order`, `query`, `collect`) currently 
 
 - [x] 8.1 Implement `Scan` construction from wire fields using `rumps-types` types: `start`/`end` -> `Bounds::new(...)` with `Bound::Included`/`Bound::Excluded`/`Bound::Unbounded`; `dir` -> `Dir::Forward`/`Dir::Reverse` (see wire-encoding `Dir` spec); combine into `Scan::new(bounds, dir)`. Default to `Bounds::full()` and `Dir::Forward`.
 - [x] 8.2 Implement `global.collect`: build `Scan`, call `Transaction::collect` (which returns `Stream<Item = Result<(Key, Option<Value>)>>`). Map stream items to `(wire::Key, Option<wire::Value>)` using `.map_ok(...)`, serialize each to a JSON line, and return via `Body::from_stream()`.
-- [ ] 8.3 Implement `local.collect`: same as above but on the shared in-memory `Database`. Prepend session internal ID to scan bounds, strip the session ID prefix from keys in the NDJSON output.
-- [ ] 8.4 Implement `limit` support: wrap stream in `.take(limit)` when present
+- [x] 8.3 Implement `local.collect`: same as above but on the shared in-memory `Database`. Prepend session internal ID to scan bounds, strip the session ID prefix from keys in the NDJSON output.
+- [x] 8.4 Implement `limit` support: wrap stream in `.take(limit)` when present
 - [ ] 8.5 Integration test: stream multiple entries, verify NDJSON format and ordering
 
 ## 9. Authentication

@@ -40,6 +40,8 @@ pub enum Error {
     AddrParse(#[from] net::AddrParseError),
     #[error("{0}")]
     Io(#[from] io::Error),
+    #[error("internal error: {0}")]
+    Internal(String),
 }
 
 impl IntoResponse for Error {
@@ -60,7 +62,8 @@ impl IntoResponse for Error {
             | Self::ConfigParse(_)
             | Self::NoAuth
             | Self::AddrParse(_)
-            | Self::Io(_) => {
+            | Self::Io(_)
+            | Self::Internal(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, self.to_string())
             }
         };

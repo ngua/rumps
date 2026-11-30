@@ -5,11 +5,13 @@
 //! [`Request`] is deserialized; serde handles both dispatch and field extraction
 //! in a single step.
 
+use std::iter;
+use std::ops::Bound;
 use std::sync::Arc;
 
-use futures::future;
+use futures::{future, TryStreamExt};
 use rumps_storage::{IsolationLevel, Transaction};
-use rumps_types::Name;
+use rumps_types::{Bounds, Name, Subscript};
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
@@ -443,7 +445,90 @@ impl Request {
                         let name = Name::local(&name);
                         Handler::new(&ctx, &name).query(after).await
                     }
-                    Self::LocalCollect { .. } => todo!(),
+                    Self::LocalCollect {
+                        name,
+                        start,
+                        end,
+                        start_exclusive,
+                        end_inclusive,
+                        dir,
+                        limit,
+                    } => {
+                        let name = Name::local(&name);
+                        let iid = sess.internal_id;
+                        let pfx = Subscript::from(iid as i64);
+
+                        let prepend = |wk: wire::Key| -> rumps_types::Key {
+                            iter::once(pfx.clone())
+                                .chain(rumps_types::Key::from(wk))
+                                .collect()
+                        };
+
+                        let lo = match start {
+                            Some(k) if start_exclusive => {
+                                Bound::Excluded(prepend(k))
+                            }
+                            Some(k) => Bound::Included(prepend(k)),
+                            None => Bound::Included(
+                                iter::once(pfx.clone()).collect(),
+                            ),
+                        };
+                        let hi = match end {
+                            Some(k) if end_inclusive => {
+                                Bound::Included(prepend(k))
+                            }
+                            Some(k) => Bound::Excluded(prepend(k)),
+                            // Wraps on extremely unlikely `i64` overflow scenario
+                            // (i.e. if `iid == i64::MAX`);
+                            //
+                            // Would yield empty scan, not UB
+                            None => Bound::Excluded(
+                                iter::once(Subscript::from(iid as i64 + 1))
+                                    .collect(),
+                            ),
+                        };
+
+                        let scan = rumps_types::Scan::new(
+                            Bounds::new(lo, hi),
+                            dir.map_or(rumps_types::Dir::Forward, Into::into),
+                        );
+
+                        let db = state.sessions.locals_db.clone();
+                        let stream = wire::NdjsonStream::spawn(
+                            limit,
+                            |tx| async move {
+                                tx.drive(async {
+                                    db.collect(&name, scan)
+                                        .await
+                                        .map_err(Error::from)
+                                        .map(|s| {
+                                            s.map_err(Error::from).and_then(
+                                                move |(k, v)| {
+                                                    let r = if k.get(0)
+                                                        == Some(&pfx)
+                                                    {
+                                                        let k: rumps_types::Key =
+                                                            Vec::from(k)
+                                                                .into_iter()
+                                                                .skip(1)
+                                                                .collect();
+                                                        Ok((k, v))
+                                                    } else {
+                                                        Err(Error::Internal(
+                                                            "collect returned key outside session prefix".into(),
+                                                        ))
+                                                    };
+                                                    future::ready(r)
+                                                },
+                                            )
+                                        })
+                                })
+                                .await
+                            },
+                        );
+
+                        Ok(response::Response::Stream(stream))
+                    }
                 }
             }
         }
