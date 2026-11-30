@@ -1133,6 +1133,7 @@ impl TransactionBuilder {
             deleted_subtrees: Arc::new(RwLock::new(HashSet::new())),
             snapshot,
             start_time: Instant::now(),
+            owner: true,
         })
     }
 }
@@ -1169,7 +1170,6 @@ impl TransactionBuilder {
 /// # Ok::<(), rumps_storage::Error>(())
 /// # });
 /// ```
-#[derive(Clone)]
 pub struct Transaction {
     // Identity & Lifecycle
     id: TransactionId,
@@ -1193,6 +1193,32 @@ pub struct Transaction {
     snapshot: Arc<Snapshot>,
 
     start_time: Instant,
+
+    /// Whether this instance is the original (owning) handle. Only the owner
+    /// aborts the transaction on drop; clones are passive references. This
+    /// prevents the `Drop` impl from aborting a still-active transaction when
+    /// a clone handed to a closure is dropped before the owner commits.
+    owner: bool,
+}
+
+impl Clone for Transaction {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            state: Arc::clone(&self.state),
+            start_timestamp: self.start_timestamp,
+            db: self.db.clone(),
+            isolation: self.isolation,
+            conflict_strategy: self.conflict_strategy,
+            timeout: self.timeout,
+            retry_count: self.retry_count,
+            writes: Arc::clone(&self.writes),
+            deleted_subtrees: Arc::clone(&self.deleted_subtrees),
+            snapshot: Arc::clone(&self.snapshot),
+            start_time: self.start_time,
+            owner: false,
+        }
+    }
 }
 
 // Public API
@@ -1912,13 +1938,16 @@ impl Transaction {
     }
 }
 
+/// Only the owning handle aborts on drop; clones are passive. See the
+/// `Clone` impl and the `owner` field.
 impl Drop for Transaction {
     fn drop(&mut self) {
-        let still_active = self
-            .state
-            .try_read()
-            .is_ok_and(|s| *s == TransactionState::Active);
-        if still_active {
+        if self.owner
+            && self
+                .state
+                .try_read()
+                .is_ok_and(|s| *s == TransactionState::Active)
+        {
             if let Ok(mut s) = self.state.try_write() {
                 *s = TransactionState::Aborted;
             }
