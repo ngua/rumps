@@ -4,12 +4,19 @@
 //! that use JSON primitive inference for the common case and `$`-prefixed
 //! tags for exotic types (`Char`, `Json`).
 
+use std::future::Future;
 use std::ops::Bound;
+use std::pin::Pin;
 
+use bytes::Bytes;
+use futures::{pin_mut, Stream, StreamExt, TryStreamExt};
 use ordered_float::OrderedFloat;
 use rumps_types::Bounds;
 use serde::ser::SerializeMap;
 use serde::{de, Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use crate::error::Error;
 
 /// Wire-format wrapper for [`rumps_types::Subscript`] with JSON-native serialization.
 ///
@@ -519,6 +526,107 @@ impl Scan {
 impl From<Scan> for rumps_types::Scan {
     fn from(w: Scan) -> Self {
         w.0
+    }
+}
+
+/// Pre-serialized NDJSON byte stream for `collect` operations. Also see
+/// [`NdjsonSender`].
+///
+/// Owns the channel receiver; the producing task runs independently
+/// via [`NdjsonStream::spawn`].
+pub(crate) struct NdjsonStream(
+    pub(crate) Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>>,
+);
+
+impl NdjsonStream {
+    /// Spawns a background task and returns the receiving end as an
+    /// `NdjsonStream`. The closure receives an [`NdjsonSender`] and
+    /// must drive the source stream through it; this keeps the
+    /// non-`'static` borrow from `collect` confined to the spawned
+    /// task.
+    pub(crate) fn spawn<F, Fut>(limit: Option<u64>, f: F) -> Self
+    where
+        F: FnOnce(NdjsonSender) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(f(NdjsonSender(tx)));
+
+        let stream = futures::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        });
+
+        match limit {
+            Some(n) => Self(Box::pin(stream.take(n as usize))),
+            None => Self(Box::pin(stream)),
+        }
+    }
+}
+
+/// Sending half of an NDJSON channel; serializes `(Key, Option<Value>)`
+/// pairs to newline-delimited JSON bytes.
+///
+/// An alternative to this could be `async_stream`, but that's a fairly
+/// heavy dep and the channel approach works fine as well, despite a bit
+/// of overhead.
+pub(crate) struct NdjsonSender(mpsc::Sender<Result<Bytes, Error>>);
+
+#[derive(Serialize)]
+struct CollectEntry {
+    key: Key,
+    value: Option<Value>,
+}
+
+impl NdjsonSender {
+    /// Awaits `fut` for a `collect` stream, serializes each item to
+    /// an NDJSON line, and forwards the bytes through the channel.
+    pub(crate) async fn drive<F, S, E>(&self, fut: F)
+    where
+        F: Future<Output = Result<S, E>>,
+        E: Into<Error>,
+        S: Stream<
+                Item = Result<
+                    (rumps_types::Key, Option<rumps_types::Value>),
+                    E,
+                >,
+            > + Send,
+    {
+        match fut.await {
+            Ok(s) => {
+                pin_mut!(s);
+                let err = s
+                    .map(|r| {
+                        r.map_err(Into::into).and_then(|(k, v)| {
+                            Self::encode(Key::from(k), v.map(Value::from))
+                        })
+                    })
+                    .try_for_each(|bytes| {
+                        let tx = self.0.clone();
+                        async move {
+                            tx.send(Ok(bytes))
+                                .await
+                                .map_err(|_| Error::ClientDisconnected)
+                        }
+                    })
+                    .await;
+
+                if let Err(e) = err {
+                    let _ = self.0.send(Err(e)).await;
+                }
+            }
+            Err(e) => {
+                let _ = self.0.send(Err(e.into())).await;
+            }
+        }
+    }
+
+    fn encode(k: Key, v: Option<Value>) -> Result<Bytes, Error> {
+        serde_json::to_vec(&CollectEntry { key: k, value: v })
+            .map(|mut buf| {
+                buf.push(b'\n');
+                Bytes::from(buf)
+            })
+            .map_err(Error::Serialization)
     }
 }
 

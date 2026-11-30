@@ -3,17 +3,12 @@
 //! Each operation returns a typed struct. `Response` wraps all variants and
 //! implements `IntoResponse` to handle both JSON bodies and NDJSON streams.
 
-use std::pin::Pin;
-
 use axum::body::Body;
 use axum::http::header;
 use axum::response::IntoResponse;
 use axum::Json;
-use bytes::Bytes;
-use futures::Stream;
 use serde::Serialize;
 
-use crate::error::Result;
 use crate::wire;
 
 pub(crate) enum Response {
@@ -26,7 +21,7 @@ pub(crate) enum Response {
     Order(Order),
     Query(Query),
     ListGlobals(ListGlobals),
-    Stream(NdjsonStream),
+    Stream(wire::NdjsonStream),
 }
 
 impl IntoResponse for Response {
@@ -92,8 +87,3 @@ pub(crate) struct Query {
 pub(crate) struct ListGlobals {
     pub(crate) globals: Vec<String>,
 }
-
-/// Pre-serialized NDJSON byte stream.
-pub(crate) struct NdjsonStream(
-    pub(crate) Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>,
-);

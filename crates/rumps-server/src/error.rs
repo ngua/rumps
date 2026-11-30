@@ -32,6 +32,10 @@ pub enum Error {
     TxnBusy,
     #[error("{0}")]
     Storage(#[from] rumps_storage::Error),
+    #[error("response serialization failed: {0}")]
+    Serialization(#[from] serde_json::Error),
+    #[error("client disconnected")]
+    ClientDisconnected,
     #[error("invalid bind address: {0}")]
     AddrParse(#[from] net::AddrParseError),
     #[error("{0}")]
@@ -49,10 +53,16 @@ impl IntoResponse for Error {
             Self::TxnRequired => (StatusCode::FORBIDDEN, self.to_string()),
             Self::TxnNotFound => (StatusCode::GONE, self.to_string()),
             Self::TxnBusy => (StatusCode::CONFLICT, self.to_string()),
-            Self::Storage(_) => {
+            Self::Storage(_)
+            | Self::Serialization(_)
+            | Self::ClientDisconnected
+            | Self::ConfigIo(..)
+            | Self::ConfigParse(_)
+            | Self::NoAuth
+            | Self::AddrParse(_)
+            | Self::Io(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, self.to_string())
             }
-            _ => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
         };
 
         (status, Json(serde_json::json!({"error": msg}))).into_response()

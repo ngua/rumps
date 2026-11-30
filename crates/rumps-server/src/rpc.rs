@@ -324,7 +324,48 @@ impl Request {
                             }
                         }
                     }
-                    Self::GlobalCollect { .. } => todo!(),
+                    Self::GlobalCollect {
+                        txn,
+                        name,
+                        start,
+                        end,
+                        start_exclusive,
+                        end_inclusive,
+                        dir,
+                        limit,
+                    } => {
+                        let name = Name::global(&name);
+                        let scan = wire::Scan::new(
+                            start,
+                            end,
+                            start_exclusive,
+                            end_inclusive,
+                            dir,
+                        );
+
+                        let stream = match txn {
+                            Some(id) => {
+                                let txn = state.txns.get(&id, sess.id)?;
+                                wire::NdjsonStream::spawn(
+                                    limit,
+                                    |tx| async move {
+                                        tx.drive(txn.collect(&name, scan)).await
+                                    },
+                                )
+                            }
+                            None => {
+                                let db = state.db.clone();
+                                wire::NdjsonStream::spawn(
+                                    limit,
+                                    |tx| async move {
+                                        tx.drive(db.collect(&name, scan)).await
+                                    },
+                                )
+                            }
+                        };
+
+                        Ok(response::Response::Stream(stream))
+                    }
                     Self::GlobalList => {
                         Handler::<Transaction>::list_globals(&state.db).await
                     }
