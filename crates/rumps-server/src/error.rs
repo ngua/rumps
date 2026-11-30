@@ -20,6 +20,10 @@ pub enum Error {
     NoAuth,
     #[error("{0}")]
     BadRequest(String),
+    #[error("authentication required")]
+    AuthRequired,
+    #[error("invalid authentication token")]
+    AuthInvalid,
     #[error("session token required")]
     SessionRequired,
     #[error("session expired or not found")]
@@ -48,6 +52,9 @@ impl IntoResponse for Error {
     fn into_response(self) -> axum::response::Response {
         let (status, msg) = match &self {
             Self::BadRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),
+            Self::AuthRequired | Self::AuthInvalid => {
+                (StatusCode::UNAUTHORIZED, self.to_string())
+            }
             Self::SessionRequired => {
                 (StatusCode::UNAUTHORIZED, self.to_string())
             }

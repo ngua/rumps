@@ -93,7 +93,7 @@ Read-only `global.*` ops (`get`, `data`, `order`, `query`, `collect`) currently 
 
 ## 9. Authentication
 
-- [ ] 9.1 Implement `Auth` Axum extractor (`impl FromRequestParts`): reads `Authorization: Bearer <token>` from the request, compares to the configured token, and produces a typed `Auth` value on success or returns `401` on failure. In `--no-auth` mode, the extractor always succeeds with a default `Auth` context.
+- [x] 9.1 Implement `Auth` Axum extractor (`impl FromRequestParts`): reads `Authorization: Bearer <token>` from the request, compares to the configured token, and produces a typed `Auth` value on success or returns `401` on failure. In `--no-auth` mode, the extractor always succeeds with a default `Auth` context.
 - [ ] 9.2 Add `Auth` extractor to the `rpc` signature. Handlers for health and status omit it, naturally bypassing auth with no special logic.
 - [ ] 9.3 Refuse to start without auth config and without `--no-auth`; print loud warning to stderr when `--no-auth`
 

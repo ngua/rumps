@@ -6,6 +6,7 @@
 
 //! HTTP RPC server for remote RUMPS database access.
 
+pub(crate) mod auth;
 pub mod config;
 pub mod error;
 pub(crate) mod handler;
@@ -111,6 +112,7 @@ pub(crate) struct AppState {
     pub(crate) config: Config,
     pub(crate) sessions: Arc<session::Manager>,
     pub(crate) txns: Arc<transaction::Store>,
+    pub(crate) no_auth: bool,
 }
 
 impl AppState {
@@ -180,6 +182,7 @@ impl Server {
             config: self.config,
             sessions,
             txns,
+            no_auth: self.no_auth,
         };
 
         let app = state.into_router();
