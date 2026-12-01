@@ -748,7 +748,7 @@ mod tests {
 
     #[test]
     fn round_trip_all_variants() {
-        let cases = vec![
+        let cases = [
             Subscript(rumps_types::Subscript::Boolean(false)),
             Subscript(rumps_types::Subscript::Number(OrderedFloat(-10.0))),
             Subscript(rumps_types::Subscript::Number(OrderedFloat(0.0))),
@@ -1041,7 +1041,7 @@ mod tests {
 
     #[test]
     fn incr_round_trip() {
-        let cases = vec![
+        let cases = [
             Increment(rumps_types::Increment::Integer(0)),
             Increment(rumps_types::Increment::Integer(-100)),
             Increment(rumps_types::Increment::Double(OrderedFloat(3.14))),
@@ -1064,7 +1064,7 @@ mod tests {
         ];
         cases.iter().for_each(|(status, code)| {
             let ws = DataStatus::from(*status);
-            assert_eq!(serde_json::to_value(&ws).unwrap(), json!(code));
+            assert_eq!(serde_json::to_value(ws).unwrap(), json!(code));
         });
     }
 
@@ -1110,7 +1110,7 @@ mod tests {
         .iter()
         .for_each(|status| {
             let ws = DataStatus::from(*status);
-            let json = serde_json::to_value(&ws).unwrap();
+            let json = serde_json::to_value(ws).unwrap();
             let back: DataStatus = serde_json::from_value(json).unwrap();
             assert_eq!(ws, back);
         });
