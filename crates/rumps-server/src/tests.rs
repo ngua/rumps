@@ -1,4 +1,5 @@
 mod session;
+mod transaction;
 
 use std::sync::Arc;
 
@@ -7,7 +8,7 @@ use axum::http::{self, Request, StatusCode};
 use tower::ServiceExt;
 
 use crate::config::Config;
-use crate::{session as sess, transaction, AppState};
+use crate::{session as sess, AppState};
 
 struct Harness {
     state: AppState,
@@ -20,7 +21,7 @@ impl Harness {
             db: rumps_storage::Database::in_memory().unwrap(),
             config: Config::default(),
             sessions: Arc::new(sess::Manager::new().unwrap()),
-            txns: Arc::new(transaction::Store::new()),
+            txns: Arc::new(crate::transaction::Store::new()),
             no_auth: true,
         };
         let router = state.clone().into_router();
@@ -55,5 +56,13 @@ impl Harness {
             .await;
         assert_eq!(status, StatusCode::OK);
         body["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn start_txn(&self, sid: &str) -> String {
+        let (status, body) = self
+            .rpc(Some(sid), serde_json::json!({"op": "txn.start"}))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        body["txn"].as_str().unwrap().to_owned()
     }
 }
