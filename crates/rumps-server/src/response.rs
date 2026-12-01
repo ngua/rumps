@@ -87,3 +87,14 @@ pub(crate) struct Query {
 pub(crate) struct ListGlobals {
     pub(crate) globals: Vec<String>,
 }
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Health {
+    ok: bool,
+}
+
+impl Health {
+    pub(crate) fn ok() -> Self {
+        Self { ok: true }
+    }
+}

@@ -9,7 +9,7 @@ use crate::auth::Auth;
 use crate::error::{Error, Result};
 use crate::rpc::Request;
 use crate::session::Gate;
-use crate::AppState;
+use crate::{response, AppState};
 
 /// HTTP router for the RUMPS server.
 pub(crate) struct Router;
@@ -24,8 +24,8 @@ impl Router {
             .with_state(state)
     }
 
-    async fn health() -> Json<serde_json::Value> {
-        Json(serde_json::json!({"ok": true}))
+    async fn health() -> Json<response::Health> {
+        Json(response::Health::ok())
     }
 
     async fn status(
