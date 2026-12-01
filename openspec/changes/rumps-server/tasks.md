@@ -114,9 +114,9 @@ Read-only `global.*` ops (`get`, `data`, `order`, `query`, `collect`) currently 
 - [x] 12.1 End-to-end test: session lifecycle (start, use, end)
 - [x] 12.2 End-to-end test: transaction lifecycle (start, global ops, commit/rollback)
 - [x] 12.3 End-to-end test: local ops across sessions (isolation check)
-- [ ] 12.4 End-to-end test: wire encoding round-trips (all type variants including tags)
-- [ ] 12.5 End-to-end test: NDJSON streaming with bounded scans
-- [ ] 12.6 End-to-end test: error responses (missing txn, expired session, write conflict)
+- [x] 12.4 End-to-end test: wire encoding round-trips (all type variants including tags)
+- [x] 12.5 End-to-end test: NDJSON streaming with bounded scans
+- [x] 12.6 End-to-end test: error responses (missing txn, expired session, write conflict)
 - [ ] 12.7 End-to-end test: auth (valid token, invalid token, missing token, `--no-auth`)
 - [ ] 12.8 End-to-end test: NDJSON streaming disconnection/partial read (client disconnects mid-stream; verify server does not leak resources)
 

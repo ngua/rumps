@@ -1,3 +1,4 @@
+mod error;
 mod local;
 mod session;
 mod transaction;
@@ -48,6 +49,29 @@ impl Harness {
         let status = resp.status();
         let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         let json = serde_json::from_slice(&bytes).unwrap();
+        (status, json)
+    }
+
+    async fn rpc_raw(
+        &self,
+        session: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder()
+            .method(http::Method::POST)
+            .uri("/rpc")
+            .header("content-type", "application/json");
+
+        if let Some(sid) = session {
+            req = req.header("x-session-id", sid);
+        }
+
+        let req = req.body(Body::from(body.to_owned())).unwrap();
+        let resp = self.router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let json =
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({}));
         (status, json)
     }
 
