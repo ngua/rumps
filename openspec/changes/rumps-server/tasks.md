@@ -118,7 +118,7 @@ Read-only `global.*` ops (`get`, `data`, `order`, `query`, `collect`) currently 
 - [x] 12.5 End-to-end test: NDJSON streaming with bounded scans
 - [x] 12.6 End-to-end test: error responses (missing txn, expired session, write conflict)
 - [x] 12.7 End-to-end test: auth (valid token, invalid token, missing token, `--no-auth`)
-- [ ] 12.8 End-to-end test: NDJSON streaming disconnection/partial read (client disconnects mid-stream; verify server does not leak resources)
+- [x] 12.8 End-to-end test: NDJSON streaming disconnection/partial read (client disconnects mid-stream; verify server does not leak resources)
 
 ## 13. Observability
 
@@ -138,9 +138,9 @@ Read-only `global.*` ops (`get`, `data`, `order`, `query`, `collect`) currently 
 
 ## 16. Client Module (`rumps_server::client`)
 
-- [ ] 16.1 Add `reqwest` (with `json`, `stream` features) and `futures` as optional workspace/crate dependencies behind a `client` feature flag; gate `src/client.rs` module with `#[cfg(feature = "client")]`. Create `Client` struct (holds `reqwest::Client`, base URL, session token, optional auth token; not `Clone`) and `pub(crate)` RPC helper method that attaches `X-Session-Id` and `Authorization` headers, sends `POST /rpc`, and deserializes the response (or maps error bodies to `client::Error`)
+- [ ] 16.1 Add `reqwest` (with `json`, `stream` features) and `futures` as optional workspace/crate dependencies behind a `client` feature flag; gate `src/client.rs` module with `#[cfg(feature = "client")]`. Define `AuthProvider` trait (`fn apply(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder`) and `AuthMethod` enum (`Bearer(String)`, `None`, `Custom(Arc<dyn AuthProvider>)`). Create `Client` struct (holds `reqwest::Client`, base URL, session token, `AuthMethod`; not `Clone`) and `pub(crate)` RPC helper method that applies `AuthMethod` and attaches `X-Session-Id`, sends `POST /rpc`, and deserializes the response (or maps error bodies to `client::Error`)
 - [ ] 16.2 Define `client::Error` enum covering transport errors (`reqwest::Error`), server errors (HTTP status + `{"error": "..."}` body), and deserialization failures. Implement `From<reqwest::Error>`, `std::error::Error`, and accessors `.status()` / `.message()`. Define `client::Result<T>` alias.
-- [ ] 16.3 Implement `ClientBuilder` with `.url()`, `.auth(token)`, `.timeout(duration)`, `.connect().await` (sends `session.start`, stores token). Implement `Client::connect(url)` shorthand.
+- [ ] 16.3 Implement `ClientBuilder` with `.url()`, `.auth(AuthMethod)`, `.timeout(duration)`, `.connect().await` (sends `session.start`, stores token). Default `AuthMethod` is `None` when `.auth()` is not called. Implement `Client::connect(url)` shorthand.
 - [ ] 16.4 Implement `Client::close()` (sends `session.end`, consumes `Client`). Implement `Drop` for `Client`: if not explicitly closed, `tokio::spawn` a fire-and-forget `session.end` request.
 - [ ] 16.5 Implement `RemoteTxn` struct (holds reference to client internals + transaction token; not `Clone`). Implement `RemoteTxn::commit(self)` and `RemoteTxn::rollback(self)` (both consume `self` by move; send `txn.commit` / `txn.rollback`). Implement `Drop`: if neither commit nor rollback consumed the value, spawn background `txn.rollback`.
 - [ ] 16.6 Implement `Client::transaction()` (CPS-style): sends `txn.start`, constructs `RemoteTxn`, passes `&RemoteTxn` to the closure, commits on `Ok`, rolls back on `Err` or panic.

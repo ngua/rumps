@@ -172,6 +172,26 @@ A first-party Rust client in `rumps_server::client` provides an ergonomic API th
 
 **HTTP client:** `reqwest` (async API). De-facto Rust HTTP client; supports streaming response bodies (needed for NDJSON `collect`) and integrates with `tokio`.
 
+**Auth method:** The server supports pluggable auth (see section 7), so the client must not assume bearer tokens. `ClientBuilder::auth()` accepts an `AuthMethod` enum:
+
+```rust
+trait AuthProvider: Send + Sync {
+    fn apply(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder;
+}
+
+enum AuthMethod {
+    Bearer(String),
+    None,
+    Custom(Arc<dyn AuthProvider>),
+}
+```
+
+- `AuthMethod::Bearer(token)` attaches `Authorization: Bearer <token>` to every request. This is the common case for servers using the built-in config-file auth.
+- `AuthMethod::None` sends no auth headers. For servers started with `--no-auth`.
+- `AuthMethod::Custom(provider)` delegates to a user-supplied `AuthProvider` impl, which can apply arbitrary headers, query params, or request transformations. This matches whatever custom `Auth` extractor the server has been built with.
+
+When `.auth()` is not called on the builder, the default is `AuthMethod::None`.
+
 **Session auto-management:** `Client` owns a server session. `ClientBuilder::connect()` sends `session.start` and stores the token; `Client::close()` sends `session.end`. The `X-Session-Id` header is attached to every request automatically. On `Drop`, if the session has not been explicitly closed, a background `tokio::spawn` sends `session.end` as best-effort cleanup; the server's reaper handles the case where this fails.
 
 **Transaction styles:** Two styles, mirroring the native API:

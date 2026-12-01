@@ -6,7 +6,7 @@
 ```rust
 let client = Client::builder()
     .url("http://localhost:7700")
-    .auth("my-token")
+    .auth(AuthMethod::Bearer("my-token".into()))
     .timeout(Duration::from_secs(30))
     .connect()
     .await?;
@@ -18,13 +18,46 @@ let client = Client::builder()
 - **WHEN** `ClientBuilder::connect()` is called with a valid URL
 - **THEN** the client sends `{"op": "session.start"}` to `POST /rpc`, stores the session token from the response, and returns `Ok(Client)`
 
-#### Scenario: Connection with auth
-- **WHEN** `ClientBuilder::auth(token)` is set
+#### Scenario: Connection with bearer auth
+- **WHEN** `ClientBuilder::auth(AuthMethod::Bearer(token))` is set
 - **THEN** all requests include the `Authorization: Bearer <token>` header
+
+#### Scenario: Connection with no auth
+- **WHEN** `ClientBuilder::auth(AuthMethod::None)` is set, or `.auth()` is not called
+- **THEN** no authentication headers are attached to requests
+
+#### Scenario: Connection with custom auth
+- **WHEN** `ClientBuilder::auth(AuthMethod::Custom(provider))` is set with a user-supplied `AuthProvider`
+- **THEN** every outgoing request is passed through `provider.apply()` before sending, allowing the provider to attach arbitrary headers or other request modifications matching the server's custom auth scheme
 
 #### Scenario: Server unreachable
 - **WHEN** `ClientBuilder::connect()` is called but the server is unreachable
 - **THEN** the client returns `Err` with a connection error
+
+### Requirement: AuthMethod enum and AuthProvider trait
+The client SHALL define an `AuthMethod` enum and an `AuthProvider` trait for pluggable authentication, matching the server's support for custom auth extractors.
+
+```rust
+pub trait AuthProvider: Send + Sync {
+    fn apply(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder;
+}
+
+pub enum AuthMethod {
+    Bearer(String),
+    None,
+    Custom(Arc<dyn AuthProvider>),
+}
+```
+
+`AuthMethod::Bearer(token)` attaches `Authorization: Bearer <token>` to every request. `AuthMethod::None` sends no auth headers. `AuthMethod::Custom(provider)` delegates to a user-supplied `AuthProvider` impl. The default when `.auth()` is not called on the builder is `AuthMethod::None`.
+
+#### Scenario: Custom AuthProvider for JWT
+- **WHEN** a user implements `AuthProvider` to attach a JWT from a token source
+- **THEN** every request the client sends passes through that implementation, and the server's corresponding custom `Auth` extractor validates the JWT
+
+#### Scenario: Custom AuthProvider for mTLS headers
+- **WHEN** a user implements `AuthProvider` that attaches client certificate metadata headers
+- **THEN** those headers are present on every outgoing request
 
 ### Requirement: Client close and Drop
 `Client::close()` SHALL send `session.end` to the server and consume the `Client`. If a `Client` is dropped without calling `.close()`, the `Drop` impl SHALL spawn a background `tokio::spawn` task to send `session.end` as best-effort cleanup. The server's session reaper handles the case where this fails.
