@@ -34,6 +34,8 @@ use error::{Error, Result};
 use rumps_storage::Database;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::signal::unix;
 use uuid::Uuid;
 
 /// Phantom-typed wrapper around [`Uuid`] for domain-specific token safety.
@@ -201,7 +203,31 @@ impl Server {
     }
 
     async fn shutdown_signal() {
-        tokio::signal::ctrl_c().await.ok();
-        tracing::info!("shutdown signal received");
+        #[cfg(unix)]
+        match unix::signal(unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        tracing::info!("shutting down (SIGINT)");
+                    },
+                    _ = sigterm.recv() => {
+                        tracing::info!("shutting down (SIGTERM)");
+                    },
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "SIGTERM handler unavailable: {e}; falling back to SIGINT"
+                );
+                tokio::signal::ctrl_c().await.ok();
+                tracing::info!("shutting down (SIGINT)");
+            }
+        }
+
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await.ok();
+            tracing::info!("shutting down (SIGINT)");
+        }
     }
 }
