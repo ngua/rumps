@@ -95,11 +95,11 @@ Read-only `global.*` ops (`get`, `data`, `order`, `query`, `collect`) currently 
 
 - [x] 9.1 Implement `Auth` Axum extractor (`impl FromRequestParts`): reads `Authorization: Bearer <token>` from the request, compares to the configured token, and produces a typed `Auth` value on success or returns `401` on failure. In `--no-auth` mode, the extractor always succeeds with a default `Auth` context.
 - [x] 9.2 Add `Auth` extractor to the `rpc` signature. Handlers for health and status omit it, naturally bypassing auth with no special logic.
-- [ ] 9.3 Refuse to start without auth config and without `--no-auth`; print loud warning to stderr when `--no-auth`
+- [x] 9.3 Refuse to start without auth config and without `--no-auth`; print loud warning to stderr when `--no-auth`
 
 ## 10. Error Handling
 
-- [ ] 10.1 Implement `StorageError` -> HTTP status code mapping (per server-errors spec) in the unified `error::Error` type
+- [x] 10.1 Implement `StorageError` -> HTTP status code mapping (per server-errors spec) in the unified `error::Error` type
 - [ ] 10.2 Implement `IntoResponse` for `error::Error`, producing `{"error": "..."}` JSON bodies with appropriate HTTP status codes
 - [ ] 10.3 Wire up error handling in all op handlers: convert `rumps_types::Error` to `error::Error`. All fallible functions use the crate's `Result` alias (`use error::Result`); use `result::Result` when `std`'s `Result` is needed.
 - [ ] 10.4 Handle request validation errors (missing fields, bad JSON, unknown ops) as `400`

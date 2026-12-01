@@ -3,14 +3,16 @@
 #![allow(missing_docs)]
 
 use std::path::PathBuf;
-use std::{io, net};
+use std::{io, net, result};
 
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
+use rumps_types::StorageError;
+use thiserror::Error;
 
 /// Unified error type for the RUMPS server.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Error)]
 pub enum Error {
     #[error("failed to read config file `{0}`: {1}")]
     ConfigIo(PathBuf, io::Error),
@@ -62,8 +64,32 @@ impl IntoResponse for Error {
             Self::TxnRequired => (StatusCode::FORBIDDEN, self.to_string()),
             Self::TxnNotFound => (StatusCode::GONE, self.to_string()),
             Self::TxnBusy => (StatusCode::CONFLICT, self.to_string()),
-            Self::Storage(_)
-            | Self::Serialization(_)
+            Self::Storage(ref inner) => {
+                let rumps_storage::Error::Storage(ref se) = *inner;
+                let status = match se {
+                    StorageError::WriteConflict { .. } => StatusCode::CONFLICT,
+                    StorageError::TransactionNotActive { .. } => {
+                        StatusCode::GONE
+                    }
+                    StorageError::TransactionTimeout { .. } => {
+                        StatusCode::REQUEST_TIMEOUT
+                    }
+                    StorageError::GlobalRequiresTransaction
+                    | StorageError::WrongValueType { .. }
+                    | StorageError::InvalidOperation(_)
+                    | StorageError::InvalidConfiguration(_)
+                    | StorageError::IntegerOverflow { .. }
+                    | StorageError::FloatConversion { .. } => {
+                        StatusCode::BAD_REQUEST
+                    }
+                    StorageError::TooManyConcurrentTransactions { .. } => {
+                        StatusCode::TOO_MANY_REQUESTS
+                    }
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (status, self.to_string())
+            }
+            Self::Serialization(_)
             | Self::ClientDisconnected
             | Self::ConfigIo(..)
             | Self::ConfigParse(_)
@@ -79,11 +105,11 @@ impl IntoResponse for Error {
     }
 }
 
-impl From<rumps_types::StorageError> for Error {
-    fn from(e: rumps_types::StorageError) -> Self {
+impl From<StorageError> for Error {
+    fn from(e: StorageError) -> Self {
         Self::Storage(e.into())
     }
 }
 
 /// Convenience alias for `Result<T, Error>`.
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = result::Result<T, Error>;
