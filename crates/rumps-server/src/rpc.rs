@@ -593,11 +593,10 @@ impl Request {
                         let stream = wire::NdjsonStream::spawn(
                             limit,
                             |tx| async move {
-                                tx.drive(async {
+                                tx.drive(
                                     db.collect(&name, scan)
-                                        .await
                                         .map_err(Error::from)
-                                        .map(|s| {
+                                        .map_ok(|s| {
                                             s.map_err(Error::from).and_then(
                                                 move |(k, v)| {
                                                     let r = if k.get(0)
@@ -617,8 +616,8 @@ impl Request {
                                                     future::ready(r)
                                                 },
                                             )
-                                        })
-                                })
+                                        }),
+                                )
                                 .await
                             },
                         );
