@@ -107,7 +107,7 @@ Read-only `global.*` ops (`get`, `data`, `order`, `query`, `collect`) currently 
 ## 11. Admin Endpoints
 
 - [x] 11.1 Implement `GET /health` returning `{"ok": true}`
-- [ ] 11.2 Implement `GET /status` (requires `Auth`) returning JSON with: `session-count`, `transaction-count`, and `DatabaseStats` fields: `root-count`, `active-txns`, `dirty` (write/flush counts; persistent DBs only), `storage` (page count, file size; persistent DBs only), `in-memory`. B-tree stats (`btree`) are only populated with the `rumps-storage` `debug` feature (adds write-lock overhead; not for production); B-tree stats are empty when the feature is off (we cannot detect this, so `btree` is included in the response regardless).
+- [x] 11.2 Implement `GET /status` (requires `Auth`) returning JSON with: `session-count`, `transaction-count`, and `DatabaseStats` fields: `root-count`, `active-txns`, `dirty` (write/flush counts; persistent DBs only), `storage` (page count, file size; persistent DBs only), `in-memory`. B-tree stats (`btree`) are only populated with the `rumps-storage` `debug` feature (adds write-lock overhead; not for production); B-tree stats are empty when the feature is off (we cannot detect this, so `btree` is included in the response regardless).
 
 ## 12. Integration Tests
 

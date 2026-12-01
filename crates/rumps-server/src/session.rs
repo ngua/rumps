@@ -115,6 +115,11 @@ impl Manager {
         })
     }
 
+    /// Returns the number of active sessions.
+    pub(crate) fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
     /// Creates a new session and returns its external token.
     pub(crate) fn create(&self) -> Id<response::Session> {
         let id = Id::new();

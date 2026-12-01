@@ -9,7 +9,7 @@ use crate::auth::Auth;
 use crate::error::{Error, Result};
 use crate::rpc::Request;
 use crate::session::Gate;
-use crate::{response, AppState};
+use crate::{response, status, AppState};
 
 /// HTTP router for the RUMPS server.
 pub(crate) struct Router;
@@ -29,11 +29,15 @@ impl Router {
     }
 
     async fn status(
-        State(_state): State<AppState>,
+        State(state): State<AppState>,
         _: Auth,
-    ) -> Json<serde_json::Value> {
-        // Stub; filled in once session/transaction managers land (task 11.2).
-        Json(serde_json::json!({}))
+    ) -> Json<status::Status> {
+        let db_stats = state.db.debug().await;
+        Json(status::Status::new(
+            state.sessions.len(),
+            state.txns.len(),
+            db_stats,
+        ))
     }
 
     async fn rpc(

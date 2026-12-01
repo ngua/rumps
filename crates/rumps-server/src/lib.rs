@@ -14,6 +14,7 @@ pub(crate) mod response;
 pub(crate) mod router;
 pub(crate) mod rpc;
 pub(crate) mod session;
+pub(crate) mod status;
 pub(crate) mod transaction;
 pub(crate) mod wire;
 
