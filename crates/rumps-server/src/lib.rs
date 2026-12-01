@@ -18,6 +18,9 @@ pub(crate) mod status;
 pub(crate) mod transaction;
 pub(crate) mod wire;
 
+#[cfg(test)]
+mod tests;
+
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::net::SocketAddr;

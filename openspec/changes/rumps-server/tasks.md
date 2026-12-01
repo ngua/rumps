@@ -111,7 +111,7 @@ Read-only `global.*` ops (`get`, `data`, `order`, `query`, `collect`) currently 
 
 ## 12. Integration Tests
 
-- [ ] 12.1 End-to-end test: session lifecycle (start, use, end)
+- [x] 12.1 End-to-end test: session lifecycle (start, use, end)
 - [ ] 12.2 End-to-end test: transaction lifecycle (start, global ops, commit/rollback)
 - [ ] 12.3 End-to-end test: local ops across sessions (isolation check)
 - [ ] 12.4 End-to-end test: wire encoding round-trips (all type variants including tags)

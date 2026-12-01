@@ -1,0 +1,59 @@
+mod session;
+
+use std::sync::Arc;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{self, Request, StatusCode};
+use tower::ServiceExt;
+
+use crate::config::Config;
+use crate::{session as sess, transaction, AppState};
+
+struct Harness {
+    state: AppState,
+    router: axum::Router,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        let state = AppState {
+            db: rumps_storage::Database::in_memory().unwrap(),
+            config: Config::default(),
+            sessions: Arc::new(sess::Manager::new().unwrap()),
+            txns: Arc::new(transaction::Store::new()),
+            no_auth: true,
+        };
+        let router = state.clone().into_router();
+        Self { state, router }
+    }
+
+    async fn rpc(
+        &self,
+        session: Option<&str>,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder()
+            .method(http::Method::POST)
+            .uri("/rpc")
+            .header("content-type", "application/json");
+
+        if let Some(sid) = session {
+            req = req.header("x-session-id", sid);
+        }
+
+        let req = req.body(Body::from(body.to_string())).unwrap();
+        let resp = self.router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap();
+        (status, json)
+    }
+
+    async fn start_session(&self) -> String {
+        let (status, body) = self
+            .rpc(None, serde_json::json!({"op": "session.start"}))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        body["id"].as_str().unwrap().to_owned()
+    }
+}
