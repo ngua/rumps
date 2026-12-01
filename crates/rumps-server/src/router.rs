@@ -4,6 +4,9 @@ use axum::extract::State;
 use axum::routing::{get, post};
 use axum::Json;
 use bytes::Bytes;
+use futures::TryFutureExt;
+use tracing::Instrument;
+use uuid::Uuid;
 
 use crate::auth::Auth;
 use crate::error::{Error, Result};
@@ -49,8 +52,28 @@ impl Router {
         let req = serde_json::from_slice::<Request>(&body)
             .map_err(|e| Error::BadRequest(e.to_string()))?;
 
+        let span = tracing::info_span!(
+            "rpc",
+            req = %Uuid::new_v4(),
+            op = req.name(),
+            session = tracing::field::Empty,
+            txn = tracing::field::Empty,
+        );
+        if let Some(s) = gate.0.as_ref() {
+            span.record("session", tracing::field::display(s.id));
+        }
+        if let Some(t) = req.txn() {
+            span.record("txn", tracing::field::display(t));
+        }
+
         req.dispatch(&state, gate)
+            .map_ok(|(resp, trace)| {
+                if let Some(t) = trace {
+                    t.emit();
+                }
+                axum::response::IntoResponse::into_response(resp)
+            })
+            .instrument(span)
             .await
-            .map(axum::response::IntoResponse::into_response)
     }
 }

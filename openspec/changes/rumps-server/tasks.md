@@ -122,9 +122,9 @@ Read-only `global.*` ops (`get`, `data`, `order`, `query`, `collect`) currently 
 
 ## 13. Observability
 
-- [ ] 13.1 Add `tracing` dependency; set up `tracing-subscriber` in `main.rs` with structured JSON logging
-- [ ] 13.2 Instrument `rpc` with a `tracing::Span` per request containing: op name, session ID, transaction ID (when present), and a generated request ID
-- [ ] 13.3 Add `tracing` spans to session and transaction lifecycle events (create, destroy, reap, commit, rollback)
+- [x] 13.1 Add `tracing` dependency; set up `tracing-subscriber` in `main.rs` with structured JSON logging
+- [x] 13.2 Instrument `rpc` with a `tracing::Span` per request containing: op name, session ID, transaction ID (when present), and a generated request ID
+- [x] 13.3 Add `tracing` spans to session and transaction lifecycle events (create, destroy, reap, commit, rollback)
 
 ## 14. Graceful Shutdown
 

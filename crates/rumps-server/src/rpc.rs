@@ -9,7 +9,7 @@ use std::iter;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use futures::{future, TryStreamExt};
+use futures::{future, TryFutureExt, TryStreamExt};
 use rumps_storage::{IsolationLevel, Transaction};
 use rumps_types::{Bounds, Name, Subscript};
 use serde::Deserialize;
@@ -148,15 +148,60 @@ pub(crate) enum Request {
 }
 
 impl Request {
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::SessionStart => "session.start",
+            Self::SessionEnd => "session.end",
+            Self::TxnStart { .. } => "txn.start",
+            Self::TxnCommit { .. } => "txn.commit",
+            Self::TxnRollback { .. } => "txn.rollback",
+            Self::GlobalGet { .. } => "global.get",
+            Self::GlobalSet { .. } => "global.set",
+            Self::GlobalIncrement { .. } => "global.increment",
+            Self::GlobalKill { .. } => "global.kill",
+            Self::GlobalData { .. } => "global.data",
+            Self::GlobalOrder { .. } => "global.order",
+            Self::GlobalQuery { .. } => "global.query",
+            Self::GlobalCollect { .. } => "global.collect",
+            Self::GlobalList => "global.list",
+            Self::LocalGet { .. } => "local.get",
+            Self::LocalSet { .. } => "local.set",
+            Self::LocalIncrement { .. } => "local.increment",
+            Self::LocalKill { .. } => "local.kill",
+            Self::LocalData { .. } => "local.data",
+            Self::LocalOrder { .. } => "local.order",
+            Self::LocalQuery { .. } => "local.query",
+            Self::LocalCollect { .. } => "local.collect",
+        }
+    }
+
+    pub(crate) fn txn(&self) -> Option<Id<response::Txn>> {
+        match self {
+            Self::TxnCommit { txn } | Self::TxnRollback { txn } => Some(*txn),
+            Self::GlobalSet { txn, .. }
+            | Self::GlobalIncrement { txn, .. }
+            | Self::GlobalKill { txn, .. } => Some(*txn),
+            Self::GlobalGet { txn, .. }
+            | Self::GlobalData { txn, .. }
+            | Self::GlobalOrder { txn, .. }
+            | Self::GlobalQuery { txn, .. }
+            | Self::GlobalCollect { txn, .. } => *txn,
+            _ => None,
+        }
+    }
+
     pub(crate) async fn dispatch(
         self,
         state: &AppState,
         gate: Gate,
-    ) -> Result<response::Response> {
+    ) -> Result<(response::Response, Option<Trace>)> {
         match self {
             Self::SessionStart => {
                 let id = state.sessions.create();
-                Ok(response::Response::Session(response::Session { id }))
+                Ok((
+                    response::Response::Session(response::Session { id }),
+                    Some(Trace::SessionCreated(id)),
+                ))
             }
             // This somewhat ugly pattern (catch-all `other` and then `match`ing
             // on it) is necessary for the `session::Gate::require` before any
@@ -184,7 +229,10 @@ impl Request {
                                 }),
                         )
                         .await;
-                        Ok(response::Response::Ok(response::Ok {}))
+                        Ok((
+                            response::Response::Ok(response::Ok {}),
+                            Some(Trace::SessionDestroyed(sess.id)),
+                        ))
                     }
                     Self::TxnStart {
                         timeout_ms,
@@ -214,7 +262,13 @@ impl Request {
                             s.txns.insert(id);
                         }
 
-                        Ok(response::Response::Txn(response::Txn { txn: id }))
+                        Ok((
+                            response::Response::Txn(response::Txn { txn: id }),
+                            Some(Trace::TxnStarted {
+                                txn: id,
+                                session: sess.id,
+                            }),
+                        ))
                     }
                     Self::TxnCommit { txn } => {
                         let entry = state.txns.remove(&txn, sess.id)?;
@@ -227,7 +281,10 @@ impl Request {
                             .map_err(|_| Error::TxnBusy)?
                             .commit()
                             .await?;
-                        Ok(response::Response::Ok(response::Ok {}))
+                        Ok((
+                            response::Response::Ok(response::Ok {}),
+                            Some(Trace::TxnCommitted(txn)),
+                        ))
                     }
                     Self::TxnRollback { txn } => {
                         let entry = state.txns.remove(&txn, sess.id)?;
@@ -240,7 +297,10 @@ impl Request {
                             .map_err(|_| Error::TxnBusy)?
                             .rollback()
                             .await?;
-                        Ok(response::Response::Ok(response::Ok {}))
+                        Ok((
+                            response::Response::Ok(response::Ok {}),
+                            Some(Trace::TxnRolledBack(txn)),
+                        ))
                     }
                     Self::GlobalGet { txn, name, key } => {
                         let name = Name::global(&name);
@@ -253,6 +313,7 @@ impl Request {
                                 Handler::new(&state.db, &name).get(key).await
                             }
                         }
+                        .map(|r| (r, None))
                     }
                     Self::GlobalSet {
                         txn,
@@ -262,7 +323,10 @@ impl Request {
                     } => {
                         let txn = state.txns.get(&txn, sess.id)?;
                         let name = Name::global(&name);
-                        Handler::new(&*txn, &name).set(key, value).await
+                        Handler::new(&*txn, &name)
+                            .set(key, value)
+                            .map_ok(|r| (r, None))
+                            .await
                     }
                     Self::GlobalIncrement {
                         txn,
@@ -272,12 +336,18 @@ impl Request {
                     } => {
                         let txn = state.txns.get(&txn, sess.id)?;
                         let name = Name::global(&name);
-                        Handler::new(&*txn, &name).increment(key, amount).await
+                        Handler::new(&*txn, &name)
+                            .increment(key, amount)
+                            .map_ok(|r| (r, None))
+                            .await
                     }
                     Self::GlobalKill { txn, name, key } => {
                         let txn = state.txns.get(&txn, sess.id)?;
                         let name = Name::global(&name);
-                        Handler::new(&*txn, &name).kill(key).await
+                        Handler::new(&*txn, &name)
+                            .kill(key)
+                            .map_ok(|r| (r, None))
+                            .await
                     }
                     Self::GlobalData { txn, name, key } => {
                         let name = Name::global(&name);
@@ -290,6 +360,7 @@ impl Request {
                                 Handler::new(&state.db, &name).data(key).await
                             }
                         }
+                        .map(|r| (r, None))
                     }
                     Self::GlobalOrder {
                         txn,
@@ -311,6 +382,7 @@ impl Request {
                                     .await
                             }
                         }
+                        .map(|r| (r, None))
                     }
                     Self::GlobalQuery { txn, name, after } => {
                         let name = Name::global(&name);
@@ -325,6 +397,7 @@ impl Request {
                                     .await
                             }
                         }
+                        .map(|r| (r, None))
                     }
                     Self::GlobalCollect {
                         txn,
@@ -366,10 +439,12 @@ impl Request {
                             }
                         };
 
-                        Ok(response::Response::Stream(stream))
+                        Ok((response::Response::Stream(stream), None))
                     }
                     Self::GlobalList => {
-                        Handler::<Transaction>::list_globals(&state.db).await
+                        Handler::<Transaction>::list_globals(&state.db)
+                            .map_ok(|r| (r, None))
+                            .await
                     }
                     Self::LocalGet { name, key } => {
                         let ctx = LocalContext::new(
@@ -379,7 +454,10 @@ impl Request {
                             sess.internal_id,
                         );
                         let name = Name::local(&name);
-                        Handler::new(&ctx, &name).get(key).await
+                        Handler::new(&ctx, &name)
+                            .get(key)
+                            .map_ok(|r| (r, None))
+                            .await
                     }
                     Self::LocalSet { name, key, value } => {
                         let ctx = LocalContext::new(
@@ -389,7 +467,10 @@ impl Request {
                             sess.internal_id,
                         );
                         let name = Name::local(&name);
-                        Handler::new(&ctx, &name).set(key, value).await
+                        Handler::new(&ctx, &name)
+                            .set(key, value)
+                            .map_ok(|r| (r, None))
+                            .await
                     }
                     Self::LocalIncrement { name, key, amount } => {
                         let ctx = LocalContext::new(
@@ -399,7 +480,10 @@ impl Request {
                             sess.internal_id,
                         );
                         let name = Name::local(&name);
-                        Handler::new(&ctx, &name).increment(key, amount).await
+                        Handler::new(&ctx, &name)
+                            .increment(key, amount)
+                            .map_ok(|r| (r, None))
+                            .await
                     }
                     Self::LocalKill { name, key } => {
                         let ctx = LocalContext::new(
@@ -409,7 +493,10 @@ impl Request {
                             sess.internal_id,
                         );
                         let name = Name::local(&name);
-                        Handler::new(&ctx, &name).kill(key).await
+                        Handler::new(&ctx, &name)
+                            .kill(key)
+                            .map_ok(|r| (r, None))
+                            .await
                     }
                     Self::LocalData { name, key } => {
                         let ctx = LocalContext::new(
@@ -419,7 +506,10 @@ impl Request {
                             sess.internal_id,
                         );
                         let name = Name::local(&name);
-                        Handler::new(&ctx, &name).data(key).await
+                        Handler::new(&ctx, &name)
+                            .data(key)
+                            .map_ok(|r| (r, None))
+                            .await
                     }
                     Self::LocalOrder {
                         name,
@@ -433,7 +523,10 @@ impl Request {
                             sess.internal_id,
                         );
                         let name = Name::local(&name);
-                        Handler::new(&ctx, &name).order(prefix, after).await
+                        Handler::new(&ctx, &name)
+                            .order(prefix, after)
+                            .map_ok(|r| (r, None))
+                            .await
                     }
                     Self::LocalQuery { name, after } => {
                         let ctx = LocalContext::new(
@@ -443,7 +536,10 @@ impl Request {
                             sess.internal_id,
                         );
                         let name = Name::local(&name);
-                        Handler::new(&ctx, &name).query(after).await
+                        Handler::new(&ctx, &name)
+                            .query(after)
+                            .map_ok(|r| (r, None))
+                            .await
                     }
                     Self::LocalCollect {
                         name,
@@ -527,9 +623,47 @@ impl Request {
                             },
                         );
 
-                        Ok(response::Response::Stream(stream))
+                        Ok((response::Response::Stream(stream), None))
                     }
                 }
+            }
+        }
+    }
+}
+
+// Info traces for handler events
+pub(crate) enum Trace {
+    SessionCreated(Id<response::Session>),
+    SessionDestroyed(Id<response::Session>),
+    TxnStarted {
+        txn: Id<response::Txn>,
+        session: Id<response::Session>,
+    },
+    TxnCommitted(Id<response::Txn>),
+    TxnRolledBack(Id<response::Txn>),
+}
+
+impl Trace {
+    pub(crate) fn emit(&self) {
+        match self {
+            Self::SessionCreated(id) => {
+                tracing::info!(session = %id, "session created");
+            }
+            Self::SessionDestroyed(id) => {
+                tracing::info!(session = %id, "session destroyed");
+            }
+            Self::TxnStarted { txn, session } => {
+                tracing::info!(
+                    txn = %txn,
+                    session = %session,
+                    "transaction started"
+                );
+            }
+            Self::TxnCommitted(id) => {
+                tracing::info!(txn = %id, "transaction committed");
+            }
+            Self::TxnRolledBack(id) => {
+                tracing::info!(txn = %id, "transaction rolled back");
             }
         }
     }
@@ -994,7 +1128,7 @@ mod tests {
             body: serde_json::Value,
         ) -> response::Response {
             let req = serde_json::from_value::<Request>(body).unwrap();
-            req.dispatch(state, sess.gate()).await.unwrap()
+            req.dispatch(state, sess.gate()).await.unwrap().0
         }
 
         fn extract_txn(resp: response::Response) -> Id<response::Txn> {

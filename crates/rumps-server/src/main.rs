@@ -65,6 +65,7 @@ async fn main() {
     }
 
     let mut server = Server::new(cfg);
+
     if cli.no_auth {
         server = server.no_auth();
     }
