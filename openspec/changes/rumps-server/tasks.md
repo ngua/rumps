@@ -100,7 +100,7 @@ Read-only `global.*` ops (`get`, `data`, `order`, `query`, `collect`) currently 
 ## 10. Error Handling
 
 - [x] 10.1 Implement `StorageError` -> HTTP status code mapping (per server-errors spec) in the unified `error::Error` type
-- [ ] 10.2 Implement `IntoResponse` for `error::Error`, producing `{"error": "..."}` JSON bodies with appropriate HTTP status codes
+- [x] 10.2 Implement `IntoResponse` for `error::Error`, producing `{"error": "..."}` JSON bodies with appropriate HTTP status codes
 - [ ] 10.3 Wire up error handling in all op handlers: convert `rumps_types::Error` to `error::Error`. All fallible functions use the crate's `Result` alias (`use error::Result`); use `result::Result` when `std`'s `Result` is needed.
 - [ ] 10.4 Handle request validation errors (missing fields, bad JSON, unknown ops) as `400`
 
