@@ -28,7 +28,10 @@ impl Router {
         Json(serde_json::json!({"ok": true}))
     }
 
-    async fn status(State(_state): State<AppState>) -> Json<serde_json::Value> {
+    async fn status(
+        State(_state): State<AppState>,
+        _: Auth,
+    ) -> Json<serde_json::Value> {
         // Stub; filled in once session/transaction managers land (task 11.2).
         Json(serde_json::json!({}))
     }

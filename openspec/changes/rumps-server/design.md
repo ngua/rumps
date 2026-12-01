@@ -129,7 +129,7 @@ No string dispatch, no dynamic dispatch, no trait objects, no registry. The op s
 
 ### 7. Auth as Axum extractor
 
-Auth is an Axum extractor (`impl FromRequestParts`) that produces a typed `Auth` value. Handlers that require authentication declare `Auth(ctx)` in their parameter list. Handlers that do not need auth (health, status) simply omit the extractor; no bypass logic or path-matching is needed.
+Auth is an Axum extractor (`impl FromRequestParts`) that produces a typed `Auth` value. Handlers that require authentication declare `Auth(ctx)` in their parameter list. Handlers that do not need auth (e.g. `health`) simply omit the extractor; no bypass logic or path-matching is needed. `status` requires auth because it exposes operational details (session/transaction counts, storage metadata).
 
 The built-in implementation reads the `Authorization: Bearer <token>` header and compares against the configured token. In `--no-auth` mode, the extractor always succeeds with a default context.
 
@@ -205,4 +205,5 @@ A first-party Rust client in `rumps_server::client` provides an ergonomic API th
 
 - **`global.get` on missing key:** Returns `200` with `{"value": null}`. The Rust API returns `Ok(None)`, not `Err(KeyNotFound)`. `KeyNotFound` is an internal B-tree error mapped to `500`.
 - **`local.list`:** Not supported. The Rust `Database::list_globals` only lists globals; locals are not enumerable at the database level.
-- **`GET /status` response shape:** Returns `session-count`, `transaction-count`, and the subset of `DatabaseStats` fields useful for monitoring: `root-count`, `active-txns`, `cache` (hit/miss/eviction counts), `storage` (page count, file size), and `in-memory` (whether the DB is memory-only).
+- **`GET /status` response shape:** Returns `session-count`, `transaction-count`, and the subset of `DatabaseStats` fields useful for monitoring: `root-count`, `active-txns`, `dirty` (write/flush counts; persistent DBs only), `storage` (page count, file size; persistent DBs only), and `in-memory` (whether the DB is memory-only). B-tree stats (`btree` field from `DatabaseStats`) are only populated when `rumps-storage` is compiled with the `debug` feature, which adds a write lock on every insert/delete; this should not be enabled for production databases. The status endpoint omits the `btree` section entirely when the feature is off.
+- **`GET /status` requires auth:** Unlike `/health`, `/status` exposes operational details and is gated behind the `Auth` extractor.

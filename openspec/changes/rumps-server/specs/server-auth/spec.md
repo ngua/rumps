@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Extractor-based authentication
-Authentication SHALL be implemented as an Axum extractor (`impl FromRequestParts`) that produces a typed `Auth` value. Handlers that require authentication declare `Auth` in their parameter list; handlers that do not (e.g. `health`, `status`) simply omit it. No Tower middleware layer is used for auth.
+Authentication SHALL be implemented as an Axum extractor (`impl FromRequestParts`) that produces a typed `Auth` value. Handlers that require authentication declare `Auth` in their parameter list; handlers that do not (e.g. `health`) simply omit it. No Tower middleware layer is used for auth. `status` requires auth because it exposes operational details.
 
 #### Scenario: Auth-required handler
 - **WHEN** a `POST /rpc` request arrives with a `global.get` op and no valid authentication
@@ -11,9 +11,9 @@ Authentication SHALL be implemented as an Axum extractor (`impl FromRequestParts
 - **WHEN** a `GET /health` request arrives without authentication
 - **THEN** the request succeeds with `200` because the handler does not extract `Auth`
 
-#### Scenario: Status endpoint bypasses auth
-- **WHEN** a `GET /status` request arrives without authentication
-- **THEN** the request succeeds with `200` because the handler does not extract `Auth`
+#### Scenario: Status endpoint requires auth
+- **WHEN** a `GET /status` request arrives without valid authentication
+- **THEN** the request is rejected with `401` because the handler extracts `Auth`
 
 ### Requirement: Built-in bearer token auth
 The server SHALL ship with a built-in authentication scheme: bearer token auth. The `Auth` extractor reads the `Authorization: Bearer <token>` header and compares against the configured token. The token is configured in the server config file.
