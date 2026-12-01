@@ -1,3 +1,4 @@
+mod local;
 mod session;
 mod transaction;
 
