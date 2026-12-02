@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::http::header;
 use axum::response::IntoResponse;
 use axum::Json;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::wire;
 
@@ -50,7 +50,7 @@ pub(crate) struct Value {
     pub(crate) value: Option<wire::Value>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Ok {}
 
 #[derive(Debug, Serialize)]

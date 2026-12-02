@@ -12,7 +12,7 @@ use std::sync::Arc;
 use futures::{future, TryFutureExt, TryStreamExt};
 use rumps_storage::{IsolationLevel, Transaction};
 use rumps_types::{Bounds, Name, Subscript};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::handler::{Handler, LocalContext};
@@ -20,7 +20,7 @@ use crate::session::Gate;
 use crate::{response, wire, AppState, Id};
 
 /// An RPC request dispatched by the `"op"` field.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op")]
 pub(crate) enum Request {
     // Session ops

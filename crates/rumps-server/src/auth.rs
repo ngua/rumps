@@ -152,3 +152,67 @@ impl FromRequestParts<AppState> for Auth {
         Ok(Self)
     }
 }
+
+#[cfg(feature = "client")]
+mod provider {
+    use std::sync::Arc;
+
+    use super::{Error, Method, Result};
+
+    /// Client-side authentication provider that decorates outgoing requests.
+    ///
+    /// This is the client-side dual of [`super::Validator`]: the validator
+    /// checks incoming requests on the server, the provider decorates
+    /// outgoing requests on the client.
+    pub trait Provider: Send + Sync + 'static {
+        /// Applies authentication to an outgoing request.
+        fn apply(
+            &self,
+            req: reqwest::RequestBuilder,
+        ) -> reqwest::RequestBuilder;
+
+        /// Wraps a custom [`Provider`] in an `Arc<dyn Provider>` for use
+        /// with [`ClientBuilder::auth`](crate::client::ClientBuilder::auth).
+        fn custom(v: impl Provider) -> Arc<dyn Provider>
+        where
+            Self: Sized,
+        {
+            Arc::new(v)
+        }
+    }
+
+    pub(crate) struct NoopProvider;
+
+    impl Provider for NoopProvider {
+        fn apply(
+            &self,
+            req: reqwest::RequestBuilder,
+        ) -> reqwest::RequestBuilder {
+            req
+        }
+    }
+
+    pub(crate) struct BearerProvider(String);
+
+    impl Provider for BearerProvider {
+        fn apply(
+            &self,
+            req: reqwest::RequestBuilder,
+        ) -> reqwest::RequestBuilder {
+            req.bearer_auth(&self.0)
+        }
+    }
+
+    impl TryFrom<Method> for Arc<dyn Provider> {
+        type Error = Error;
+
+        fn try_from(m: Method) -> Result<Self> {
+            match m {
+                Method::None => Ok(Arc::new(NoopProvider)),
+                Method::Bearer(src) => src.resolve().map(|tok| {
+                    Arc::new(BearerProvider(String::from(tok))) as Self
+                }),
+            }
+        }
+    }
+}

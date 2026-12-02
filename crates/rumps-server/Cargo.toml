@@ -3,6 +3,9 @@ name = "rumps-server"
 version = "0.0.1"
 edition = "2021"
 
+[features]
+client = ["dep:reqwest"]
+
 [dependencies]
 rumps-storage = { path = "../rumps-storage" }
 rumps-types = { path = "../rumps-types" }
@@ -24,8 +27,10 @@ tower-http = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
+reqwest = { workspace = true, optional = true }
 
 [dev-dependencies]
+reqwest = { workspace = true }
 tokio-test = "0.4"
 
 [lints]

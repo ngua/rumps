@@ -474,7 +474,7 @@ impl<'de> Deserialize<'de> for DataStatus {
 }
 
 /// Wire-format scan direction; `"fwd"` or `"rev"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) enum Dir {
     #[serde(rename = "fwd")]
     Forward,

@@ -7,6 +7,8 @@
 //! HTTP RPC server for remote RUMPS database access.
 
 pub mod auth;
+#[cfg(feature = "client")]
+pub mod client;
 pub mod config;
 pub mod error;
 pub(crate) mod handler;
