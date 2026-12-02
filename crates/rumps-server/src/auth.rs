@@ -31,6 +31,7 @@ pub trait Validator: Send + Sync + 'static {
 }
 
 /// Resolved bearer token.
+#[derive(Debug)]
 pub struct BearerToken(String);
 
 impl From<String> for BearerToken {

@@ -147,7 +147,7 @@ Replace the hardcoded bearer-or-nothing auth with pluggable validation. The curr
 - [x] 15b.5 Refactor `Auth::from_request_parts` to delegate entirely to `state.validator.validate(parts)`. Remove all scheme-specific logic and the `no_auth` / `config.auth` branching from the extractor.
 - [x] 15b.6 Update `Server::run()`: replace the `no_auth` / `config.auth.is_none()` startup check with a check that `self.validator` is set (i.e. `.auth()` was called). Keep the stderr warning when the validator is `NoopValidator` (i.e. `Method::None`). To detect this, add a `fn is_noop(&self) -> bool` method to `auth::Validator` with a default impl returning `false`; `NoopValidator` overrides it to return `true`.
 - [x] 15b.7 Update `main.rs`: read config and CLI flags, construct `auth::Method::None` (if `--no-auth`) or `auth::Method::Bearer(source)` (from resolved `config.auth`), pass to `Server::auth()`. The startup-failure path (no `--no-auth` and no `[auth]` config) moves here.
-- [ ] 15b.8 Update auth tests to use `Server::auth(auth::Method::...)` instead of `Server::no_auth()`. Add a test for a custom `auth::Validator` impl passed via `auth::Validator::custom()` to `Server::auth()`. Add tests for `BearerSource` resolution: `Env` with set/unset var, `File` with valid/missing path, `UnsafeLiteral`.
+- [x] 15b.8 Update auth tests to use `Server::auth(auth::Method::...)` instead of `Server::no_auth()`. Add a test for a custom `auth::Validator` impl passed via `auth::Validator::custom()` to `Server::auth()`. Add tests for `BearerSource` resolution: `Env` with set/unset var, `File` with valid/missing path, `UnsafeLiteral`.
 
 ## 16. Client Module (`rumps_server::client`)
 

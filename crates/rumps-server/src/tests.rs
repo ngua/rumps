@@ -10,6 +10,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::{self, Request, StatusCode};
 use tower::ServiceExt;
 
+use crate::auth::{BearerSource, Method, Validator};
 use crate::config::Config;
 use crate::AppState;
 
@@ -20,18 +21,20 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
+        let validator: Arc<dyn Validator> = Method::None.try_into().unwrap();
         let state = AppState {
             db: rumps_storage::Database::in_memory().unwrap(),
             config: Config::default(),
             sessions: Arc::new(crate::session::Manager::new().unwrap()),
             txns: Arc::new(crate::transaction::Store::new()),
-            validator: Arc::new(crate::auth::NoopValidator),
+            validator,
         };
         let router = state.clone().into_router();
         Self { state, router }
     }
 
     async fn with_body_limit(limit: usize) -> Self {
+        let validator: Arc<dyn Validator> = Method::None.try_into().unwrap();
         let state = AppState {
             db: rumps_storage::Database::in_memory().unwrap(),
             config: Config {
@@ -43,21 +46,34 @@ impl Harness {
             },
             sessions: Arc::new(crate::session::Manager::new().unwrap()),
             txns: Arc::new(crate::transaction::Store::new()),
-            validator: Arc::new(crate::auth::NoopValidator),
+            validator,
         };
         let router = state.clone().into_router();
         Self { state, router }
     }
 
     async fn with_auth(tok: &str) -> Self {
+        let src = BearerSource::UnsafeLiteral(tok.to_owned());
+        let validator: Arc<dyn Validator> =
+            Method::Bearer(src).try_into().unwrap();
         let state = AppState {
             db: rumps_storage::Database::in_memory().unwrap(),
             config: Config::default(),
             sessions: Arc::new(crate::session::Manager::new().unwrap()),
             txns: Arc::new(crate::transaction::Store::new()),
-            validator: Arc::new(crate::auth::BearerValidator::new(
-                tok.to_owned().into(),
-            )),
+            validator,
+        };
+        let router = state.clone().into_router();
+        Self { state, router }
+    }
+
+    async fn with_validator(v: Arc<dyn Validator>) -> Self {
+        let state = AppState {
+            db: rumps_storage::Database::in_memory().unwrap(),
+            config: Config::default(),
+            sessions: Arc::new(crate::session::Manager::new().unwrap()),
+            txns: Arc::new(crate::transaction::Store::new()),
+            validator: v,
         };
         let router = state.clone().into_router();
         Self { state, router }
