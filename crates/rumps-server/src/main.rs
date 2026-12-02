@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::process;
 
 use clap::Parser;
-use rumps_server::config::Config;
-use rumps_server::Server;
+use rumps_server::config::{self, Config};
+use rumps_server::{auth, Server};
 
 /// RUMPS database server; HTTP RPC access to a RUMPS database.
 #[derive(Parser)]
@@ -64,11 +64,21 @@ async fn main() {
         cfg.database.path = db;
     }
 
-    let mut server = Server::new(cfg);
+    let method = if cli.no_auth {
+        Some(auth::Method::None)
+    } else {
+        cfg.auth.as_ref().map(|a| match a {
+            config::Auth::Bearer { token } => {
+                auth::Method::Bearer(token.clone())
+            }
+        })
+    };
 
-    if cli.no_auth {
-        server = server.no_auth();
-    }
+    let server = Server::new(cfg);
+    let server = match method {
+        Some(m) => server.auth(m),
+        None => server,
+    };
 
     if let Err(e) = server.run().await {
         eprintln!("error: {e}");

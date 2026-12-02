@@ -1095,7 +1095,7 @@ mod tests {
                 config: Config::default(),
                 sessions: Arc::new(Manager::new().unwrap()),
                 txns: Arc::new(transaction::Store::new()),
-                no_auth: true,
+                validator: Arc::new(crate::auth::NoopValidator),
             }
         }
 

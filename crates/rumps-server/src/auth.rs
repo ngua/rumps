@@ -6,7 +6,7 @@ use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 
 use crate::error::{Error, Result};
-use crate::{config, AppState};
+use crate::AppState;
 
 /// Pluggable authentication validator.
 pub trait Validator: Send + Sync + 'static {
@@ -86,37 +86,7 @@ impl FromRequestParts<AppState> for Auth {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self> {
-        if state.no_auth {
-            Ok(Self)
-        } else {
-            match &state.config.auth {
-                Some(config::Auth::Bearer { token }) => {
-                    let hdr = parts
-                        .headers
-                        .get("authorization")
-                        .and_then(|v| v.to_str().ok())
-                        .ok_or(Error::AuthRequired)?;
-
-                    let bearer = hdr
-                        .get(..7)
-                        .filter(|s| {
-                            s[..6].eq_ignore_ascii_case("Bearer")
-                                && s[6..] == *" "
-                        })
-                        .and_then(|_| hdr.get(7..))
-                        .map(str::trim)
-                        .ok_or(Error::AuthRequired)?;
-
-                    if bearer == token {
-                        Ok(Self)
-                    } else {
-                        Err(Error::AuthInvalid)
-                    }
-                }
-                None => Err(Error::Internal(
-                    "auth not configured but no_auth is false".into(),
-                )),
-            }
-        }
+        state.validator.validate(parts)?;
+        Ok(Self)
     }
 }

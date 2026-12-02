@@ -11,7 +11,7 @@ use axum::http::{self, Request, StatusCode};
 use tower::ServiceExt;
 
 use crate::config::Config;
-use crate::{session as sess, AppState};
+use crate::AppState;
 
 struct Harness {
     state: AppState,
@@ -23,9 +23,9 @@ impl Harness {
         let state = AppState {
             db: rumps_storage::Database::in_memory().unwrap(),
             config: Config::default(),
-            sessions: Arc::new(sess::Manager::new().unwrap()),
+            sessions: Arc::new(crate::session::Manager::new().unwrap()),
             txns: Arc::new(crate::transaction::Store::new()),
-            no_auth: true,
+            validator: Arc::new(crate::auth::NoopValidator),
         };
         let router = state.clone().into_router();
         Self { state, router }
@@ -41,9 +41,9 @@ impl Harness {
                 },
                 ..Config::default()
             },
-            sessions: Arc::new(sess::Manager::new().unwrap()),
+            sessions: Arc::new(crate::session::Manager::new().unwrap()),
             txns: Arc::new(crate::transaction::Store::new()),
-            no_auth: true,
+            validator: Arc::new(crate::auth::NoopValidator),
         };
         let router = state.clone().into_router();
         Self { state, router }
@@ -52,15 +52,10 @@ impl Harness {
     async fn with_auth(tok: &str) -> Self {
         let state = AppState {
             db: rumps_storage::Database::in_memory().unwrap(),
-            config: Config {
-                auth: Some(crate::config::Auth::Bearer {
-                    token: tok.to_owned(),
-                }),
-                ..Config::default()
-            },
-            sessions: Arc::new(sess::Manager::new().unwrap()),
+            config: Config::default(),
+            sessions: Arc::new(crate::session::Manager::new().unwrap()),
             txns: Arc::new(crate::transaction::Store::new()),
-            no_auth: false,
+            validator: Arc::new(crate::auth::BearerValidator(tok.to_owned())),
         };
         let router = state.clone().into_router();
         Self { state, router }

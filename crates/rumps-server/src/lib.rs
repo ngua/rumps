@@ -118,7 +118,7 @@ pub(crate) struct AppState {
     pub(crate) config: Config,
     pub(crate) sessions: Arc<session::Manager>,
     pub(crate) txns: Arc<transaction::Store>,
-    pub(crate) no_auth: bool,
+    pub(crate) validator: Arc<dyn auth::Validator>,
 }
 
 impl AppState {
@@ -130,7 +130,7 @@ impl AppState {
 /// RUMPS database server.
 pub struct Server {
     config: Config,
-    no_auth: bool,
+    validator: Option<Arc<dyn auth::Validator>>,
 }
 
 impl Server {
@@ -138,25 +138,19 @@ impl Server {
     pub fn new(config: Config) -> Self {
         Self {
             config,
-            no_auth: false,
+            validator: None,
         }
     }
 
-    /// Disables authentication checks.
-    pub fn no_auth(mut self) -> Self {
-        self.no_auth = true;
+    /// Sets the authentication validator for the server.
+    pub fn auth(mut self, v: impl Into<Arc<dyn auth::Validator>>) -> Self {
+        self.validator = Some(v.into());
         self
     }
 
     /// Builds and starts the server, returning when it shuts down.
     pub async fn run(self) -> Result<()> {
-        if !self.no_auth && self.config.auth.is_none() {
-            Err(Error::NoAuth)?;
-        }
-
-        if self.no_auth {
-            eprintln!("WARNING: running without authentication (--no-auth)");
-        }
+        let validator = self.validator.ok_or(Error::NoAuth)?;
 
         let db = Database::open(&self.config.database.path).await?;
         let sessions = Arc::new(session::Manager::new()?);
@@ -192,7 +186,7 @@ impl Server {
             config: self.config,
             sessions: Arc::clone(&sessions),
             txns: Arc::clone(&txns),
-            no_auth: self.no_auth,
+            validator,
         };
 
         let app = state.into_router();
