@@ -206,7 +206,6 @@ pub(crate) async fn recover_from_dir(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use rumps_types::{global, key};
     use tempfile::TempDir;

@@ -190,7 +190,6 @@ pub(crate) enum WalRecord {
 // ephemeral. I.e. we can't (intentionally) round-trip a local, so everything
 // below is a global (which is what will really be written)
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use rumps_types::{global, key, Value};
 

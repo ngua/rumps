@@ -24,7 +24,12 @@
 #![allow(dead_code)]
 #![cfg_attr(
     test,
-    allow(clippy::approx_constant, clippy::expect_used, clippy::unwrap_used)
+    allow(
+        clippy::approx_constant,
+        clippy::expect_used,
+        clippy::unwrap_used,
+        unused_must_use
+    )
 )]
 
 #[cfg(not(target_pointer_width = "64"))]

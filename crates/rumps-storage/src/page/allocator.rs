@@ -499,7 +499,6 @@ impl fmt::Debug for PageAllocator {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, unused_must_use)]
 mod tests {
     use super::*;
 

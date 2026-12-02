@@ -540,7 +540,6 @@ impl WalRecordStream {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use futures::TryStreamExt;
     use rumps_types::{global, key};

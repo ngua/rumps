@@ -388,7 +388,7 @@ impl BTree {
         root: NodeId,
         key: &Key,
         value: rumps_types::Value,
-        _ctx: &crate::TransactionContext,
+        _: &crate::TransactionContext,
     ) -> Result<NodeId> {
         // NOTE: BTree doesn't implement transaction logic. Snapshot isolation happens
         // at the Transaction layer (write buffering + read-from-buffer-first).
@@ -411,7 +411,7 @@ impl BTree {
         &self,
         root: NodeId,
         key: &Key,
-        _ctx: Option<&crate::TransactionContext>,
+        _: Option<&crate::TransactionContext>,
     ) -> Result<Option<rumps_types::Value>> {
         // NOTE: BTree always reads committed state. Snapshot isolation happens at
         // Transaction layer (`Transaction.get()` checks write buffer first, then calls
@@ -441,7 +441,7 @@ impl BTree {
         &self,
         root: NodeId,
         key: &Key,
-        _ctx: &crate::TransactionContext,
+        _: &crate::TransactionContext,
     ) -> Result<Option<NodeId>> {
         // NOTE: BTree modifies committed state directly. Buffering happens at
         // Transaction layer (`Transaction.kill()` buffers, commit applies via `db.kill()`).
@@ -463,7 +463,7 @@ impl BTree {
         &self,
         root: NodeId,
         key: &Key,
-        _ctx: Option<&crate::TransactionContext>,
+        _: Option<&crate::TransactionContext>,
     ) -> Result<DataStatus> {
         // NOTE: Snapshot isolation at Transaction layer (checks write buffer).
         self.data_internal(root, key).await
@@ -497,7 +497,7 @@ impl BTree {
         &self,
         root: NodeId,
         after: Option<&Key>,
-        _ctx: Option<&crate::TransactionContext>,
+        _: Option<&crate::TransactionContext>,
     ) -> Result<Option<Key>> {
         // NOTE: Snapshot isolation at Transaction layer (merges write buffer
         // with committed state).
@@ -566,7 +566,7 @@ impl BTree {
         root: NodeId,
         prefix: &Key,
         after: Option<&Subscript>,
-        _ctx: Option<&crate::TransactionContext>,
+        _: Option<&crate::TransactionContext>,
     ) -> Result<Option<Subscript>> {
         self.order_internal(root, prefix, after).await
     }
@@ -581,7 +581,7 @@ impl BTree {
         &self,
         root: NodeId,
         scan: Scan,
-        _ctx: Option<&crate::TransactionContext>,
+        _: Option<&crate::TransactionContext>,
     ) -> impl Stream<Item = Result<(Key, NodeData)>> + Send + '_ {
         self.collect_internal(root, scan)
     }

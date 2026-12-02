@@ -1673,7 +1673,6 @@ impl FileStorageEngine {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use futures::stream::{self, StreamExt};
     use rumps_types::{key, value};
