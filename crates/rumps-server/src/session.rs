@@ -182,6 +182,22 @@ impl Manager {
         }
     }
 
+    /// Destroys all active sessions, cleaning up local variable subtrees.
+    /// Called during graceful shutdown after transactions have been drained.
+    pub(crate) async fn shutdown(&self) {
+        let ids: Vec<Id<response::Session>> =
+            self.sessions.iter().map(|e| *e.key()).collect();
+
+        future::join_all(ids.into_iter().map(|id| {
+            let mgr = self;
+            async move {
+                mgr.destroy(&id).await;
+                tracing::debug!(session = %id, "destroyed session on shutdown");
+            }
+        }))
+        .await;
+    }
+
     /// Spawns a background task that periodically reaps idle sessions.
     pub(crate) fn spawn_reaper(
         mgr: Arc<Self>,

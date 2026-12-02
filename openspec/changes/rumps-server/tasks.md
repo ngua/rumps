@@ -129,7 +129,7 @@ Read-only `global.*` ops (`get`, `data`, `order`, `query`, `collect`) currently 
 ## 14. Graceful Shutdown
 
 - [x] 14.1 Implement graceful shutdown on `SIGTERM`/`SIGINT`: stop accepting new connections, drain in-flight requests using `axum::serve`'s `with_graceful_shutdown`
-- [ ] 14.2 On shutdown, roll back all active transactions and destroy all sessions
+- [x] 14.2 On shutdown, roll back all active transactions and destroy all sessions
 - [ ] 14.3 Ensure the WAL is flushed and the database is closed cleanly before process exit
 
 ## 15. Request Safety

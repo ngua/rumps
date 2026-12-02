@@ -164,7 +164,7 @@ impl Server {
 
         let session_timeout =
             Duration::from_secs(self.config.session.idle_timeout_secs);
-        let _session_reaper = session::Manager::spawn_reaper(
+        let session_reaper = session::Manager::spawn_reaper(
             Arc::clone(&sessions),
             Arc::clone(&txns),
             session_timeout,
@@ -172,7 +172,7 @@ impl Server {
 
         let txn_timeout =
             Duration::from_secs(self.config.transaction.idle_timeout_secs);
-        let _txn_reaper = transaction::Store::spawn_reaper(
+        let txn_reaper = transaction::Store::spawn_reaper(
             Arc::clone(&txns),
             Arc::clone(&sessions),
             txn_timeout,
@@ -186,8 +186,8 @@ impl Server {
         let state = AppState {
             db,
             config: self.config,
-            sessions,
-            txns,
+            sessions: Arc::clone(&sessions),
+            txns: Arc::clone(&txns),
             no_auth: self.no_auth,
         };
 
@@ -196,13 +196,21 @@ impl Server {
         tracing::info!("listening on {}", addr);
 
         axum::serve(listener, app)
-            .with_graceful_shutdown(Self::shutdown_signal())
+            .with_graceful_shutdown(Self::signal())
             .await?;
+
+        session_reaper.abort();
+        txn_reaper.abort();
+
+        tracing::info!("rolling back active transactions");
+        txns.shutdown().await;
+        tracing::info!("destroying active sessions");
+        sessions.shutdown().await;
 
         Ok(())
     }
 
-    async fn shutdown_signal() {
+    async fn signal() {
         #[cfg(unix)]
         match unix::signal(unix::SignalKind::terminate()) {
             Ok(mut sigterm) => {

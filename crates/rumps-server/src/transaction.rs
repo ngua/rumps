@@ -102,6 +102,41 @@ impl Store {
         self.txns.len()
     }
 
+    /// Drains all active transactions, rolling each one back. Called during
+    /// graceful shutdown after the server stops accepting new requests.
+    pub(crate) async fn shutdown(&self) {
+        let ids: Vec<Id<response::Txn>> =
+            self.txns.iter().map(|e| *e.key()).collect();
+
+        future::join_all(ids.into_iter().map(|id| {
+            let store = self;
+            async move {
+                if let Some(entry) = store.remove_unchecked(&id) {
+                    match Arc::try_unwrap(entry.txn) {
+                        Ok(txn) => {
+                            if let Err(e) = txn.rollback().await {
+                                tracing::warn!(
+                                    txn = %id,
+                                    "shutdown rollback failed: {e}"
+                                );
+                            } else {
+                                tracing::debug!(txn = %id, "rolled back transaction on shutdown");
+                            }
+                        }
+                        Err(arc) => {
+                            drop(arc);
+                            tracing::warn!(
+                                txn = %id,
+                                "dropped in-flight transaction on shutdown"
+                            );
+                        }
+                    }
+                }
+            }
+        }))
+        .await;
+    }
+
     /// Spawns a background task that periodically reaps idle transactions.
     pub(crate) fn spawn_reaper(
         store: Arc<Self>,
