@@ -17,8 +17,8 @@ The `Auth` extractor SHALL delegate to an `Arc<dyn auth::Validator>` stored in `
 - **WHEN** a `GET /status` request arrives without valid authentication
 - **THEN** the request is rejected with `401` because the handler extracts `Auth`
 
-### Requirement: `auth::Validator` trait and `auth::Method` enum
-The `auth` module SHALL define a `Validator` trait and a `Method` enum:
+### Requirement: `auth::Validator` trait, `auth::Method` enum, and `auth::BearerSource`
+The `auth` module SHALL define a `Validator` trait, a `Method` enum, and a `BearerSource` enum:
 
 ```rust
 pub trait Validator: Send + Sync + 'static {
@@ -27,24 +27,30 @@ pub trait Validator: Send + Sync + 'static {
 
 pub enum Method {
     None,
-    Bearer(String),
+    Bearer(BearerSource),
+}
+
+pub enum BearerSource {
+    UnsafeLiteral(String),
+    Env(String),
+    File(PathBuf),
 }
 ```
 
-`auth::Method` carries the data for the two built-in auth schemes. `auth::Validator` is the extension point for arbitrary schemes. The `Auth` extractor calls `state.validator.validate(parts)` and is agnostic to which scheme is in use.
+`auth::Method` carries the data for the two built-in auth schemes. `auth::BearerSource` abstracts over token provenance so that secrets need not appear in config files or source code. `auth::Validator` is the extension point for arbitrary schemes. The `Auth` extractor calls `state.validator.validate(parts)` and is agnostic to which scheme is in use.
 
 #### Scenario: Validator called on every protected request
 - **WHEN** a request reaches a handler that extracts `Auth`
 - **THEN** the `Auth` extractor calls `state.validator.validate(parts)` and succeeds or rejects based on the result
 
 ### Requirement: `Server::auth()` builder method
-`Server::auth(v: impl Into<Arc<dyn auth::Validator>>)` SHALL accept both built-in methods and custom validators through a single entry point. `From<auth::Method> for Arc<dyn auth::Validator>` SHALL resolve `Method::None` to a no-op validator and `Method::Bearer(token)` to a bearer token validator. `From<T: auth::Validator> for Arc<dyn auth::Validator>` SHALL allow custom validators to be passed directly.
+`Server::auth(v: impl Into<Arc<dyn auth::Validator>>)` SHALL accept both built-in methods and custom validators through a single entry point. `TryFrom<auth::Method> for Arc<dyn auth::Validator>` SHALL resolve `Method::None` to a no-op validator and `Method::Bearer(source)` to a bearer token validator by calling `BearerSource::resolve()`. `From<T: auth::Validator> for Arc<dyn auth::Validator>` SHALL allow custom validators to be passed directly.
 
 The old `no_auth: bool` field on `Server` and `AppState` SHALL be removed. `Method::None` replaces it.
 
 #### Scenario: Server with bearer auth
-- **WHEN** `Server::new(config).auth(auth::Method::Bearer("secret".into()))` is called
-- **THEN** the server validates requests against the bearer token `"secret"`
+- **WHEN** `Server::new(config).auth(auth::Method::Bearer(BearerSource::Env("MY_TOKEN".into())))` is called and `MY_TOKEN` is set to `"secret"`
+- **THEN** the server resolves the token from the env var and validates requests against `"secret"`
 
 #### Scenario: Server with no auth
 - **WHEN** `Server::new(config).auth(auth::Method::None)` is called
@@ -73,12 +79,50 @@ The built-in bearer validator SHALL read the `Authorization: Bearer <token>` hea
 - **WHEN** a request to a protected endpoint lacks the `Authorization` header
 - **THEN** the validator returns `401` with `{"error": "authentication required"}`
 
-### Requirement: Auth configuration
-Auth configuration SHALL live in the server config file (TOML). The config SHALL specify the auth method and its parameters (e.g. bearer token value). `main.rs` reads the config and constructs the appropriate `auth::Method`: if `--no-auth` is passed, `Method::None`; otherwise, it reads `config.auth` and constructs `Method::Bearer(token)`.
+### Requirement: Bearer source resolution
+`BearerSource` SHALL support three token sources, each resolved at startup before the server binds:
+- `UnsafeLiteral(String)`: uses the string directly (dev/testing only)
+- `Env(String)`: reads the named environment variable
+- `File(PathBuf)`: reads the file contents and trims whitespace
 
-#### Scenario: Bearer token in config
-- **WHEN** the server config contains `[auth]\nmethod = "bearer"\ntoken = "secret123"`
-- **THEN** `main.rs` constructs `auth::Method::Bearer("secret123".into())` and passes it to `Server::auth()`
+`BearerSource::resolve(&self) -> Result<String>` SHALL be fallible. Missing environment variables and unreadable files SHALL produce descriptive errors at startup. The resolved plaintext token is passed to `BearerValidator`; `BearerSource` is not retained after resolution.
+
+#### Scenario: Bearer token from environment variable
+- **WHEN** the config specifies `token_env = "RUMPS_AUTH_TOKEN"` and the env var `RUMPS_AUTH_TOKEN` is set to `"s3cret"`
+- **THEN** the server resolves the token to `"s3cret"` and validates requests against it
+
+#### Scenario: Bearer token from file
+- **WHEN** the config specifies `token_file = "/run/secrets/rumps"` and that file contains `"file-token\n"`
+- **THEN** the server resolves the token to `"file-token"` (trimmed) and validates requests against it
+
+#### Scenario: Bearer token from literal
+- **WHEN** the config specifies `token = "dev-secret"`
+- **THEN** the server resolves the token to `"dev-secret"` via `BearerSource::UnsafeLiteral`
+
+#### Scenario: Missing environment variable
+- **WHEN** the config specifies `token_env = "MISSING_VAR"` and that env var is not set
+- **THEN** the server refuses to start with an error naming the missing variable
+
+#### Scenario: Unreadable token file
+- **WHEN** the config specifies `token_file = "/nonexistent/path"`
+- **THEN** the server refuses to start with an error naming the unreadable path
+
+### Requirement: Auth configuration
+Auth configuration SHALL live in the server config file (TOML). The `[auth]` section with `method = "bearer"` SHALL accept exactly one of `token`, `token_env`, or `token_file`. `Config::resolve()` SHALL validate that exactly one source is present and construct the corresponding `BearerSource`. If zero or more than one source is set, resolution SHALL fail with a descriptive error.
+
+`main.rs` reads the config and calls `Config::resolve()`: if `--no-auth` is passed, `Method::None`; otherwise, the resolved config produces `Method::Bearer(source)`.
+
+#### Scenario: Bearer token source in config (env var)
+- **WHEN** the server config contains `[auth]\nmethod = "bearer"\ntoken_env = "RUMPS_AUTH_TOKEN"`
+- **THEN** `Config::resolve()` constructs `BearerSource::Env("RUMPS_AUTH_TOKEN".into())`
+
+#### Scenario: Multiple token sources in config
+- **WHEN** the server config contains both `token = "x"` and `token_env = "Y"` under `[auth]`
+- **THEN** `Config::resolve()` fails with an error explaining that exactly one token source must be set
+
+#### Scenario: No token source in config
+- **WHEN** the server config contains `[auth]\nmethod = "bearer"` with no `token`, `token_env`, or `token_file`
+- **THEN** `Config::resolve()` fails with an error explaining that a token source is required
 
 #### Scenario: `--no-auth` flag
 - **WHEN** the server is started with `--no-auth`

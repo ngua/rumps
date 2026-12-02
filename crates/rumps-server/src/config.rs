@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::error::Error;
+use crate::auth;
+use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
@@ -52,7 +53,26 @@ pub struct Transaction {
 #[serde(tag = "method")]
 pub enum Auth {
     #[serde(rename = "bearer")]
-    Bearer { token: String },
+    Bearer {
+        token: Option<String>,
+        env: Option<String>,
+        file: Option<PathBuf>,
+    },
+}
+
+impl Auth {
+    /// Validates that exactly one token source is set and constructs the
+    /// corresponding [`auth::BearerSource`].
+    pub fn resolve(self) -> Result<auth::BearerSource> {
+        let Self::Bearer { token, env, file } = self;
+        match (token, env, file) {
+            (Some(t), None, None) => Ok(auth::BearerSource::UnsafeLiteral(t)),
+            (None, Some(e), None) => Ok(auth::BearerSource::Env(e)),
+            (None, None, Some(f)) => Ok(auth::BearerSource::File(f)),
+            (None, None, None) => Err(Error::AuthSourceMissing),
+            _ => Err(Error::AuthSourceAmbiguous),
+        }
+    }
 }
 
 impl Server {
@@ -64,7 +84,7 @@ impl Server {
 }
 
 impl Config {
-    pub fn from_file(path: &Path) -> Result<Self, Error> {
+    pub fn from_file(path: &Path) -> Result<Self> {
         let contents = fs::read_to_string(path)
             .map_err(|e| Error::ConfigIo(path.to_path_buf(), e))?;
         toml::from_str(&contents).map_err(Error::ConfigParse)

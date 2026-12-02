@@ -20,6 +20,16 @@ pub enum Error {
     ConfigParse(#[from] toml::de::Error),
     #[error("auth must be configured or `--no-auth` must be passed")]
     NoAuth,
+    #[error("authentication token env var `{0}` is not set")]
+    AuthEnvMissing(String),
+    #[error("failed to read authentication token file `{0}`: {1}")]
+    AuthFileRead(PathBuf, io::Error),
+    #[error("bearer auth requires a token source (`token`, `env`, or `file`)")]
+    AuthSourceMissing,
+    #[error(
+        "bearer auth requires exactly one token source; multiple were set"
+    )]
+    AuthSourceAmbiguous,
     #[error("{0}")]
     BadRequest(String),
     #[error("authentication required")]
@@ -94,6 +104,10 @@ impl IntoResponse for Error {
             | Self::ConfigIo(..)
             | Self::ConfigParse(_)
             | Self::NoAuth
+            | Self::AuthEnvMissing(_)
+            | Self::AuthFileRead(..)
+            | Self::AuthSourceMissing
+            | Self::AuthSourceAmbiguous
             | Self::AddrParse(_)
             | Self::Io(_)
             | Self::Internal(_) => {

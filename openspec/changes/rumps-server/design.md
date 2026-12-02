@@ -142,15 +142,26 @@ pub trait Validator: Send + Sync + 'static {
 
 pub enum Method {
     None,
-    Bearer(String),
+    Bearer(BearerSource),
+}
+
+pub enum BearerSource {
+    /// Plaintext token; only for development/testing.
+    UnsafeLiteral(String),
+    /// Name of an environment variable holding the token.
+    Env(String),
+    /// Path to a file whose contents are the token (trimmed).
+    File(PathBuf),
 }
 ```
 
-`Server::auth(v: impl Into<Arc<dyn auth::Validator>>)` accepts both built-in methods and custom validators through a single entry point. `From<auth::Method>` for `Arc<dyn auth::Validator>` resolves `Method::None` to a no-op validator (always succeeds; replaces the old `no_auth: bool`) and `Method::Bearer(token)` to a bearer token validator. A blanket `From<T: Validator>` for `Arc<dyn Validator>` is blocked by orphan rules (`Arc` is not a fundamental type), so the `Validator` trait provides an associated function `Validator::custom(v: impl Validator) -> Arc<dyn Validator>` instead, letting library users wrap a custom validator (JWT, mTLS, etc.) for use with `Server::auth()` without reimplementing the router or server startup.
+`Server::auth(v: impl Into<Arc<dyn auth::Validator>>)` accepts both built-in methods and custom validators through a single entry point. `TryFrom<auth::Method>` for `Arc<dyn auth::Validator>` resolves `Method::None` to a no-op validator (always succeeds; replaces the old `no_auth: bool`) and `Method::Bearer(source)` to a bearer token validator by calling `BearerSource::resolve()` to obtain the plaintext token. A blanket `From<T: Validator>` for `Arc<dyn Validator>` is blocked by orphan rules (`Arc` is not a fundamental type), so the `Validator` trait provides an associated function `Validator::custom(v: impl Validator) -> Arc<dyn Validator>` instead, letting library users wrap a custom validator (JWT, mTLS, etc.) for use with `Server::auth()` without reimplementing the router or server startup.
+
+**Bearer source resolution:** `BearerSource` supports three token sources. `UnsafeLiteral(s)` uses `s` directly (for dev/testing only). `Env(var)` reads the named environment variable. `File(path)` reads the file contents and trims whitespace. `BearerSource::resolve(&self) -> Result<String>` is fallible; errors (missing env var, unreadable file) surface at server startup before binding. The resolved plaintext token is passed to `BearerValidator`; `BearerSource` is not retained after resolution. This keeps secrets out of config files and source code in production.
 
 The `Auth` extractor's `FromRequestParts` impl simply calls `state.validator.validate(parts)`. The router type is unchanged regardless of auth scheme.
 
-`main.rs` reads the config and constructs the appropriate `auth::Method`: if `--no-auth` is passed, `Method::None`; otherwise, it reads `config.auth` and constructs `Method::Bearer(token)`. If neither `--no-auth` nor a valid `[auth]` config is present, startup fails.
+`main.rs` reads the config and constructs the appropriate `auth::Method`: if `--no-auth` is passed, `Method::None`; otherwise, it reads `config.auth` and constructs `Method::Bearer(source)` from the config's token source fields. If neither `--no-auth` nor a valid `[auth]` config is present, startup fails.
 
 ### 8. Server config
 
@@ -172,8 +183,13 @@ idle_timeout_secs = 30
 
 [auth]
 method = "bearer"
-token = "my-secret-token"
+# Exactly one of token, token_env, or token_file must be set:
+token = "dev-only-secret"            # BearerSource::UnsafeLiteral (dev/testing only)
+token_env = "RUMPS_AUTH_TOKEN"       # BearerSource::Env
+token_file = "/run/secrets/rumps"    # BearerSource::File
 ```
+
+`config::Auth::Bearer` deserializes all three fields as `Option`, then `Config::resolve()` validates that exactly one is present and constructs the corresponding `BearerSource`. If zero or more than one token source is set, resolution fails with a descriptive error at startup.
 
 CLI args override config file values. `--no-auth` overrides `[auth]` section.
 

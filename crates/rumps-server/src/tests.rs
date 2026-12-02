@@ -55,7 +55,9 @@ impl Harness {
             config: Config::default(),
             sessions: Arc::new(crate::session::Manager::new().unwrap()),
             txns: Arc::new(crate::transaction::Store::new()),
-            validator: Arc::new(crate::auth::BearerValidator(tok.to_owned())),
+            validator: Arc::new(crate::auth::BearerValidator::new(
+                tok.to_owned().into(),
+            )),
         };
         let router = state.clone().into_router();
         Self { state, router }

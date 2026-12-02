@@ -152,6 +152,10 @@ impl Server {
     pub async fn run(self) -> Result<()> {
         let validator = self.validator.ok_or(Error::NoAuth)?;
 
+        if validator.is_noop() {
+            eprintln!("WARNING: running without authentication; all requests will be accepted");
+        }
+
         let db = Database::open(&self.config.database.path).await?;
         let sessions = Arc::new(session::Manager::new()?);
         let txns = Arc::new(transaction::Store::new());
