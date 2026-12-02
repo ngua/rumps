@@ -6,7 +6,7 @@
 ```rust
 let client = Client::builder()
     .url("http://localhost:7700")
-    .auth(AuthMethod::Bearer("my-token".into()))
+    .auth(auth::Method::Bearer("my-token".into()))
     .timeout(Duration::from_secs(30))
     .connect()
     .await?;
@@ -19,44 +19,39 @@ let client = Client::builder()
 - **THEN** the client sends `{"op": "session.start"}` to `POST /rpc`, stores the session token from the response, and returns `Ok(Client)`
 
 #### Scenario: Connection with bearer auth
-- **WHEN** `ClientBuilder::auth(AuthMethod::Bearer(token))` is set
+- **WHEN** `ClientBuilder::auth(auth::Method::Bearer(token))` is set
 - **THEN** all requests include the `Authorization: Bearer <token>` header
 
 #### Scenario: Connection with no auth
-- **WHEN** `ClientBuilder::auth(AuthMethod::None)` is set, or `.auth()` is not called
+- **WHEN** `ClientBuilder::auth(auth::Method::None)` is set, or `.auth()` is not called
 - **THEN** no authentication headers are attached to requests
 
 #### Scenario: Connection with custom auth
-- **WHEN** `ClientBuilder::auth(AuthMethod::Custom(provider))` is set with a user-supplied `AuthProvider`
+- **WHEN** `ClientBuilder::auth(provider)` is called with a user-supplied `auth::Provider` impl
 - **THEN** every outgoing request is passed through `provider.apply()` before sending, allowing the provider to attach arbitrary headers or other request modifications matching the server's custom auth scheme
 
 #### Scenario: Server unreachable
 - **WHEN** `ClientBuilder::connect()` is called but the server is unreachable
 - **THEN** the client returns `Err` with a connection error
 
-### Requirement: AuthMethod enum and AuthProvider trait
-The client SHALL define an `AuthMethod` enum and an `AuthProvider` trait for pluggable authentication, matching the server's support for custom auth extractors.
+### Requirement: `auth::Provider` trait (client-side)
+The `auth` module SHALL define a `Provider` trait, gated behind `#[cfg(feature = "client")]`. This is the client-side dual of `auth::Validator`: the validator checks incoming requests on the server, the provider decorates outgoing requests on the client.
 
 ```rust
-pub trait AuthProvider: Send + Sync {
+#[cfg(feature = "client")]
+pub trait Provider: Send + Sync + 'static {
     fn apply(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder;
-}
-
-pub enum AuthMethod {
-    Bearer(String),
-    None,
-    Custom(Arc<dyn AuthProvider>),
 }
 ```
 
-`AuthMethod::Bearer(token)` attaches `Authorization: Bearer <token>` to every request. `AuthMethod::None` sends no auth headers. `AuthMethod::Custom(provider)` delegates to a user-supplied `AuthProvider` impl. The default when `.auth()` is not called on the builder is `AuthMethod::None`.
+`ClientBuilder::auth(v: impl Into<Arc<dyn auth::Provider>>)` accepts both `auth::Method` (via `From<auth::Method> for Arc<dyn auth::Provider>`: `Method::None` is a no-op, `Method::Bearer(token)` attaches `Authorization: Bearer <token>`) and custom providers (via `From<T: auth::Provider> for Arc<dyn auth::Provider>`) through a single method. The default when `.auth()` is not called is `Method::None`.
 
-#### Scenario: Custom AuthProvider for JWT
-- **WHEN** a user implements `AuthProvider` to attach a JWT from a token source
-- **THEN** every request the client sends passes through that implementation, and the server's corresponding custom `Auth` extractor validates the JWT
+#### Scenario: Custom Provider for JWT
+- **WHEN** a user implements `auth::Provider` to attach a JWT from a token source
+- **THEN** every request the client sends passes through that implementation, and the server's corresponding custom `auth::Validator` validates the JWT
 
-#### Scenario: Custom AuthProvider for mTLS headers
-- **WHEN** a user implements `AuthProvider` that attaches client certificate metadata headers
+#### Scenario: Custom Provider for mTLS headers
+- **WHEN** a user implements `auth::Provider` that attaches client certificate metadata headers
 - **THEN** those headers are present on every outgoing request
 
 ### Requirement: Client close and Drop

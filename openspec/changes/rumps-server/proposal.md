@@ -23,7 +23,7 @@ RUMPS currently only supports embedded access via the Rust API. Remote clients (
 - `session-management`: Server-side session lifecycle (create, destroy, idle-reap); per-session in-memory `Database` for locals; session token validation middleware
 - `transaction-management`: Server-side transaction lifecycle mapping to `TransactionBuilder`/`Transaction`; transaction token tracking, timeout/reap, binding to `global.*` ops
 - `ndjson-streaming`: NDJSON response streaming for `collect` ops; `Scan`-based parameterization (bounds, direction, limit) over the wire
-- `server-auth`: Tower-layered authentication middleware; built-in bearer token scheme; `--no-auth` escape hatch; designed for user extension (mTLS, OAuth, etc.)
+- `server-auth`: Pluggable authentication via `auth::Validator` trait and `auth::Method` enum; `Auth` Axum extractor delegates to `Arc<dyn Validator>` in `AppState`; built-in bearer token and no-auth validators; `Server::auth_custom()` for arbitrary schemes (JWT, mTLS, etc.); client-side `auth::Provider` trait (behind `client` feature) for decorating outgoing requests
 - `server-errors`: Mapping from `rumps_types::Error`/`StorageError` to HTTP status codes and JSON error bodies
 - `client`: First-party Rust HTTP client (`rumps_server::client`) mirroring the native `Database`/`Transaction` API; builder-pattern construction, auto-managed sessions, CPS and RAII transaction styles, convenience reads (no transaction needed; server supports txn-less reads), local ops, NDJSON streaming for `collect`
 

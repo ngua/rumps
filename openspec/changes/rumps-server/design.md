@@ -127,15 +127,30 @@ enum Request {
 
 No string dispatch, no dynamic dispatch, no trait objects, no registry. The op set is small and fixed; serde handles both dispatch and field extraction in one step.
 
-### 7. Auth as Axum extractor
+### 7. Auth as Axum extractor with pluggable validation
 
-Auth is an Axum extractor (`impl FromRequestParts`) that produces a typed `Auth` value. Handlers that require authentication declare `Auth(ctx)` in their parameter list. Handlers that do not need auth (e.g. `health`) simply omit the extractor; no bypass logic or path-matching is needed. `status` requires auth because it exposes operational details (session/transaction counts, storage metadata).
+Auth is an Axum extractor (`impl FromRequestParts`) that produces a typed `Auth` value. Handlers that require authentication declare `Auth` in their parameter list. Handlers that do not need auth (e.g. `health`) simply omit the extractor; no bypass logic or path-matching is needed. `status` requires auth because it exposes operational details (session/transaction counts, storage metadata).
 
-The built-in implementation reads the `Authorization: Bearer <token>` header and compares against the configured token. In `--no-auth` mode, the extractor always succeeds with a default context.
+**Why not Tower middleware:** A Tower layer requires conditional application (changing the `Router` type), explicit bypass for unprotected routes, and a no-op passthrough variant. The extractor approach makes auth a typed value in the handler signature: present means required, absent means open. This is more type-driven and simpler.
 
-**Why not Tower middleware:** A Tower layer requires conditional application (changing the `Router` type), explicit bypass for unprotected routes, and a no-op passthrough variant. The extractor approach makes auth a typed value in the handler signature: present means required, absent means open. Different auth schemes become different extractor types. This is more type-driven and simpler.
+**Pluggable validation:** The `Auth` extractor delegates to an `Arc<dyn auth::Validator>` stored in `AppState`. The `auth` module defines:
 
-**Extensibility:** Users who embed the server via the library can provide their own `FromRequestParts` implementation for `Auth`. The server builder accepts a custom extractor factory.
+```rust
+pub trait Validator: Send + Sync + 'static {
+    fn validate(&self, parts: &Parts) -> Result<()>;
+}
+
+pub enum Method {
+    None,
+    Bearer(String),
+}
+```
+
+`Server::auth(v: impl Into<Arc<dyn auth::Validator>>)` accepts both built-in methods and custom validators through a single entry point. `From<auth::Method>` for `Arc<dyn auth::Validator>` resolves `Method::None` to a no-op validator (always succeeds; replaces the old `no_auth: bool`) and `Method::Bearer(token)` to a bearer token validator. `From<T: auth::Validator>` for `Arc<dyn auth::Validator>` lets library users pass a custom validator directly (JWT, mTLS, etc.) without reimplementing the router or server startup.
+
+The `Auth` extractor's `FromRequestParts` impl simply calls `state.validator.validate(parts)`. The router type is unchanged regardless of auth scheme.
+
+`main.rs` reads the config and constructs the appropriate `auth::Method`: if `--no-auth` is passed, `Method::None`; otherwise, it reads `config.auth` and constructs `Method::Bearer(token)`. If neither `--no-auth` nor a valid `[auth]` config is present, startup fails.
 
 ### 8. Server config
 
@@ -172,25 +187,18 @@ A first-party Rust client in `rumps_server::client` provides an ergonomic API th
 
 **HTTP client:** `reqwest` (async API). De-facto Rust HTTP client; supports streaming response bodies (needed for NDJSON `collect`) and integrates with `tokio`.
 
-**Auth method:** The server supports pluggable auth (see section 7), so the client must not assume bearer tokens. `ClientBuilder::auth()` accepts an `AuthMethod` enum:
+**Auth method:** The server supports pluggable auth (see section 7), so the client must not assume bearer tokens. `ClientBuilder::auth()` accepts `auth::Method` (the same enum the server uses). For the built-in cases (`Method::None`, `Method::Bearer(token)`), the client knows natively what to do (send no headers, or attach `Authorization: Bearer <token>`). For custom auth schemes, the same `.auth()` method accepts a custom `auth::Provider` via `From` impls, mirroring the server-side pattern:
 
 ```rust
-trait AuthProvider: Send + Sync {
+#[cfg(feature = "client")]
+pub trait Provider: Send + Sync + 'static {
     fn apply(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder;
-}
-
-enum AuthMethod {
-    Bearer(String),
-    None,
-    Custom(Arc<dyn AuthProvider>),
 }
 ```
 
-- `AuthMethod::Bearer(token)` attaches `Authorization: Bearer <token>` to every request. This is the common case for servers using the built-in config-file auth.
-- `AuthMethod::None` sends no auth headers. For servers started with `--no-auth`.
-- `AuthMethod::Custom(provider)` delegates to a user-supplied `AuthProvider` impl, which can apply arbitrary headers, query params, or request transformations. This matches whatever custom `Auth` extractor the server has been built with.
+This is the client-side dual of `auth::Validator`: the validator checks incoming requests on the server, the provider decorates outgoing requests on the client. `ClientBuilder::auth(v: impl Into<Arc<dyn auth::Provider>>)` accepts both `auth::Method` (via `From<auth::Method>`) and custom providers (via `From<T: auth::Provider>`) through a single method.
 
-When `.auth()` is not called on the builder, the default is `AuthMethod::None`.
+When `.auth()` is not called on the builder, the default is `Method::None`.
 
 **Session auto-management:** `Client` owns a server session. `ClientBuilder::connect()` sends `session.start` and stores the token; `Client::close()` sends `session.end`. The `X-Session-Id` header is attached to every request automatically. On `Drop`, if the session has not been explicitly closed, a background `tokio::spawn` sends `session.end` as best-effort cleanup; the server's reaper handles the case where this fails.
 
