@@ -1,5 +1,7 @@
 //! Authentication extractor for Axum handlers.
 
+use std::sync::Arc;
+
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 
@@ -10,6 +12,15 @@ use crate::{config, AppState};
 pub trait Validator: Send + Sync + 'static {
     /// Validates the incoming request parts, returning `Ok(())` on success.
     fn validate(&self, parts: &Parts) -> Result<()>;
+
+    /// Wraps a custom [`Validator`] in an `Arc<dyn Validator>` for use with
+    /// [`Server::auth`](crate::Server::auth).
+    fn custom(v: impl Validator) -> Arc<dyn Validator>
+    where
+        Self: Sized,
+    {
+        Arc::new(v)
+    }
 }
 
 /// Built-in authentication methods.
@@ -49,6 +60,15 @@ impl Validator for BearerValidator {
             Ok(())
         } else {
             Err(Error::AuthInvalid)
+        }
+    }
+}
+
+impl From<Method> for Arc<dyn Validator> {
+    fn from(m: Method) -> Self {
+        match m {
+            Method::None => Arc::new(NoopValidator),
+            Method::Bearer(tok) => Arc::new(BearerValidator(tok)),
         }
     }
 }
