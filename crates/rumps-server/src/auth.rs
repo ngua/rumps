@@ -6,6 +6,53 @@ use axum::http::request::Parts;
 use crate::error::{Error, Result};
 use crate::{config, AppState};
 
+/// Pluggable authentication validator.
+pub trait Validator: Send + Sync + 'static {
+    /// Validates the incoming request parts, returning `Ok(())` on success.
+    fn validate(&self, parts: &Parts) -> Result<()>;
+}
+
+/// Built-in authentication methods.
+pub enum Method {
+    /// No authentication; all requests are accepted.
+    None,
+    /// Bearer token authentication via the `Authorization` header.
+    Bearer(String),
+}
+
+pub(crate) struct NoopValidator;
+
+impl Validator for NoopValidator {
+    fn validate(&self, _: &Parts) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) struct BearerValidator(pub(crate) String);
+
+impl Validator for BearerValidator {
+    fn validate(&self, parts: &Parts) -> Result<()> {
+        let hdr = parts
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .ok_or(Error::AuthRequired)?;
+
+        let bearer = hdr
+            .get(..7)
+            .filter(|s| s[..6].eq_ignore_ascii_case("Bearer") && s[6..] == *" ")
+            .and_then(|_| hdr.get(7..))
+            .map(str::trim)
+            .ok_or(Error::AuthRequired)?;
+
+        if bearer == self.0 {
+            Ok(())
+        } else {
+            Err(Error::AuthInvalid)
+        }
+    }
+}
+
 /// Typed authentication context extracted from the request.
 ///
 /// Handlers that require authentication declare this in their parameter list;
@@ -31,9 +78,12 @@ impl FromRequestParts<AppState> for Auth {
                         .ok_or(Error::AuthRequired)?;
 
                     let bearer = hdr
-                        .get(..6)
-                        .filter(|s| s.eq_ignore_ascii_case("Bearer"))
-                        .and_then(|_| hdr.get(6..))
+                        .get(..7)
+                        .filter(|s| {
+                            s[..6].eq_ignore_ascii_case("Bearer")
+                                && s[6..] == *" "
+                        })
+                        .and_then(|_| hdr.get(7..))
                         .map(str::trim)
                         .ok_or(Error::AuthRequired)?;
 
