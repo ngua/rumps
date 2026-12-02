@@ -10,13 +10,14 @@ use std::{mem, result};
 
 use futures::TryFutureExt;
 use reqwest::StatusCode;
+use rumps_types::{DataStatus, Increment, Key, Subscript, Value};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use thiserror::Error;
 
 use crate::auth::{NoopProvider, Provider};
 use crate::rpc::Request;
-use crate::{response, Id};
+use crate::{response, wire, Id};
 
 /// Client-side error covering transport, server, and deserialization failures.
 #[derive(Debug, Error)]
@@ -233,6 +234,114 @@ impl RemoteTxn {
             .map(|_| ())
     }
 
+    /// Reads a value from a global variable within this transaction.
+    pub async fn get(&self, name: &str, key: &Key) -> Result<Option<Value>> {
+        let resp: ValueResp = self
+            .inner
+            .rpc(&Request::GlobalGet {
+                txn: Some(self.txn),
+                name: name.into(),
+                key: wire::Key::from(key.clone()),
+            })
+            .await?;
+        Ok(resp.value.map(Value::from))
+    }
+
+    /// Sets a value on a global variable within this transaction.
+    pub async fn set(&self, name: &str, key: &Key, val: Value) -> Result<()> {
+        self.inner
+            .rpc::<response::Ok>(&Request::GlobalSet {
+                txn: self.txn,
+                name: name.into(),
+                key: wire::Key::from(key.clone()),
+                value: wire::Value::from(val),
+            })
+            .await
+            .map(|_| ())
+    }
+
+    /// Deletes a node (and its descendants) from a global variable.
+    pub async fn kill(&self, name: &str, key: &Key) -> Result<()> {
+        self.inner
+            .rpc::<response::Ok>(&Request::GlobalKill {
+                txn: self.txn,
+                name: name.into(),
+                key: wire::Key::from(key.clone()),
+            })
+            .await
+            .map(|_| ())
+    }
+
+    /// Atomically increments a value and returns the new value.
+    pub async fn increment(
+        &self,
+        name: &str,
+        key: &Key,
+        amt: Increment,
+    ) -> Result<Value> {
+        let resp: IncrResp = self
+            .inner
+            .rpc(&Request::GlobalIncrement {
+                txn: self.txn,
+                name: name.into(),
+                key: wire::Key::from(key.clone()),
+                amount: wire::Increment::from(amt),
+            })
+            .await?;
+        Ok(Value::from(resp.value))
+    }
+
+    /// Returns the `$DATA` status of a node.
+    pub async fn data(&self, name: &str, key: &Key) -> Result<DataStatus> {
+        let resp: DataResp = self
+            .inner
+            .rpc(&Request::GlobalData {
+                txn: Some(self.txn),
+                name: name.into(),
+                key: wire::Key::from(key.clone()),
+            })
+            .await?;
+        Ok(DataStatus::from(resp.status))
+    }
+
+    /// Returns the next subscript at the given level after `after` (or the
+    /// first if `after` is `None`).
+    pub async fn order(
+        &self,
+        name: &str,
+        prefix: &Key,
+        after: Option<&Subscript>,
+    ) -> Result<Option<Subscript>> {
+        let resp: OrderResp = self
+            .inner
+            .rpc(&Request::GlobalOrder {
+                txn: Some(self.txn),
+                name: name.into(),
+                prefix: wire::Key::from(prefix.clone()),
+                after: after.cloned().map(wire::Subscript::from),
+            })
+            .await?;
+        Ok(resp.next.map(Subscript::from))
+    }
+
+    /// Returns the next full key path after `after` (or the first if `after`
+    /// is `None`).
+    pub async fn query(
+        &self,
+        name: &str,
+        after: Option<&Key>,
+    ) -> Result<Option<Key>> {
+        let resp: QueryResp = self
+            .inner
+            .rpc(&Request::GlobalQuery {
+                txn: Some(self.txn),
+                name: name.into(),
+                after: after.cloned().map(wire::Key::from),
+            })
+            .await?;
+        Ok(resp.next.map(Key::from))
+    }
+
     pub(crate) async fn rpc<T: DeserializeOwned>(
         &self,
         body: &Request,
@@ -391,4 +500,29 @@ struct SessionResp {
 #[derive(Deserialize)]
 struct TxnResp {
     txn: Id<response::Txn>,
+}
+
+#[derive(Deserialize)]
+struct ValueResp {
+    value: Option<wire::Value>,
+}
+
+#[derive(Deserialize)]
+struct IncrResp {
+    value: wire::Value,
+}
+
+#[derive(Deserialize)]
+struct DataResp {
+    status: wire::DataStatus,
+}
+
+#[derive(Deserialize)]
+struct OrderResp {
+    next: Option<wire::Subscript>,
+}
+
+#[derive(Deserialize)]
+struct QueryResp {
+    next: Option<wire::Key>,
 }
