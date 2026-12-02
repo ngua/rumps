@@ -161,23 +161,23 @@ impl Client {
         F: FnOnce(&RemoteTxn) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let resp: TxnResp = self
-            .inner
-            .rpc(&Request::TxnStart {
-                timeout_ms: None,
-                isolation: None,
-            })
-            .await?;
+        self.build_txn().begin(f).await
+    }
 
-        let txn = RemoteTxn::new(self.inner.clone(), resp.txn);
-
-        match f(&txn).await {
-            Ok(val) => txn.commit().await.map(|()| val),
-            Err(e) => {
-                let _ = txn.rollback().await;
-                Err(e)
-            }
+    /// Returns a [`TxnBuilder`] for configuring a transaction.
+    pub fn build_txn(&self) -> TxnBuilder<'_> {
+        TxnBuilder {
+            handle: &self.inner,
+            timeout_ms: None,
+            isolation: None,
         }
+    }
+
+    /// Starts a transaction and returns a [`RemoteTxn`] handle (RAII-style).
+    ///
+    /// Shorthand for `self.build_txn().start().await`.
+    pub async fn txn(&self) -> Result<RemoteTxn> {
+        self.build_txn().start().await
     }
 
     /// Sends `session.end` and consumes the client.
@@ -244,6 +244,69 @@ impl RemoteTxn {
 impl Drop for RemoteTxn {
     fn drop(&mut self) {
         self.inner.spawn(Request::TxnRollback { txn: self.txn });
+    }
+}
+
+/// Builder for configuring and executing a remote transaction.
+///
+/// Obtained via [`Client::build_transaction()`]. Supports both CPS-style
+/// ([`begin`](Self::begin)) and RAII-style ([`start`](Self::start))
+/// transaction execution.
+pub struct TxnBuilder<'a> {
+    handle: &'a RpcHandle,
+    timeout_ms: Option<u64>,
+    isolation: Option<String>,
+}
+
+impl<'a> TxnBuilder<'a> {
+    /// Sets the transaction timeout in milliseconds.
+    pub fn timeout(mut self, ms: u64) -> Self {
+        self.timeout_ms = Some(ms);
+        self
+    }
+
+    /// Sets the isolation level (e.g. `"snapshot"`).
+    pub fn isolation(mut self, level: &str) -> Self {
+        self.isolation = Some(level.to_owned());
+        self
+    }
+
+    /// Executes a closure within the transaction (CPS-style).
+    ///
+    /// Sends `txn.start`, passes `&RemoteTxn` to `f`, commits on `Ok`,
+    /// rolls back on `Err`. On panic, `RemoteTxn`'s `Drop` impl spawns
+    /// a best-effort rollback.
+    pub async fn begin<F, Fut, T>(self, f: F) -> Result<T>
+    where
+        F: FnOnce(&RemoteTxn) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let txn = self.start().await?;
+
+        match f(&txn).await {
+            Ok(val) => txn.commit().await.map(|()| val),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Starts the transaction and returns a [`RemoteTxn`] handle (RAII-style).
+    ///
+    /// The caller must call [`RemoteTxn::commit()`] or
+    /// [`RemoteTxn::rollback()`] explicitly. If dropped without either,
+    /// a background rollback is spawned.
+    pub async fn start(self) -> Result<RemoteTxn> {
+        let resp: TxnResp = self
+            .handle
+            .rpc(&Request::TxnStart {
+                timeout_ms: self.timeout_ms,
+                isolation: self.isolation,
+            })
+            .await?;
+
+        Ok(RemoteTxn::new(self.handle.clone(), resp.txn))
     }
 }
 

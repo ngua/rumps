@@ -223,9 +223,9 @@ When `.auth()` is not called on the builder, the default is `Method::None`.
 **Transaction styles:** Two styles, mirroring the native API:
 
 1. **CPS (closure-passing):** `client.transaction(|txn| async { ... }).await` sends `txn.start`, passes a `&RemoteTxn` to the closure, sends `txn.commit` on `Ok(T)`, sends `txn.rollback` on `Err`. This is the primary API.
-2. **RAII (manual):** `client.start_txn().await` returns a `RemoteTxn` directly. The caller calls `.commit()` or `.rollback()` explicitly. If dropped without either, the `Drop` impl spawns a background `txn.rollback` via `RpcHandle::spawn`. This is for cases where the closure style doesn't fit (e.g. transactions spanning multiple method calls).
+2. **RAII (manual):** `client.txn().await` returns a `RemoteTxn` directly. The caller calls `.commit()` or `.rollback()` explicitly. If dropped without either, the `Drop` impl spawns a background `txn.rollback` via `RpcHandle::spawn`. This is for cases where the closure style doesn't fit (e.g. transactions spanning multiple method calls).
 
-`client.build_transaction()` returns a `TxnBuilder` with `.timeout(ms)` and `.isolation(level)`, then either `.begin(|txn| async { ... })` (CPS) or `.start().await` (RAII).
+`client.build_txn()` returns a `TxnBuilder` with `.timeout(ms)` and `.isolation(level)`, then either `.begin(|txn| async { ... })` (CPS) or `.start().await` (RAII).
 
 **Convenience reads on `Client`:** The server accepts `txn` as optional on read-only `global.*` ops, mirroring the native API where `Database::get(...)`, `Database::query(...)`, etc. read via implicit snapshots without requiring a transaction. Convenience methods on `Client` (`.get()`, `.data()`, `.order()`, `.query()`, `.collect()`) send the RPC without a `txn` field, so no ephemeral transaction management is needed. `RemoteTxn` also exposes these same read methods, which include the transaction token for snapshot-consistent reads within that transaction.
 
