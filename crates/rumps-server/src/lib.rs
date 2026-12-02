@@ -183,6 +183,10 @@ impl Server {
             self.config.server.port,
         );
 
+        // Clone before `AppState` consumes `db`; used to close on shutdown
+        // (see below)
+        let db_handle = db.clone();
+
         let state = AppState {
             db,
             config: self.config,
@@ -192,6 +196,7 @@ impl Server {
         };
 
         let app = state.into_router();
+
         let listener = TcpListener::bind(addr).await?;
         tracing::info!("listening on {}", addr);
 
@@ -204,8 +209,12 @@ impl Server {
 
         tracing::info!("rolling back active transactions");
         txns.shutdown().await;
+
         tracing::info!("destroying active sessions");
         sessions.shutdown().await;
+
+        tracing::info!("closing database");
+        db_handle.close().await?;
 
         Ok(())
     }
