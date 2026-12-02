@@ -146,7 +146,7 @@ pub enum Method {
 }
 ```
 
-`Server::auth(v: impl Into<Arc<dyn auth::Validator>>)` accepts both built-in methods and custom validators through a single entry point. `From<auth::Method>` for `Arc<dyn auth::Validator>` resolves `Method::None` to a no-op validator (always succeeds; replaces the old `no_auth: bool`) and `Method::Bearer(token)` to a bearer token validator. `From<T: auth::Validator>` for `Arc<dyn auth::Validator>` lets library users pass a custom validator directly (JWT, mTLS, etc.) without reimplementing the router or server startup.
+`Server::auth(v: impl Into<Arc<dyn auth::Validator>>)` accepts both built-in methods and custom validators through a single entry point. `From<auth::Method>` for `Arc<dyn auth::Validator>` resolves `Method::None` to a no-op validator (always succeeds; replaces the old `no_auth: bool`) and `Method::Bearer(token)` to a bearer token validator. A blanket `From<T: Validator>` for `Arc<dyn Validator>` is blocked by orphan rules (`Arc` is not a fundamental type), so the `Validator` trait provides an associated function `Validator::custom(v: impl Validator) -> Arc<dyn Validator>` instead, letting library users wrap a custom validator (JWT, mTLS, etc.) for use with `Server::auth()` without reimplementing the router or server startup.
 
 The `Auth` extractor's `FromRequestParts` impl simply calls `state.validator.validate(parts)`. The router type is unchanged regardless of auth scheme.
 
@@ -196,7 +196,7 @@ pub trait Provider: Send + Sync + 'static {
 }
 ```
 
-This is the client-side dual of `auth::Validator`: the validator checks incoming requests on the server, the provider decorates outgoing requests on the client. `ClientBuilder::auth(v: impl Into<Arc<dyn auth::Provider>>)` accepts both `auth::Method` (via `From<auth::Method>`) and custom providers (via `From<T: auth::Provider>`) through a single method.
+This is the client-side dual of `auth::Validator`: the validator checks incoming requests on the server, the provider decorates outgoing requests on the client. `ClientBuilder::auth(v: impl Into<Arc<dyn auth::Provider>>)` accepts `auth::Method` (via `From<auth::Method>`) directly. Custom providers use `Provider::custom(v)` (same pattern as `Validator::custom`; blanket `From` blocked by orphan rules on `Arc`).
 
 When `.auth()` is not called on the builder, the default is `Method::None`.
 
