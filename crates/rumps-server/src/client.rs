@@ -3,6 +3,7 @@
 //! Mirrors the native `Database`/`Transaction` API over HTTP RPC.
 //! Requires the `client` feature flag.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{mem, result};
@@ -150,6 +151,35 @@ impl Client {
         self.inner.rpc(body).await
     }
 
+    /// Executes a closure within a transaction (CPS-style).
+    ///
+    /// Sends `txn.start`, passes `&RemoteTxn` to `f`, commits on `Ok`,
+    /// rolls back on `Err`. On panic, `RemoteTxn`'s `Drop` impl spawns
+    /// a best-effort rollback.
+    pub async fn transaction<F, Fut, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&RemoteTxn) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let resp: TxnResp = self
+            .inner
+            .rpc(&Request::TxnStart {
+                timeout_ms: None,
+                isolation: None,
+            })
+            .await?;
+
+        let txn = RemoteTxn::new(self.inner.clone(), resp.txn);
+
+        match f(&txn).await {
+            Ok(val) => txn.commit().await.map(|()| val),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
     /// Sends `session.end` and consumes the client.
     pub async fn close(self) -> Result<()> {
         let this = mem::ManuallyDrop::new(self);
@@ -293,4 +323,9 @@ struct ErrorBody {
 #[derive(Deserialize)]
 struct SessionResp {
     id: Id<response::Session>,
+}
+
+#[derive(Deserialize)]
+struct TxnResp {
+    txn: Id<response::Txn>,
 }
