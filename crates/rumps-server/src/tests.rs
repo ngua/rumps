@@ -31,6 +31,24 @@ impl Harness {
         Self { state, router }
     }
 
+    async fn with_body_limit(limit: usize) -> Self {
+        let state = AppState {
+            db: rumps_storage::Database::in_memory().unwrap(),
+            config: Config {
+                server: crate::config::Server {
+                    body_limit: Some(limit),
+                    ..crate::config::Server::default()
+                },
+                ..Config::default()
+            },
+            sessions: Arc::new(sess::Manager::new().unwrap()),
+            txns: Arc::new(crate::transaction::Store::new()),
+            no_auth: true,
+        };
+        let router = state.clone().into_router();
+        Self { state, router }
+    }
+
     async fn with_auth(tok: &str) -> Self {
         let state = AppState {
             db: rumps_storage::Database::in_memory().unwrap(),

@@ -1,5 +1,7 @@
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{self, StatusCode};
 use serde_json::json;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::Harness;
@@ -384,4 +386,18 @@ async fn error_body_contains_descriptive_message() {
     let (_, body) = h.rpc(None, json!({"op": "txn.start"})).await;
     let msg = body["error"].as_str().unwrap();
     assert!(!msg.is_empty());
+}
+
+#[tokio::test]
+async fn oversized_body_returns_413() {
+    let h = Harness::with_body_limit(64).await;
+    let big = "x".repeat(128);
+    let req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri("/rpc")
+        .header("content-type", "application/json")
+        .body(Body::from(big))
+        .unwrap();
+    let resp = h.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }

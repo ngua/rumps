@@ -1,10 +1,11 @@
 //! Axum router and HTTP handlers.
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::routing::{get, post};
 use axum::Json;
 use bytes::Bytes;
 use futures::TryFutureExt;
+use tower_http::limit::RequestBodyLimitLayer;
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -20,10 +21,14 @@ pub(crate) struct Router;
 impl Router {
     /// Builds the [`axum::Router`] with all routes wired to `state`.
     pub(crate) fn build(state: AppState) -> axum::Router {
+        let limit = state.config.server.body_limit();
+
         axum::Router::new()
             .route("/health", get(Self::health))
             .route("/status", get(Self::status))
             .route("/rpc", post(Self::rpc))
+            .layer(DefaultBodyLimit::disable())
+            .layer(RequestBodyLimitLayer::new(limit))
             .with_state(state)
     }
 
@@ -36,6 +41,7 @@ impl Router {
         _: Auth,
     ) -> Json<status::Status> {
         let db_stats = state.db.debug().await;
+
         Json(status::Status::new(
             state.sessions.len(),
             state.txns.len(),

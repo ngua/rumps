@@ -55,6 +55,14 @@ pub enum Auth {
     Bearer { token: String },
 }
 
+impl Server {
+    const DEFAULT_BODY_LIMIT: usize = 1_048_576;
+
+    pub fn body_limit(&self) -> usize {
+        self.body_limit.unwrap_or(Self::DEFAULT_BODY_LIMIT)
+    }
+}
+
 impl Config {
     pub fn from_file(path: &Path) -> Result<Self, Error> {
         let contents = fs::read_to_string(path)
