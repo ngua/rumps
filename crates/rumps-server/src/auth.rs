@@ -154,6 +154,11 @@ impl FromRequestParts<AppState> for Auth {
 }
 
 #[cfg(feature = "client")]
+pub(crate) use provider::NoopProvider;
+#[cfg(feature = "client")]
+pub use provider::Provider;
+
+#[cfg(feature = "client")]
 mod provider {
     use std::sync::Arc;
 

@@ -60,29 +60,16 @@ impl Error {
 /// Convenience alias for `Result<T, client::Error>`.
 pub type Result<T> = result::Result<T, Error>;
 
-/// First-party Rust HTTP client for the RUMPS server.
-///
-/// Owns a single server session. Not `Clone`; wrap in `Arc` for shared
-/// access. On `Drop`, sends a best-effort `session.end` if not explicitly
-/// closed.
-pub struct Client {
+/// Shared RPC plumbing used by both [`Client`] and [`RemoteTxn`].
+#[derive(Clone)]
+pub(crate) struct RpcHandle {
     http: reqwest::Client,
     base: String,
     session: Id<response::Session>,
     provider: Arc<dyn Provider>,
 }
 
-impl Client {
-    /// Shorthand for `Client::builder().url(url).connect().await`.
-    pub async fn connect(url: &str) -> Result<Self> {
-        ClientBuilder::new().url(url).connect().await
-    }
-
-    /// Returns a new [`ClientBuilder`].
-    pub fn builder() -> ClientBuilder {
-        ClientBuilder::new()
-    }
-
+impl RpcHandle {
     pub(crate) async fn rpc<T: DeserializeOwned>(
         &self,
         body: &Request,
@@ -102,27 +89,6 @@ impl Client {
             .await
     }
 
-    /// Sends `session.end` and consumes the client.
-    pub async fn close(self) -> Result<()> {
-        // Suppress `Drop`'s background cleanup after explicit close
-        let this = mem::ManuallyDrop::new(self);
-
-        let url = format!("{}/rpc", this.base);
-
-        this.provider
-            .apply(
-                this.http
-                    .post(&url)
-                    .json(&Request::SessionEnd)
-                    .header("X-Session-Id", this.session.to_string()),
-            )
-            .send()
-            .map_err(Error::from)
-            .and_then(Self::handle::<response::Ok>)
-            .await
-            .map(|_| ())
-    }
-
     async fn handle<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
         let status = resp.status();
 
@@ -139,10 +105,8 @@ impl Client {
             })
         }
     }
-}
 
-impl Drop for Client {
-    fn drop(&mut self) {
+    fn spawn(&self, body: Request) {
         let http = self.http.clone();
         let url = format!("{}/rpc", self.base);
         let provider = Arc::clone(&self.provider);
@@ -151,11 +115,105 @@ impl Drop for Client {
         tokio::spawn(async move {
             let req = provider.apply(
                 http.post(&url)
-                    .json(&Request::SessionEnd)
+                    .json(&body)
                     .header("X-Session-Id", session.to_string()),
             );
             let _ = req.send().await;
         });
+    }
+}
+
+/// First-party Rust HTTP client for the RUMPS server.
+///
+/// Owns a single server session. Not `Clone`; wrap in `Arc` for shared
+/// access. On `Drop`, sends a best-effort `session.end` if not explicitly
+/// closed.
+pub struct Client {
+    inner: RpcHandle,
+}
+
+impl Client {
+    /// Shorthand for `Client::builder().url(url).connect().await`.
+    pub async fn connect(url: &str) -> Result<Self> {
+        ClientBuilder::new().url(url).connect().await
+    }
+
+    /// Returns a new [`ClientBuilder`].
+    pub fn builder() -> ClientBuilder {
+        ClientBuilder::new()
+    }
+
+    pub(crate) async fn rpc<T: DeserializeOwned>(
+        &self,
+        body: &Request,
+    ) -> Result<T> {
+        self.inner.rpc(body).await
+    }
+
+    /// Sends `session.end` and consumes the client.
+    pub async fn close(self) -> Result<()> {
+        let this = mem::ManuallyDrop::new(self);
+        this.inner
+            .rpc::<response::Ok>(&Request::SessionEnd)
+            .await
+            .map(|_| ())
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.inner.spawn(Request::SessionEnd);
+    }
+}
+
+/// A remote transaction handle. Not `Clone`.
+///
+/// Consuming methods (`commit`, `rollback`) finalize the transaction.
+/// If dropped without either, a background `txn.rollback` is spawned.
+pub struct RemoteTxn {
+    inner: RpcHandle,
+    txn: Id<response::Txn>,
+}
+
+impl RemoteTxn {
+    pub(crate) fn new(inner: RpcHandle, txn: Id<response::Txn>) -> Self {
+        Self { inner, txn }
+    }
+
+    /// Returns the transaction token.
+    pub(crate) fn id(&self) -> Id<response::Txn> {
+        self.txn
+    }
+
+    /// Commits the transaction and consumes the handle.
+    pub async fn commit(self) -> Result<()> {
+        let this = mem::ManuallyDrop::new(self);
+        this.inner
+            .rpc::<response::Ok>(&Request::TxnCommit { txn: this.txn })
+            .await
+            .map(|_| ())
+    }
+
+    /// Rolls back the transaction and consumes the handle.
+    pub async fn rollback(self) -> Result<()> {
+        let this = mem::ManuallyDrop::new(self);
+        this.inner
+            .rpc::<response::Ok>(&Request::TxnRollback { txn: this.txn })
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn rpc<T: DeserializeOwned>(
+        &self,
+        body: &Request,
+    ) -> Result<T> {
+        self.inner.rpc(body).await
+    }
+}
+
+impl Drop for RemoteTxn {
+    fn drop(&mut self) {
+        self.inner.spawn(Request::TxnRollback { txn: self.txn });
     }
 }
 
@@ -214,13 +272,15 @@ impl ClientBuilder {
             .apply(http.post(&url).json(&Request::SessionStart))
             .send()
             .map_err(Error::from)
-            .and_then(Client::handle::<SessionResp>)
+            .and_then(RpcHandle::handle::<SessionResp>)
             .await
             .map(|sess| Client {
-                http,
-                base,
-                session: sess.id,
-                provider: self.provider,
+                inner: RpcHandle {
+                    http,
+                    base,
+                    session: sess.id,
+                    provider: self.provider,
+                },
             })
     }
 }

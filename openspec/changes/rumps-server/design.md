@@ -216,12 +216,14 @@ This is the client-side dual of `auth::Validator`: the validator checks incoming
 
 When `.auth()` is not called on the builder, the default is `Method::None`.
 
-**Session auto-management:** `Client` owns a server session. `ClientBuilder::connect()` sends `session.start` and stores the token; `Client::close()` sends `session.end`. The `X-Session-Id` header is attached to every request automatically. On `Drop`, if the session has not been explicitly closed, a background `tokio::spawn` sends `session.end` as best-effort cleanup; the server's reaper handles the case where this fails.
+**Shared RPC handle:** `Client` and `RemoteTxn` share the same connection plumbing: an HTTP client, base URL, session token, and auth provider. Rather than duplicating these fields and the RPC send/receive logic, both types wrap a `pub(crate) struct RpcHandle` that owns the shared state and provides `rpc<T>(&self, body: &Request) -> Result<T>` (send + deserialize), `handle<T>(resp) -> Result<T>` (response parsing), and `spawn(&self, body: Request)` (background `tokio::spawn` for `Drop` cleanup). `RpcHandle` derives `Clone`; all fields are cheaply cloneable (`reqwest::Client` is `Arc`-wrapped internally, `Arc<dyn Provider>` is a ref-count bump, `Id` is `Copy`, and `base: String` is the only real allocation). `Client` holds `inner: RpcHandle`; `RemoteTxn` holds `inner: RpcHandle` + `txn: Id<Txn>`. When `Client` creates a `RemoteTxn` it clones its handle.
+
+**Session auto-management:** `Client` owns a server session. `ClientBuilder::connect()` sends `session.start` and stores the token in the `RpcHandle`; `Client::close()` sends `session.end`. The `X-Session-Id` header is attached to every request automatically by `RpcHandle::rpc`. On `Drop`, if the session has not been explicitly closed, `RpcHandle::spawn` sends `session.end` as best-effort cleanup; the server's reaper handles the case where this fails.
 
 **Transaction styles:** Two styles, mirroring the native API:
 
 1. **CPS (closure-passing):** `client.transaction(|txn| async { ... }).await` sends `txn.start`, passes a `&RemoteTxn` to the closure, sends `txn.commit` on `Ok(T)`, sends `txn.rollback` on `Err`. This is the primary API.
-2. **RAII (manual):** `client.start_txn().await` returns a `RemoteTxn` directly. The caller calls `.commit()` or `.rollback()` explicitly. If dropped without either, the `Drop` impl spawns a background `txn.rollback`. This is for cases where the closure style doesn't fit (e.g. transactions spanning multiple method calls).
+2. **RAII (manual):** `client.start_txn().await` returns a `RemoteTxn` directly. The caller calls `.commit()` or `.rollback()` explicitly. If dropped without either, the `Drop` impl spawns a background `txn.rollback` via `RpcHandle::spawn`. This is for cases where the closure style doesn't fit (e.g. transactions spanning multiple method calls).
 
 `client.build_transaction()` returns a `TxnBuilder` with `.timeout(ms)` and `.isolation(level)`, then either `.begin(|txn| async { ... })` (CPS) or `.start().await` (RAII).
 
@@ -229,7 +231,7 @@ When `.auth()` is not called on the builder, the default is `Method::None`.
 
 **NDJSON streaming:** `RemoteTxn::collect()` and `Client::collect()` return a `futures::Stream` of `Result<(Key, Option<Value>)>`. The underlying `reqwest` response body is read as a byte stream; each newline-delimited JSON line is parsed into the typed tuple. Backpressure is handled by TCP flow control; the stream is lazy.
 
-**Drop semantics:** Both `Client` and `RemoteTxn` may need async cleanup (`session.end`, `txn.rollback`). Since `Drop` cannot be async, both use `tokio::spawn` to fire-and-forget the cleanup RPC. This is best-effort; the server's reapers handle the failure case. Explicit `.close()` / `.commit()` / `.rollback()` are preferred and return `Result` for error visibility.
+**Drop semantics:** Both `Client` and `RemoteTxn` may need async cleanup (`session.end`, `txn.rollback`). Since `Drop` cannot be async, both delegate to `RpcHandle::spawn` which uses `tokio::spawn` to fire-and-forget the cleanup RPC. This is best-effort; the server's reapers handle the failure case. Explicit `.close()` / `.commit()` / `.rollback()` are preferred and return `Result` for error visibility.
 
 **Ownership:** `Client` is not `Clone`. It owns a single server session, and `Drop` sends `session.end`; shared ownership would require last-clone-closes semantics. Users who need shared access should wrap in `Arc` and manage the lifecycle explicitly. `RemoteTxn` is similarly not `Clone`; `commit()` and `rollback()` consume `self` by move, so the `Drop` impl only runs in the un-resolved case (neither was called).
 
