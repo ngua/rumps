@@ -210,13 +210,6 @@ impl Client {
         ClientBuilder::new()
     }
 
-    pub(crate) async fn rpc<T: DeserializeOwned>(
-        &self,
-        body: &Request,
-    ) -> Result<T> {
-        self.inner.rpc(body).await
-    }
-
     /// Executes a closure within a transaction (CPS-style).
     ///
     /// Sends `txn.start`, passes `&RemoteTxn` to `f`, commits on `Ok`,
@@ -380,11 +373,6 @@ impl RemoteTxn {
         Self { inner, txn }
     }
 
-    /// Returns the transaction token.
-    pub(crate) fn id(&self) -> Id<response::Txn> {
-        self.txn
-    }
-
     /// Commits the transaction and consumes the handle.
     pub async fn commit(self) -> Result<()> {
         let this = mem::ManuallyDrop::new(self);
@@ -544,13 +532,6 @@ impl RemoteTxn {
             .await?;
 
         Ok(RpcHandle::ndjson(resp))
-    }
-
-    pub(crate) async fn rpc<T: DeserializeOwned>(
-        &self,
-        body: &Request,
-    ) -> Result<T> {
-        self.inner.rpc(body).await
     }
 }
 

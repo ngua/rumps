@@ -21,10 +21,8 @@ use crate::{response, AppState, Id};
 
 /// A single client session.
 pub(crate) struct Session {
-    /// Client-facing session token.
-    pub(crate) id: Id<response::Session>,
     /// Monotonic internal ID used as a key prefix for local variable isolation.
-    pub(crate) internal_id: u64,
+    pub(crate) seq: u64,
     /// Last time this session was used; reset on every request.
     pub(crate) last_activity: Instant,
     /// Transaction tokens owned by this session.
@@ -34,10 +32,9 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(id: Id<response::Session>, internal_id: u64) -> Self {
+    pub(crate) fn new(seq: u64) -> Self {
         Self {
-            id,
-            internal_id,
+            seq,
             last_activity: Instant::now(),
             txns: HashSet::new(),
             locals: HashSet::new(),
@@ -53,7 +50,7 @@ impl Session {
 /// Validated session extracted from the `X-Session-Id` header.
 pub(crate) struct ActiveSession {
     pub(crate) id: Id<response::Session>,
-    pub(crate) internal_id: u64,
+    pub(crate) seq: u64,
 }
 
 /// Axum extractor that optionally resolves a session from the `X-Session-Id`
@@ -87,10 +84,7 @@ impl FromRequestParts<AppState> for Gate {
             .and_then(|id| {
                 let mut sess = state.sessions.get(&id)?;
                 sess.touch();
-                let a = ActiveSession {
-                    id,
-                    internal_id: sess.internal_id,
-                };
+                let a = ActiveSession { id, seq: sess.seq };
                 drop(sess);
                 Some(a)
             });
@@ -124,7 +118,7 @@ impl Manager {
     pub(crate) fn create(&self) -> Id<response::Session> {
         let id = Id::new();
         let internal = self.counter.fetch_add(1, Ordering::Relaxed);
-        self.sessions.insert(id, Session::new(id, internal));
+        self.sessions.insert(id, Session::new(internal));
         id
     }
 
@@ -147,10 +141,7 @@ impl Manager {
         match self.sessions.remove(id) {
             Some((_, session)) => {
                 let Session {
-                    internal_id,
-                    locals,
-                    txns,
-                    ..
+                    seq, locals, txns, ..
                 } = session;
 
                 future::join_all(locals.into_iter().map(|name| {
@@ -163,7 +154,7 @@ impl Manager {
                                 // exact up to `2^53`, which is unreachable for
                                 // a session counter. That would be ~9 quadrillion
                                 // sessions, not a realistic concern
-                                &key![internal_id as i64],
+                                &key![seq as i64],
                             )
                             .await
                         {

@@ -325,6 +325,7 @@ impl From<rumps_types::Key> for Key {
 }
 
 impl Key {
+    #[cfg(feature = "client")]
     /// Converts a `Bound<rumps_types::Key>` into an optional wire key and
     /// an "exclusive" flag: `true` when the bound excludes the key.
     pub(crate) fn from_bound(

@@ -451,7 +451,7 @@ impl Request {
                             &state.sessions.locals_db,
                             &state.sessions,
                             sess.id,
-                            sess.internal_id,
+                            sess.seq,
                         );
                         let name = Name::local(&name);
                         Handler::new(&ctx, &name)
@@ -464,7 +464,7 @@ impl Request {
                             &state.sessions.locals_db,
                             &state.sessions,
                             sess.id,
-                            sess.internal_id,
+                            sess.seq,
                         );
                         let name = Name::local(&name);
                         Handler::new(&ctx, &name)
@@ -477,7 +477,7 @@ impl Request {
                             &state.sessions.locals_db,
                             &state.sessions,
                             sess.id,
-                            sess.internal_id,
+                            sess.seq,
                         );
                         let name = Name::local(&name);
                         Handler::new(&ctx, &name)
@@ -490,7 +490,7 @@ impl Request {
                             &state.sessions.locals_db,
                             &state.sessions,
                             sess.id,
-                            sess.internal_id,
+                            sess.seq,
                         );
                         let name = Name::local(&name);
                         Handler::new(&ctx, &name)
@@ -503,7 +503,7 @@ impl Request {
                             &state.sessions.locals_db,
                             &state.sessions,
                             sess.id,
-                            sess.internal_id,
+                            sess.seq,
                         );
                         let name = Name::local(&name);
                         Handler::new(&ctx, &name)
@@ -520,7 +520,7 @@ impl Request {
                             &state.sessions.locals_db,
                             &state.sessions,
                             sess.id,
-                            sess.internal_id,
+                            sess.seq,
                         );
                         let name = Name::local(&name);
                         Handler::new(&ctx, &name)
@@ -533,7 +533,7 @@ impl Request {
                             &state.sessions.locals_db,
                             &state.sessions,
                             sess.id,
-                            sess.internal_id,
+                            sess.seq,
                         );
                         let name = Name::local(&name);
                         Handler::new(&ctx, &name)
@@ -551,7 +551,7 @@ impl Request {
                         limit,
                     } => {
                         let name = Name::local(&name);
-                        let iid = sess.internal_id;
+                        let iid = sess.seq;
                         let pfx = Subscript::from(iid as i64);
 
                         let prepend = |wk: wire::Key| -> rumps_types::Key {
@@ -1108,7 +1108,7 @@ mod tests {
             fn gate(&self) -> Gate {
                 Gate(Some(ActiveSession {
                     id: self.sid,
-                    internal_id: self.iid,
+                    seq: self.iid,
                 }))
             }
         }
@@ -1116,7 +1116,7 @@ mod tests {
         fn create_session(state: &AppState) -> Sess {
             let sid = state.sessions.create();
             let sess = state.sessions.get(&sid).unwrap();
-            let iid = sess.internal_id;
+            let iid = sess.seq;
             drop(sess);
             Sess { sid, iid }
         }
