@@ -365,6 +365,33 @@ impl Database {
         self.build_transaction().begin(f).await
     }
 
+    /// Starts a transaction and returns the handle directly (RAII-style).
+    ///
+    /// The caller is responsible for calling [`Transaction::commit()`] or
+    /// [`Transaction::rollback()`]. If dropped without either, the
+    /// transaction is aborted.
+    ///
+    /// Shorthand for `self.build_transaction().start().await`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio_test::block_on(async {
+    /// use rumps_storage::Database;
+    /// use rumps_types::{global, key, Value};
+    ///
+    /// let db = Database::in_memory()?;
+    ///
+    /// let txn = db.txn().await?;
+    /// txn.set(&global!("DATA"), &key![1], Value::from("hello")).await?;
+    /// txn.commit().await?;
+    /// # Ok::<(), rumps_storage::Error>(())
+    /// # });
+    /// ```
+    pub async fn txn(&self) -> Result<Transaction> {
+        self.build_transaction().start().await
+    }
+
     /// Creates a transaction builder for custom configuration.
     ///
     /// Returns a [`TransactionBuilder`] that provides a fluent API for
