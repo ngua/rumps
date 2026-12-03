@@ -4,13 +4,15 @@
 //! Requires the `client` feature flag.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{mem, result};
 
-use futures::TryFutureExt;
+use bytes::BytesMut;
+use futures::{Stream, StreamExt, TryFutureExt};
 use reqwest::StatusCode;
-use rumps_types::{DataStatus, Increment, Key, Subscript, Value};
+use rumps_types::{DataStatus, Increment, Key, Scan, Subscript, Value};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use thiserror::Error;
@@ -36,6 +38,9 @@ pub enum Error {
     /// Failed to deserialize the server response.
     #[error("deserialization error: {0}")]
     Deserialization(reqwest::Error),
+    /// Failed to parse an NDJSON line from a streaming response.
+    #[error("parse error: {0}")]
+    Parse(#[from] serde_json::Error),
 }
 
 impl Error {
@@ -44,7 +49,7 @@ impl Error {
         match self {
             Self::Server { status, .. } => Some(*status),
             Self::Transport(e) => e.status(),
-            Self::Deserialization(_) => None,
+            Self::Deserialization(_) | Self::Parse(_) => None,
         }
     }
 
@@ -54,7 +59,9 @@ impl Error {
         match self {
             Self::Server { message, .. } => message,
             Self::Transport(_) => "HTTP transport error",
-            Self::Deserialization(_) => "response deserialization failed",
+            Self::Deserialization(_) | Self::Parse(_) => {
+                "response deserialization failed"
+            }
         }
     }
 }
@@ -62,11 +69,15 @@ impl Error {
 /// Convenience alias for `Result<T, client::Error>`.
 pub type Result<T> = result::Result<T, Error>;
 
+/// A boxed stream of `(Key, Option<Value>)` pairs from a `collect` operation.
+pub type Entries =
+    Pin<Box<dyn Stream<Item = Result<(Key, Option<Value>)>> + Send>>;
+
 /// Shared RPC plumbing used by both [`Client`] and [`RemoteTxn`].
 #[derive(Clone)]
 pub(crate) struct RpcHandle {
     http: reqwest::Client,
-    base: String,
+    url: Arc<str>,
     session: Id<response::Session>,
     provider: Arc<dyn Provider>,
 }
@@ -76,27 +87,31 @@ impl RpcHandle {
         &self,
         body: &Request,
     ) -> Result<T> {
-        let url = format!("{}/rpc", self.base);
-
-        self.provider
-            .apply(
-                self.http
-                    .post(&url)
-                    .json(body)
-                    .header("X-Session-Id", self.session.to_string()),
-            )
-            .send()
-            .map_err(Error::from)
-            .and_then(Self::handle)
+        self.send(body)
+            .and_then(|r| r.json::<T>().map_err(Error::Deserialization))
             .await
     }
 
-    async fn handle<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
-        let status = resp.status();
+    async fn send(&self, body: &Request) -> Result<reqwest::Response> {
+        Self::handle(
+            self.provider
+                .apply(
+                    self.http
+                        .post(&*self.url)
+                        .json(body)
+                        .header("X-Session-Id", self.session.to_string()),
+                )
+                .send()
+                .await?,
+        )
+        .await
+    }
 
-        if status.is_success() {
-            resp.json::<T>().map_err(Error::Deserialization).await
+    async fn handle(resp: reqwest::Response) -> Result<reqwest::Response> {
+        if resp.status().is_success() {
+            Ok(resp)
         } else {
+            let status = resp.status();
             let body = resp
                 .json::<ErrorBody>()
                 .map_err(Error::Deserialization)
@@ -108,15 +123,65 @@ impl RpcHandle {
         }
     }
 
+    pub(crate) fn ndjson(resp: reqwest::Response) -> Entries {
+        type ByteStream = Pin<
+            Box<dyn Stream<Item = result::Result<bytes::Bytes, Error>> + Send>,
+        >;
+
+        type Entry = (Key, Option<Value>);
+
+        fn parse(line: &[u8]) -> Result<Entry> {
+            let e: CollectEntry = serde_json::from_slice(line)?;
+            Ok((Key::from(e.key), e.value.map(Value::from)))
+        }
+
+        fn take_line(buf: &mut BytesMut) -> Result<Option<Entry>> {
+            buf.iter()
+                .position(|&b| b == b'\n')
+                .map(|pos| parse(&buf.split_to(pos + 1)[..pos]))
+                .transpose()
+        }
+
+        let body: ByteStream =
+            Box::pin(resp.bytes_stream().map(|r| r.map_err(Error::from)));
+
+        Box::pin(futures::stream::try_unfold(
+            (body, BytesMut::new()),
+            |(mut body, mut buf): (ByteStream, BytesMut)| async move {
+                if let Some(entry) = take_line(&mut buf)? {
+                    Ok(Some((entry, (body, buf))))
+                } else {
+                    let mut found = None;
+                    while let Some(chunk) = if found.is_none() {
+                        body.next().await
+                    } else {
+                        None
+                    } {
+                        buf.extend_from_slice(&chunk?);
+                        found = take_line(&mut buf)?;
+                    }
+
+                    match found {
+                        Some(entry) => Ok(Some((entry, (body, buf)))),
+                        None if buf.is_empty() => Ok(None),
+                        None => {
+                            parse(&buf.split()).map(|e| Some((e, (body, buf))))
+                        }
+                    }
+                }
+            },
+        ))
+    }
+
     fn spawn(&self, body: Request) {
         let http = self.http.clone();
-        let url = format!("{}/rpc", self.base);
+        let url = Arc::clone(&self.url);
         let provider = Arc::clone(&self.provider);
         let session = self.session;
 
         tokio::spawn(async move {
             let req = provider.apply(
-                http.post(&url)
+                http.post(&*url)
                     .json(&body)
                     .header("X-Session-Id", session.to_string()),
             );
@@ -342,6 +407,41 @@ impl RemoteTxn {
         Ok(resp.next.map(Key::from))
     }
 
+    /// Streams all entries matching `scan` from a global variable.
+    ///
+    /// Returns a lazy stream that parses NDJSON lines from the response
+    /// body as they arrive. Backpressure is handled by TCP flow control.
+    pub async fn collect(
+        &self,
+        name: &str,
+        scan: impl Into<Scan>,
+        limit: Option<u64>,
+    ) -> Result<Entries> {
+        let scan = scan.into();
+        let (start, start_exclusive) =
+            wire::Key::from_bound(scan.bounds().start());
+        // `from_bound` returns exclusive; wire field is `end_inclusive`
+        let (end, exclusive) = wire::Key::from_bound(scan.bounds().end());
+        let end_inclusive = !exclusive;
+        let dir = Some(wire::Dir::from(scan.dir()));
+
+        let resp = self
+            .inner
+            .send(&Request::GlobalCollect {
+                txn: Some(self.txn),
+                name: name.into(),
+                start,
+                end,
+                start_exclusive,
+                end_inclusive,
+                dir,
+                limit,
+            })
+            .await?;
+
+        Ok(RpcHandle::ndjson(resp))
+    }
+
     pub(crate) async fn rpc<T: DeserializeOwned>(
         &self,
         body: &Request,
@@ -459,6 +559,7 @@ impl ClientBuilder {
     /// Connects to the server, sending `session.start` and storing the token.
     pub async fn connect(self) -> Result<Client> {
         let base = self.url.unwrap_or_else(|| "http://localhost:7700".into());
+        let url: Arc<str> = format!("{base}/rpc").into();
 
         let mut bld = reqwest::Client::builder();
 
@@ -468,22 +569,24 @@ impl ClientBuilder {
 
         let http = bld.build()?;
 
-        let url = format!("{base}/rpc");
-
-        self.provider
-            .apply(http.post(&url).json(&Request::SessionStart))
-            .send()
-            .map_err(Error::from)
-            .and_then(RpcHandle::handle::<SessionResp>)
-            .await
-            .map(|sess| Client {
-                inner: RpcHandle {
-                    http,
-                    base,
-                    session: sess.id,
-                    provider: self.provider,
-                },
-            })
+        RpcHandle::handle(
+            self.provider
+                .apply(http.post(&*url).json(&Request::SessionStart))
+                .send()
+                .await?,
+        )
+        .await?
+        .json::<SessionResp>()
+        .map_err(Error::Deserialization)
+        .await
+        .map(|sess| Client {
+            inner: RpcHandle {
+                http,
+                url,
+                session: sess.id,
+                provider: self.provider,
+            },
+        })
     }
 }
 
@@ -525,4 +628,10 @@ struct OrderResp {
 #[derive(Deserialize)]
 struct QueryResp {
     next: Option<wire::Key>,
+}
+
+#[derive(Deserialize)]
+struct CollectEntry {
+    key: wire::Key,
+    value: Option<wire::Value>,
 }

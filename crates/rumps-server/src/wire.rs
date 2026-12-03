@@ -324,6 +324,20 @@ impl From<rumps_types::Key> for Key {
     }
 }
 
+impl Key {
+    /// Converts a `Bound<rumps_types::Key>` into an optional wire key and
+    /// an "exclusive" flag: `true` when the bound excludes the key.
+    pub(crate) fn from_bound(
+        b: &Bound<rumps_types::Key>,
+    ) -> (Option<Self>, bool) {
+        match b {
+            Bound::Included(k) => (Some(Self::from(k.clone())), false),
+            Bound::Excluded(k) => (Some(Self::from(k.clone())), true),
+            Bound::Unbounded => (None, false),
+        }
+    }
+}
+
 impl From<Key> for rumps_types::Key {
     fn from(w: Key) -> Self {
         w.0.into_iter().map(rumps_types::Subscript::from).collect()
@@ -487,6 +501,15 @@ impl From<Dir> for rumps_types::Dir {
         match d {
             Dir::Forward => Self::Forward,
             Dir::Reverse => Self::Reverse,
+        }
+    }
+}
+
+impl From<rumps_types::Dir> for Dir {
+    fn from(d: rumps_types::Dir) -> Self {
+        match d {
+            rumps_types::Dir::Forward => Self::Forward,
+            rumps_types::Dir::Reverse => Self::Reverse,
         }
     }
 }
