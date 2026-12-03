@@ -246,6 +246,110 @@ impl Client {
         self.build_txn().start().await
     }
 
+    /// Reads a value from a global variable via implicit snapshot (no
+    /// transaction required).
+    pub async fn get(&self, name: &str, key: &Key) -> Result<Option<Value>> {
+        let resp: ValueResp = self
+            .inner
+            .rpc(&Request::GlobalGet {
+                txn: None,
+                name: name.into(),
+                key: wire::Key::from(key.clone()),
+            })
+            .await?;
+        Ok(resp.value.map(Value::from))
+    }
+
+    /// Returns the `data` status of a node via implicit snapshot.
+    pub async fn data(&self, name: &str, key: &Key) -> Result<DataStatus> {
+        let resp: DataResp = self
+            .inner
+            .rpc(&Request::GlobalData {
+                txn: None,
+                name: name.into(),
+                key: wire::Key::from(key.clone()),
+            })
+            .await?;
+        Ok(DataStatus::from(resp.status))
+    }
+
+    /// Returns the next subscript at the given level after `after` (or the
+    /// first if `after` is `None`) via implicit snapshot.
+    pub async fn order(
+        &self,
+        name: &str,
+        prefix: &Key,
+        after: Option<&Subscript>,
+    ) -> Result<Option<Subscript>> {
+        let resp: OrderResp = self
+            .inner
+            .rpc(&Request::GlobalOrder {
+                txn: None,
+                name: name.into(),
+                prefix: wire::Key::from(prefix.clone()),
+                after: after.cloned().map(wire::Subscript::from),
+            })
+            .await?;
+        Ok(resp.next.map(Subscript::from))
+    }
+
+    /// Returns the next full key path after `after` (or the first if `after`
+    /// is `None`) via implicit snapshot.
+    pub async fn query(
+        &self,
+        name: &str,
+        after: Option<&Key>,
+    ) -> Result<Option<Key>> {
+        let resp: QueryResp = self
+            .inner
+            .rpc(&Request::GlobalQuery {
+                txn: None,
+                name: name.into(),
+                after: after.cloned().map(wire::Key::from),
+            })
+            .await?;
+        Ok(resp.next.map(Key::from))
+    }
+
+    /// Streams all entries matching `scan` from a global variable via
+    /// implicit snapshot (no transaction required).
+    pub async fn collect(
+        &self,
+        name: &str,
+        scan: impl Into<Scan>,
+        limit: Option<u64>,
+    ) -> Result<Entries> {
+        let scan = scan.into();
+        let (start, start_exclusive) =
+            wire::Key::from_bound(scan.bounds().start());
+        let (end, exclusive) = wire::Key::from_bound(scan.bounds().end());
+        let end_inclusive = !exclusive;
+        let dir = Some(wire::Dir::from(scan.dir()));
+
+        let resp = self
+            .inner
+            .send(&Request::GlobalCollect {
+                txn: None,
+                name: name.into(),
+                start,
+                end,
+                start_exclusive,
+                end_inclusive,
+                dir,
+                limit,
+            })
+            .await?;
+
+        Ok(RpcHandle::ndjson(resp))
+    }
+
+    /// Lists all global variable names on the server.
+    pub async fn list_globals(&self) -> Result<Vec<String>> {
+        let resp: ListGlobalsResp =
+            self.inner.rpc(&Request::GlobalList).await?;
+        Ok(resp.globals)
+    }
+
     /// Sends `session.end` and consumes the client.
     pub async fn close(self) -> Result<()> {
         let this = mem::ManuallyDrop::new(self);
@@ -356,7 +460,7 @@ impl RemoteTxn {
         Ok(Value::from(resp.value))
     }
 
-    /// Returns the `$DATA` status of a node.
+    /// Returns the `data` status of a node.
     pub async fn data(&self, name: &str, key: &Key) -> Result<DataStatus> {
         let resp: DataResp = self
             .inner
@@ -545,6 +649,9 @@ impl ClientBuilder {
     ///
     /// Accepts `Arc<dyn Provider>` directly (from `TryFrom<auth::Method>` or
     /// `Provider::custom()`). Default is no authentication.
+    ///
+    /// Note that this MUST match the [`Validator`](crate::auth::Validator)
+    /// that is configured for the server.
     pub fn auth(mut self, v: impl Into<Arc<dyn Provider>>) -> Self {
         self.provider = v.into();
         self
@@ -634,4 +741,9 @@ struct QueryResp {
 struct CollectEntry {
     key: wire::Key,
     value: Option<wire::Value>,
+}
+
+#[derive(Deserialize)]
+struct ListGlobalsResp {
+    globals: Vec<String>,
 }
