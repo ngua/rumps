@@ -3,10 +3,10 @@
 //! Each operation returns a typed struct. `Response` wraps all variants and
 //! implements `IntoResponse` to handle both JSON bodies and NDJSON streams.
 
+use axum::Json;
 use axum::body::Body;
 use axum::http::header;
 use axum::response::IntoResponse;
-use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::wire;

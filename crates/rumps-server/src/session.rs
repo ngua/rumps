@@ -1,23 +1,23 @@
 //! Session state and lifecycle management.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
-use dashmap::mapref::one::RefMut;
 use dashmap::DashMap;
+use dashmap::mapref::one::RefMut;
 use futures::future;
 use rumps_storage::Database;
-use rumps_types::{key, Name};
+use rumps_types::{Name, key};
 use smol_str::SmolStr;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::error::{Error, Result};
-use crate::{response, AppState, Id};
+use crate::{AppState, Id, response};
 
 /// A single client session.
 pub(crate) struct Session {

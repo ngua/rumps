@@ -45,8 +45,8 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Bound, ControlFlow, Deref};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 use std::{fmt, future};
 
@@ -546,7 +546,11 @@ impl fmt::Display for TransactionMetadata {
         write!(
             f,
             "Transaction {{ id: {}, state: {}, start: {}, commit: {:?}, isolation: {} }}",
-            self.id, self.state, self.start_timestamp, self.commit_timestamp, self.isolation_level
+            self.id,
+            self.state,
+            self.start_timestamp,
+            self.commit_timestamp,
+            self.isolation_level
         )
     }
 }
@@ -1481,8 +1485,8 @@ impl Transaction {
         scan: impl Into<Scan>,
     ) -> Result<
         impl futures::stream::Stream<Item = Result<(Key, Option<Value>)>>
-            + Send
-            + 'a,
+        + Send
+        + 'a,
     > {
         let scan = scan.into();
 
@@ -2262,7 +2266,7 @@ mod tests {
 
     /// Tests for `Transaction::order` ($ORDER semantics).
     mod order_tests {
-        use rumps_types::{global, key, value, Subscript};
+        use rumps_types::{Subscript, global, key, value};
 
         use crate::Database;
 
@@ -2513,7 +2517,7 @@ mod tests {
 
     /// Tests for `Transaction::increment`.
     mod increment_tests {
-        use rumps_types::{global, key, value, Increment};
+        use rumps_types::{Increment, global, key, value};
 
         use crate::Database;
 
@@ -2645,7 +2649,7 @@ mod tests {
         use std::ops::Bound;
 
         use futures::TryStreamExt;
-        use rumps_types::{global, key, value, Bounds, Key, Scan, Value};
+        use rumps_types::{Bounds, Key, Scan, Value, global, key, value};
 
         use crate::Database;
 

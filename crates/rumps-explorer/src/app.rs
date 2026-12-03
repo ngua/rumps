@@ -11,8 +11,8 @@ use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 use lru::LruCache;
 use miette::{IntoDiagnostic, Result};
-use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
 use rumps_storage::Database;
 use rumps_types::{DataStatus, Key, Name, Subscript};
 

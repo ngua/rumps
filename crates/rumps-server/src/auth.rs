@@ -7,8 +7,8 @@ use std::{env, fs};
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 
-use crate::error::{Error, Result};
 use crate::AppState;
+use crate::error::{Error, Result};
 
 /// Pluggable authentication validator.
 pub trait Validator: Send + Sync + 'static {
@@ -114,7 +114,7 @@ impl Validator for BearerValidator {
             .map(str::trim)
             .ok_or(Error::AuthRequired)?;
 
-        if bearer == self.0 .0 {
+        if bearer == self.0.0 {
             Ok(())
         } else {
             Err(Error::AuthInvalid)

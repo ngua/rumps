@@ -9,7 +9,7 @@ use std::iter;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use futures::{future, TryFutureExt, TryStreamExt};
+use futures::{TryFutureExt, TryStreamExt, future};
 use rumps_storage::{IsolationLevel, Transaction};
 use rumps_types::{Bounds, Name, Subscript};
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::handler::{Handler, LocalContext};
 use crate::session::Gate;
-use crate::{response, wire, AppState, Id};
+use crate::{AppState, Id, response, wire};
 
 /// An RPC request dispatched by the `"op"` field.
 #[derive(Debug, Deserialize, Serialize)]
@@ -1036,18 +1036,18 @@ mod tests {
 
         #[test]
         fn unknown_op_rejected() {
-            assert!(serde_json::from_value::<Request>(
-                json!({"op": "unknown.op"})
-            )
-            .is_err());
+            assert!(
+                serde_json::from_value::<Request>(json!({"op": "unknown.op"}))
+                    .is_err()
+            );
         }
 
         #[test]
         fn missing_op_rejected() {
-            assert!(serde_json::from_value::<Request>(
-                json!({"name": "PATIENT"})
-            )
-            .is_err());
+            assert!(
+                serde_json::from_value::<Request>(json!({"name": "PATIENT"}))
+                    .is_err()
+            );
         }
 
         #[test]
@@ -1068,26 +1068,28 @@ mod tests {
         #[test]
         fn global_set_missing_value_rejected() {
             let id = Uuid::new_v4();
-            assert!(serde_json::from_value::<Request>(json!({
-                "op": "global.set",
-                "txn": id.to_string(),
-                "name": "PATIENT",
-                "key": [123]
-            }))
-            .is_err());
+            assert!(
+                serde_json::from_value::<Request>(json!({
+                    "op": "global.set",
+                    "txn": id.to_string(),
+                    "name": "PATIENT",
+                    "key": [123]
+                }))
+                .is_err()
+            );
         }
     }
 
     mod ndjson {
         use std::sync::Arc;
 
-        use futures::{pin_mut, StreamExt};
+        use futures::{StreamExt, pin_mut};
         use serde_json::json;
 
         use super::super::*;
         use crate::config::Config;
         use crate::session::{ActiveSession, Gate, Manager};
-        use crate::{response, transaction, AppState};
+        use crate::{AppState, response, transaction};
 
         async fn test_state() -> AppState {
             AppState {

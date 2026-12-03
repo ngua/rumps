@@ -5,9 +5,9 @@
 use std::path::PathBuf;
 use std::{io, net, result};
 
+use axum::Json;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::Json;
 use rumps_types::StorageError;
 use thiserror::Error;
 
@@ -26,9 +26,7 @@ pub enum Error {
     AuthFileRead(PathBuf, io::Error),
     #[error("bearer auth requires a token source (`token`, `env`, or `file`)")]
     AuthSourceMissing,
-    #[error(
-        "bearer auth requires exactly one token source; multiple were set"
-    )]
+    #[error("bearer auth requires exactly one token source; multiple were set")]
     AuthSourceAmbiguous,
     #[error("{0}")]
     BadRequest(String),
@@ -74,8 +72,8 @@ impl IntoResponse for Error {
             Self::TxnRequired => (StatusCode::FORBIDDEN, self.to_string()),
             Self::TxnNotFound => (StatusCode::GONE, self.to_string()),
             Self::TxnBusy => (StatusCode::CONFLICT, self.to_string()),
-            Self::Storage(ref inner) => {
-                let rumps_storage::Error::Storage(ref se) = *inner;
+            Self::Storage(inner) => {
+                let rumps_storage::Error::Storage(se) = inner;
                 let status = match se {
                     StorageError::WriteConflict { .. } => StatusCode::CONFLICT,
                     StorageError::TransactionNotActive { .. } => {

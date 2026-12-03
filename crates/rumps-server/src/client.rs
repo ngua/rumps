@@ -3,7 +3,6 @@
 //! Mirrors the native `Database`/`Transaction` API over HTTP RPC.
 //! Requires the `client` feature flag.
 
-use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,13 +12,13 @@ use bytes::BytesMut;
 use futures::{Stream, StreamExt, TryFutureExt};
 use reqwest::StatusCode;
 use rumps_types::{DataStatus, Increment, Key, Scan, Subscript, Value};
-use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use thiserror::Error;
 
 use crate::auth::{NoopProvider, Provider};
 use crate::rpc::Request;
-use crate::{response, wire, Id};
+use crate::{Id, response, wire};
 
 /// Client-side error covering transport, server, and deserialization failures.
 #[derive(Debug, Error)]

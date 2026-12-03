@@ -44,7 +44,7 @@ use std::ops::Deref;
 pub(crate) use reader::WalReader;
 // Used by tests in submodules
 #[allow(unused_imports)]
-pub(crate) use recovery::{recover_from_dir, WalOp};
+pub(crate) use recovery::{WalOp, recover_from_dir};
 use rumps_types::{Key, Name};
 use serde::{Deserialize, Serialize};
 pub(crate) use writer::WalWriter;
@@ -191,7 +191,7 @@ pub(crate) enum WalRecord {
 // below is a global (which is what will really be written)
 #[cfg(test)]
 mod tests {
-    use rumps_types::{global, key, Value};
+    use rumps_types::{Value, global, key};
 
     use super::*;
 

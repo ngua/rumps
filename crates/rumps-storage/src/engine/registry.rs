@@ -368,10 +368,12 @@ mod tests {
 
         let result = GlobalRegistry::deserialize(&buf);
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("invalid registry magic"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("invalid registry magic")
+        );
     }
 
     #[test]
@@ -382,10 +384,12 @@ mod tests {
 
         let result = GlobalRegistry::deserialize(&buf);
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("checksum mismatch"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("checksum mismatch")
+        );
     }
 
     // Tests for chaining helper methods

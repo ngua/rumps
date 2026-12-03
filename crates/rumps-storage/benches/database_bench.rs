@@ -13,12 +13,12 @@ use std::fmt;
 use std::path::Path;
 
 use criterion::{
-    black_box, criterion_group, criterion_main, BatchSize, Criterion,
-    Throughput,
+    BatchSize, Criterion, Throughput, black_box, criterion_group,
+    criterion_main,
 };
-use futures::{future, StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, future};
 use rumps_storage::{Database, Increment, SyncMode, Transaction};
-use rumps_types::{global, key, local, value, Name, Scan, Value};
+use rumps_types::{Name, Scan, Value, global, key, local, value};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 

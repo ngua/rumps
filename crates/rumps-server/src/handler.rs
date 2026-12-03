@@ -6,7 +6,7 @@ use rumps_storage::{Database, Transaction};
 use rumps_types::{DataStatus, Increment, Key, Name, Subscript, Value};
 
 use crate::error::{Error, Result};
-use crate::{response, session, wire, Id};
+use crate::{Id, response, session, wire};
 
 /// Abstraction over `Transaction`, `Database`, and session-scoped `Database`
 /// for locals, allowing shared handler implementations for all namespaces.

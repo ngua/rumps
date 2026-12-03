@@ -391,10 +391,12 @@ mod tests {
 
         let result = MetadataPage::deserialize(&buf);
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("invalid metadata magic"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("invalid metadata magic")
+        );
     }
 
     #[test]
@@ -406,10 +408,12 @@ mod tests {
 
         let result = MetadataPage::deserialize(&buf);
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("checksum mismatch"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("checksum mismatch")
+        );
     }
 
     #[test]
@@ -425,9 +429,11 @@ mod tests {
 
         let result = meta.validate_runtime();
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("page size mismatch"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("page size mismatch")
+        );
     }
 }

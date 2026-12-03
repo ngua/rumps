@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use rumps_server::config::Config;
-use rumps_server::{auth, Server};
+use rumps_server::{Server, auth};
 
 /// RUMPS database server; HTTP RPC access to a RUMPS database.
 #[derive(Parser)]

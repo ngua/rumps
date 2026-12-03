@@ -1243,7 +1243,7 @@ mod tests {
 
     #[tokio::test]
     async fn checkpoint_recovery_integration() {
-        use crate::wal::{recover_from_dir, WalOp};
+        use crate::wal::{WalOp, recover_from_dir};
 
         let dir = TempDir::new().expect("temp dir");
 

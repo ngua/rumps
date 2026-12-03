@@ -37,8 +37,8 @@ use std::path::Path;
 
 use rumps_types::{Key, Name};
 
-use super::reader::WalReader;
 use super::WalSequence;
+use super::reader::WalReader;
 use crate::error::Result;
 use crate::node::NodeData;
 use crate::transaction::TransactionId;

@@ -1,4 +1,6 @@
 mod auth;
+#[cfg(feature = "client")]
+mod client;
 mod error;
 mod local;
 mod session;
@@ -6,13 +8,13 @@ mod transaction;
 
 use std::sync::Arc;
 
-use axum::body::{to_bytes, Body};
+use axum::body::{Body, to_bytes};
 use axum::http::{self, Request, StatusCode};
 use tower::ServiceExt;
 
+use crate::AppState;
 use crate::auth::{BearerSource, Method, Validator};
 use crate::config::Config;
-use crate::AppState;
 
 struct Harness {
     state: AppState,

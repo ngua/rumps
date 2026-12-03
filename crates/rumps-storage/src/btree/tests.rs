@@ -2,8 +2,8 @@
 mod tests {
     use std::sync::Arc;
 
-    use futures::{future, StreamExt, TryStreamExt};
-    use rumps_types::{key, value, Scan, Value};
+    use futures::{StreamExt, TryStreamExt, future};
+    use rumps_types::{Scan, Value, key, value};
     use smallvec::smallvec;
     use tokio::task;
 
@@ -362,23 +362,25 @@ mod tests {
                 .unwrap();
 
             // Key between existing keys
-            assert!(btree
-                .get_internal(root, &key![150])
-                .await
-                .unwrap()
-                .is_none());
+            assert!(
+                btree
+                    .get_internal(root, &key![150])
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             // Key before all
-            assert!(btree
-                .get_internal(root, &key![50])
-                .await
-                .unwrap()
-                .is_none());
+            assert!(
+                btree.get_internal(root, &key![50]).await.unwrap().is_none()
+            );
             // Key after all
-            assert!(btree
-                .get_internal(root, &key![300])
-                .await
-                .unwrap()
-                .is_none());
+            assert!(
+                btree
+                    .get_internal(root, &key![300])
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
 
         #[tokio::test]
@@ -674,11 +676,13 @@ mod tests {
             // Tree might be empty now
             match result {
                 Some(r) => {
-                    assert!(btree
-                        .get_internal(r, &key![1])
-                        .await
-                        .unwrap()
-                        .is_none());
+                    assert!(
+                        btree
+                            .get_internal(r, &key![1])
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
                 }
                 None => {
                     // Tree is empty, which is valid
@@ -718,21 +722,27 @@ mod tests {
 
             match result {
                 Some(r) => {
-                    assert!(btree
-                        .get_internal(r, &key![1])
-                        .await
-                        .unwrap()
-                        .is_none());
-                    assert!(btree
-                        .get_internal(r, &key![1, 2])
-                        .await
-                        .unwrap()
-                        .is_none());
-                    assert!(btree
-                        .get_internal(r, &key![1, 2, 3])
-                        .await
-                        .unwrap()
-                        .is_none());
+                    assert!(
+                        btree
+                            .get_internal(r, &key![1])
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(
+                        btree
+                            .get_internal(r, &key![1, 2])
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(
+                        btree
+                            .get_internal(r, &key![1, 2, 3])
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
                 }
                 None => {
                     // Tree is empty

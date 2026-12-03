@@ -155,7 +155,9 @@ impl Server {
         let validator = self.validator.ok_or(Error::NoAuth)?;
 
         if validator.is_noop() {
-            eprintln!("WARNING: running without authentication; all requests will be accepted");
+            eprintln!(
+                "WARNING: running without authentication; all requests will be accepted"
+            );
         }
 
         let db = Database::open(&self.config.database.path).await?;

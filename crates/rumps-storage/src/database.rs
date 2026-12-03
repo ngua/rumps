@@ -111,8 +111,8 @@ use std::fs;
 use std::future::Future;
 use std::io::{self, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use fs2::FileExt;
 use futures::future;
@@ -2680,7 +2680,7 @@ mod tests {
 
     #[tokio::test]
     async fn database_operations_with_wal() {
-        use rumps_types::{key, Value};
+        use rumps_types::{Value, key};
         use tempfile::TempDir;
 
         let temp_dir = TempDir::new().unwrap();
@@ -3178,7 +3178,7 @@ mod tests {
 
         #[tokio::test]
         async fn relaxed_sync_mode_with_transaction() {
-            use rumps_types::{global, key, Value};
+            use rumps_types::{Value, global, key};
 
             let temp = TempDir::new().unwrap();
             let path = temp.path().join("test.db");
@@ -3419,8 +3419,8 @@ mod tests {
         /// race condition where both could pass validation before either recorded.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn atomic_validation_prevents_race() {
-            use std::sync::atomic::{AtomicUsize, Ordering};
             use std::sync::Barrier;
+            use std::sync::atomic::{AtomicUsize, Ordering};
 
             let db = Arc::new(Database::in_memory().unwrap());
             let name = rumps_types::global!("RACE");
@@ -4184,10 +4184,12 @@ mod tests {
             let result = Database::reconfigure(&src).rebuild().apply().await;
 
             assert!(result.is_err());
-            assert!(result
-                .unwrap_err()
-                .to_string()
-                .contains("requires output path"));
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("requires output path")
+            );
         }
 
         #[tokio::test]

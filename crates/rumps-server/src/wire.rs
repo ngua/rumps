@@ -9,11 +9,11 @@ use std::ops::Bound;
 use std::pin::Pin;
 
 use bytes::Bytes;
-use futures::{pin_mut, Stream, StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt, pin_mut};
 use ordered_float::OrderedFloat;
 use rumps_types::Bounds;
 use serde::ser::SerializeMap;
-use serde::{de, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de};
 use tokio::sync::mpsc;
 
 use crate::error::Error;

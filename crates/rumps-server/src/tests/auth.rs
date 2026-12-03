@@ -1,7 +1,7 @@
 use std::{env, fs};
 
-use axum::http::request::Parts;
 use axum::http::StatusCode;
+use axum::http::request::Parts;
 use serde_json::json;
 
 use super::Harness;
@@ -37,10 +37,12 @@ async fn invalid_token_returns_401() {
         .await;
 
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert!(body["error"]
-        .as_str()
-        .unwrap()
-        .contains("invalid authentication token"));
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid authentication token")
+    );
 }
 
 #[tokio::test]
@@ -50,10 +52,12 @@ async fn missing_auth_header_returns_401() {
         h.rpc_auth(None, None, json!({"op": "session.start"})).await;
 
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert!(body["error"]
-        .as_str()
-        .unwrap()
-        .contains("authentication required"));
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("authentication required")
+    );
 }
 
 #[tokio::test]

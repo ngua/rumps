@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::error::{Error, Result};
-use crate::{response, session, Id};
+use crate::{Id, response, session};
 
 /// A stored transaction entry with its owning session and last-use timestamp.
 pub(crate) struct Entry {

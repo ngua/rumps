@@ -51,7 +51,7 @@ use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
 use super::files::WalFileInfo;
-use super::format::{try_read_record_at, FileHeader};
+use super::format::{FileHeader, try_read_record_at};
 use super::recovery::{RecoveryAccum, RecoveryResult};
 use super::{WalRecord, WalSequence, WalWriter, WalWriterConfig};
 use crate::error::{Result, StorageError};

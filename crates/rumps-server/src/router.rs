@@ -1,8 +1,8 @@
 //! Axum router and HTTP handlers.
 
+use axum::Json;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::routing::{get, post};
-use axum::Json;
 use bytes::Bytes;
 use futures::TryFutureExt;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -13,7 +13,7 @@ use crate::auth::Auth;
 use crate::error::{Error, Result};
 use crate::rpc::Request;
 use crate::session::Gate;
-use crate::{response, status, AppState};
+use crate::{AppState, response, status};
 
 /// HTTP router for the RUMPS server.
 pub(crate) struct Router;

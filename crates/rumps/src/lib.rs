@@ -69,12 +69,6 @@ pub use rumps_storage::{
 };
 // Re-export types from rumps-types
 pub use rumps_types::{
-    // Macros
-    global,
-    json,
-    key,
-    local,
-    value,
     // Core types
     DataStatus,
     FromValue,
@@ -83,4 +77,10 @@ pub use rumps_types::{
     Subscript,
     ToValue,
     Value,
+    // Macros
+    global,
+    json,
+    key,
+    local,
+    value,
 };
