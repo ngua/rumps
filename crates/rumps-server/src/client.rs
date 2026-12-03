@@ -73,7 +73,7 @@ pub type Result<T> = result::Result<T, Error>;
 pub type Entries =
     Pin<Box<dyn Stream<Item = Result<(Key, Option<Value>)>> + Send>>;
 
-/// Shared RPC plumbing used by both [`Client`] and [`RemoteTxn`].
+/// Shared RPC plumbing used by both [`Client`] and [`Txn`].
 #[derive(Clone)]
 pub(crate) struct RpcHandle {
     http: reqwest::Client,
@@ -212,12 +212,12 @@ impl Client {
 
     /// Executes a closure within a transaction (CPS-style).
     ///
-    /// Sends `txn.start`, passes `&RemoteTxn` to `f`, commits on `Ok`,
-    /// rolls back on `Err`. On panic, `RemoteTxn`'s `Drop` impl spawns
+    /// Sends `txn.start`, passes `&Txn` to `f`, commits on `Ok`,
+    /// rolls back on `Err`. On panic, `Txn`'s `Drop` impl spawns
     /// a best-effort rollback.
     pub async fn transaction<F, Fut, T>(&self, f: F) -> Result<T>
     where
-        F: FnOnce(&RemoteTxn) -> Fut,
+        F: FnOnce(&Txn) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
         self.build_txn().begin(f).await
@@ -232,10 +232,10 @@ impl Client {
         }
     }
 
-    /// Starts a transaction and returns a [`RemoteTxn`] handle (RAII-style).
+    /// Starts a transaction and returns a [`Txn`] handle (RAII-style).
     ///
     /// Shorthand for `self.build_txn().start().await`.
-    pub async fn txn(&self) -> Result<RemoteTxn> {
+    pub async fn txn(&self) -> Result<Txn> {
         self.build_txn().start().await
     }
 
@@ -336,6 +336,14 @@ impl Client {
         Ok(RpcHandle::ndjson(resp))
     }
 
+    /// Returns a [`Locals`] handle for session-local variable operations.
+    ///
+    /// Cloning the underlying handle is very cheap (all fields are
+    /// `Arc`-wrapped or `Copy`), so this can be called freely.
+    pub fn locals(&self) -> Locals {
+        Locals(self.inner.clone())
+    }
+
     /// Lists all global variable names on the server.
     pub async fn list_globals(&self) -> Result<Vec<String>> {
         let resp: ListGlobalsResp =
@@ -359,16 +367,155 @@ impl Drop for Client {
     }
 }
 
+/// Handle for session-local variable operations.
+///
+/// Obtained via [`Client::locals()`]. Wraps a cheaply-cloned [`RpcHandle`];
+/// creating one is essentially free.
+pub struct Locals(RpcHandle);
+
+impl Locals {
+    /// Reads a value from a session-local variable.
+    pub async fn get(&self, name: &str, key: &Key) -> Result<Option<Value>> {
+        let resp: ValueResp = self
+            .0
+            .rpc(&Request::LocalGet {
+                name: name.into(),
+                key: wire::Key::from(key.clone()),
+            })
+            .await?;
+        Ok(resp.value.map(Value::from))
+    }
+
+    /// Sets a value on a session-local variable.
+    pub async fn set(&self, name: &str, key: &Key, val: Value) -> Result<()> {
+        self.0
+            .rpc::<response::Ok>(&Request::LocalSet {
+                name: name.into(),
+                key: wire::Key::from(key.clone()),
+                value: wire::Value::from(val),
+            })
+            .await
+            .map(|_| ())
+    }
+
+    /// Deletes a node (and its descendants) from a session-local variable.
+    pub async fn kill(&self, name: &str, key: &Key) -> Result<()> {
+        self.0
+            .rpc::<response::Ok>(&Request::LocalKill {
+                name: name.into(),
+                key: wire::Key::from(key.clone()),
+            })
+            .await
+            .map(|_| ())
+    }
+
+    /// Atomically increments a session-local value and returns the new value.
+    pub async fn increment(
+        &self,
+        name: &str,
+        key: &Key,
+        amt: Increment,
+    ) -> Result<Value> {
+        let resp: IncrResp = self
+            .0
+            .rpc(&Request::LocalIncrement {
+                name: name.into(),
+                key: wire::Key::from(key.clone()),
+                amount: wire::Increment::from(amt),
+            })
+            .await?;
+        Ok(Value::from(resp.value))
+    }
+
+    /// Returns the `data` status of a session-local node.
+    pub async fn data(&self, name: &str, key: &Key) -> Result<DataStatus> {
+        let resp: DataResp = self
+            .0
+            .rpc(&Request::LocalData {
+                name: name.into(),
+                key: wire::Key::from(key.clone()),
+            })
+            .await?;
+        Ok(DataStatus::from(resp.status))
+    }
+
+    /// Returns the next subscript at the given level after `after` (or the
+    /// first if `after` is `None`) from a session-local variable.
+    pub async fn order(
+        &self,
+        name: &str,
+        prefix: &Key,
+        after: Option<&Subscript>,
+    ) -> Result<Option<Subscript>> {
+        let resp: OrderResp = self
+            .0
+            .rpc(&Request::LocalOrder {
+                name: name.into(),
+                prefix: wire::Key::from(prefix.clone()),
+                after: after.cloned().map(wire::Subscript::from),
+            })
+            .await?;
+        Ok(resp.next.map(Subscript::from))
+    }
+
+    /// Returns the next full key path after `after` (or the first if `after`
+    /// is `None`) from a session-local variable.
+    pub async fn query(
+        &self,
+        name: &str,
+        after: Option<&Key>,
+    ) -> Result<Option<Key>> {
+        let resp: QueryResp = self
+            .0
+            .rpc(&Request::LocalQuery {
+                name: name.into(),
+                after: after.cloned().map(wire::Key::from),
+            })
+            .await?;
+        Ok(resp.next.map(Key::from))
+    }
+
+    /// Streams all entries matching `scan` from a session-local variable.
+    pub async fn collect(
+        &self,
+        name: &str,
+        scan: impl Into<Scan>,
+        limit: Option<u64>,
+    ) -> Result<Entries> {
+        let scan = scan.into();
+        let (start, start_exclusive) =
+            wire::Key::from_bound(scan.bounds().start());
+        let (end, exclusive) = wire::Key::from_bound(scan.bounds().end());
+        let end_inclusive = !exclusive;
+        let dir = Some(wire::Dir::from(scan.dir()));
+
+        let resp = self
+            .0
+            .send(&Request::LocalCollect {
+                name: name.into(),
+                start,
+                end,
+                start_exclusive,
+                end_inclusive,
+                dir,
+                limit,
+            })
+            .await?;
+
+        Ok(RpcHandle::ndjson(resp))
+    }
+}
+
 /// A remote transaction handle. Not `Clone`.
 ///
 /// Consuming methods (`commit`, `rollback`) finalize the transaction.
 /// If dropped without either, a background `txn.rollback` is spawned.
-pub struct RemoteTxn {
+pub struct Txn {
     inner: RpcHandle,
     txn: Id<response::Txn>,
 }
 
-impl RemoteTxn {
+impl Txn {
     pub(crate) fn new(inner: RpcHandle, txn: Id<response::Txn>) -> Self {
         Self { inner, txn }
     }
@@ -535,7 +682,7 @@ impl RemoteTxn {
     }
 }
 
-impl Drop for RemoteTxn {
+impl Drop for Txn {
     fn drop(&mut self) {
         self.inner.spawn(Request::TxnRollback { txn: self.txn });
     }
@@ -567,12 +714,12 @@ impl<'a> TxnBuilder<'a> {
 
     /// Executes a closure within the transaction (CPS-style).
     ///
-    /// Sends `txn.start`, passes `&RemoteTxn` to `f`, commits on `Ok`,
-    /// rolls back on `Err`. On panic, `RemoteTxn`'s `Drop` impl spawns
+    /// Sends `txn.start`, passes `&Txn` to `f`, commits on `Ok`,
+    /// rolls back on `Err`. On panic, `Txn`'s `Drop` impl spawns
     /// a best-effort rollback.
     pub async fn begin<F, Fut, T>(self, f: F) -> Result<T>
     where
-        F: FnOnce(&RemoteTxn) -> Fut,
+        F: FnOnce(&Txn) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
         let txn = self.start().await?;
@@ -586,12 +733,12 @@ impl<'a> TxnBuilder<'a> {
         }
     }
 
-    /// Starts the transaction and returns a [`RemoteTxn`] handle (RAII-style).
+    /// Starts the transaction and returns a [`Txn`] handle (RAII-style).
     ///
-    /// The caller must call [`RemoteTxn::commit()`] or
-    /// [`RemoteTxn::rollback()`] explicitly. If dropped without either,
+    /// The caller must call [`Txn::commit()`] or
+    /// [`Txn::rollback()`] explicitly. If dropped without either,
     /// a background rollback is spawned.
-    pub async fn start(self) -> Result<RemoteTxn> {
+    pub async fn start(self) -> Result<Txn> {
         let resp: TxnResp = self
             .handle
             .rpc(&Request::TxnStart {
@@ -600,7 +747,7 @@ impl<'a> TxnBuilder<'a> {
             })
             .await?;
 
-        Ok(RemoteTxn::new(self.handle.clone(), resp.txn))
+        Ok(Txn::new(self.handle.clone(), resp.txn))
     }
 }
 
