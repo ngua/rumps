@@ -4,6 +4,8 @@
   - [X] Some example executables
   - [X] Relaxed WAL mode (potentially better throughput, less durability)
 - [X] ~rumps-explorer~ (load DB and view nodes, etc...)
-- [ ] ~rumps-remote~ or similar (client+server protocol)
+- [X] ~rumps-remote~ or similar (client+server protocol)
+  - implemented as ~rumps-server~
+- [ ] parallel txns
 - [ ] Compression (compress nodes+pages)
 - [ ] Encryption (optional encryption at rest)
