@@ -3,6 +3,7 @@
 - [[#quick-start][Quick start]]
   - [[#running-the-binary][Running the binary]]
   - [[#embedding-in-rust][Embedding in Rust]]
+- [[#api-reference][API reference]]
 - [[#configuration][Configuration]]
 - [[#rust-client][Rust client]]
 - [[#wire-encoding][Wire encoding]]
@@ -236,6 +237,10 @@ txn.set("PATIENT", &key![999, "NAME"], value!("Dave")).await?;
 txn.commit().await?;
 // If dropped without commit or rollback, a background rollback is spawned
 #+end_src
+
+* API reference
+
+The full RPC protocol, including every operation's request/response JSON shapes, wire encoding details, and error codes, is documented in [[file:docs/api.org][docs/api.org]].
 
 * Wire encoding
 

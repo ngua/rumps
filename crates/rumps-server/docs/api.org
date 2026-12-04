@@ -1,0 +1,433 @@
+* Table of Contents :toc@2@gh:
+- [[#overview][Overview]]
+- [[#endpoints][Endpoints]]
+- [[#sessions][Sessions]]
+  - [[#sessionstart][=session.start=]]
+  - [[#sessionend][=session.end=]]
+- [[#transactions][Transactions]]
+  - [[#txnstart][=txn.start=]]
+  - [[#txncommit][=txn.commit=]]
+  - [[#txnrollback][=txn.rollback=]]
+- [[#global-operations][Global operations]]
+  - [[#globalget][=global.get=]]
+  - [[#globalset][=global.set=]]
+  - [[#globalkill][=global.kill=]]
+  - [[#globalincrement][=global.increment=]]
+  - [[#globaldata][=global.data=]]
+  - [[#globalorder][=global.order=]]
+  - [[#globalquery][=global.query=]]
+  - [[#globalcollect][=global.collect=]]
+  - [[#globallist][=global.list=]]
+- [[#local-operations][Local operations]]
+- [[#wire-encoding][Wire encoding]]
+  - [[#subscript-types][Subscript types]]
+  - [[#value-types][Value types]]
+  - [[#keys][Keys]]
+  - [[#increment-amounts][Increment amounts]]
+- [[#error-responses][Error responses]]
+
+* Overview
+
+All database operations go through =POST /rpc=. The JSON body contains an =op= field that selects the operation; the remaining fields carry its arguments. Responses are JSON (=application/json=) for single-value operations and NDJSON (=application/x-ndjson=) for streaming operations (=collect=).
+
+Clients must start a session before any other operation. The returned session ID is passed as the =X-Session-Id= header on all subsequent requests.
+
+Write operations on globals require an explicit transaction token (=txn=). Read operations accept an optional =txn=; without it, the server uses an implicit snapshot.
+
+* Endpoints
+
+| Method | Path    | Auth required | Description                          |
+|--------+---------+---------------+--------------------------------------|
+| =GET=    | =/health= | no            | Returns ={"ok": true}=                 |
+| =GET=    | =/status= | yes           | Session/transaction counts, DB stats |
+| =POST=   | =/rpc=    | yes           | All database operations              |
+
+=/health= is intended for load balancer probes and never requires authentication. =/status= and =/rpc= require authentication unless the server was started with =--no-auth=.
+
+* Sessions
+
+** =session.start=
+
+Starts a new session. This is the only operation that does not require the =X-Session-Id= header.
+
+#+begin_src json
+{"op": "session.start"}
+#+end_src
+
+Response:
+
+#+begin_src json
+{"id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}
+#+end_src
+
+** =session.end=
+
+Ends the session and rolls back any active transactions it owns.
+
+#+begin_src json
+{"op": "session.end"}
+#+end_src
+
+Response: ={}=
+
+Sessions are reaped automatically after the configured idle timeout (default =300= seconds).
+
+* Transactions
+
+Write operations on globals require an explicit transaction. The returned transaction ID is passed in the =txn= field of subsequent write requests.
+
+** =txn.start=
+
+#+begin_src json
+{"op": "txn.start"}
+#+end_src
+
+Optional fields:
+
+| Field      | Type   | Default        | Description               |
+|------------+--------+----------------+---------------------------|
+| =timeout-ms= | number | server default | Transaction timeout in ms |
+| =isolation=  | string | ="snapshot"=     | Isolation level           |
+
+The only supported isolation level is ="snapshot"=.
+
+Response:
+
+#+begin_src json
+{"txn": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}
+#+end_src
+
+** =txn.commit=
+
+#+begin_src json
+{"op": "txn.commit", "txn": "<txn-id>"}
+#+end_src
+
+Response: ={}=
+
+** =txn.rollback=
+
+#+begin_src json
+{"op": "txn.rollback", "txn": "<txn-id>"}
+#+end_src
+
+Response: ={}=
+
+If a commit or rollback is issued while a concurrent data operation is still in flight on the same transaction, the server returns =409=.
+
+Transactions are rolled back automatically after the configured idle timeout (default =30= seconds).
+
+* Global operations
+
+All global operations take a =name= field (the global name, without a ~^~ prefix, e.g. =name=, not ~^name~). Write operations require =txn=; read operations accept it optionally.
+
+** =global.get=
+
+Returns the value at a key, or =null= if the key does not exist.
+
+#+begin_src json
+{"op": "global.get", "name": "PATIENT", "key": [123, "NAME"]}
+#+end_src
+
+With an explicit transaction:
+
+#+begin_src json
+{"op": "global.get", "txn": "<txn-id>", "name": "PATIENT", "key": [123, "NAME"]}
+#+end_src
+
+Response:
+
+#+begin_src json
+{"value": "Alice"}
+#+end_src
+
+When the key does not exist: ={"value": null}=
+
+** =global.set=
+
+Sets a value at a key. Requires a transaction.
+
+#+begin_src json
+{"op": "global.set", "txn": "<txn-id>", "name": "PATIENT", "key": [123, "NAME"], "value": "Alice"}
+#+end_src
+
+Response: ={}=
+
+** =global.kill=
+
+Removes a node and all its descendants. Requires a transaction.
+
+#+begin_src json
+{"op": "global.kill", "txn": "<txn-id>", "name": "PATIENT", "key": [123]}
+#+end_src
+
+Response: ={}=
+
+** =global.increment=
+
+Atomically increments a numeric value. Requires a transaction. The =amount= field is a number or a tagged numeric (see [[#increment-amounts][Increment amounts]]).
+
+#+begin_src json
+{"op": "global.increment", "txn": "<txn-id>", "name": "COUNTER", "key": ["visits"], "amount": 1}
+#+end_src
+
+Response (the new value after incrementing):
+
+#+begin_src json
+{"value": 2}
+#+end_src
+
+** =global.data=
+
+Returns the MUMPS =$DATA= status code for a node.
+
+#+begin_src json
+{"op": "global.data", "name": "PATIENT", "key": [123]}
+#+end_src
+
+Response:
+
+#+begin_src json
+{"status": 11}
+#+end_src
+
+Status codes:
+
+| Code | Meaning                          |
+|------+----------------------------------|
+| =0=    | No value and no descendants      |
+| =1=    | Has value only                   |
+| =10=   | Has descendants only             |
+| =11=   | Has both a value and descendants |
+
+** =global.order=
+
+Returns the next subscript at a given level, or =null= if there is no next subscript. Used for iterating through sibling nodes.
+
+#+begin_src json
+{"op": "global.order", "name": "DATA", "prefix": [1]}
+#+end_src
+
+To resume from a known position, pass =after=:
+
+#+begin_src json
+{"op": "global.order", "name": "DATA", "prefix": [1], "after": "A"}
+#+end_src
+
+Response:
+
+#+begin_src json
+{"next": "B"}
+#+end_src
+
+When there is no next subscript: ={"next": null}=
+
+** =global.query=
+
+Returns the next full key path in the global, or =null= if there are no more keys.
+
+#+begin_src json
+{"op": "global.query", "name": "PATIENT"}
+#+end_src
+
+To resume from a known position, pass =after=:
+
+#+begin_src json
+{"op": "global.query", "name": "PATIENT", "after": [123, "NAME"]}
+#+end_src
+
+Response:
+
+#+begin_src json
+{"next": [124.0, "NAME"]}
+#+end_src
+
+When there are no more keys: ={"next": null}=
+
+** =global.collect=
+
+Streams all matching entries as NDJSON (=application/x-ndjson=). Each line is a JSON object with =key= and =value= fields. Nodes without a value have =null= for =value=. The JSON POST body accepts an API similar to the native =rumps= crate implementation of =collect= (see below).
+
+Minimal request (full forward scan):
+
+#+begin_src json
+{"op": "global.collect", "name": "PATIENT"}
+#+end_src
+
+Full request with all optional fields:
+
+#+begin_src json
+{
+  "op": "global.collect",
+  "name": "PATIENT",
+  "start": [100],
+  "end": [200],
+  "start-exclusive": true,
+  "end-inclusive": false,
+  "dir": "rev",
+  "limit": 50
+}
+#+end_src
+
+Optional fields:
+
+| Field           | Type    | Default | Description                                      |
+|-----------------+---------+---------+--------------------------------------------------|
+| =txn=             | string  |         | Transaction ID; uses implicit snapshot if absent |
+| =start=           | key     |         | Lower bound of the scan                          |
+| =end=             | key     |         | Upper bound of the scan                          |
+| =start-exclusive= | boolean | =false=   | Exclude the start key from results               |
+| =end-inclusive=   | boolean | =false=   | Include the end key in results                   |
+| =dir=             | string  | ="fwd"=   | Scan direction; ="fwd"= or ="rev"=                   |
+| =limit=           | number  |         | Maximum number of entries to return              |
+
+By default, =start= is inclusive and =end= is exclusive (a half-open =[ start, end )= range). The =start-exclusive= and =end-inclusive= flags adjust this.
+
+Each NDJSON line:
+
+#+begin_src json
+{"key": [123.0, "NAME"], "value": "Alice"}
+#+end_src
+
+Structural nodes (nodes that have descendants but no value of their own) appear with =null=:
+
+#+begin_src json
+{"key": [123.0], "value": null}
+#+end_src
+
+** =global.list=
+
+Lists all global names in the database.
+
+#+begin_src json
+{"op": "global.list"}
+#+end_src
+
+Response:
+
+#+begin_src json
+{"globals": ["COUNTER", "PATIENT"]}
+#+end_src
+
+* Local operations
+
+Local operations mirror the global operations but operate on session-scoped, in-memory variables. They do not require (or accept) a transaction. The =name= field is the local variable name (no prefix).
+
+The available operations are: =local.get=, =local.set=, =local.kill=, =local.increment=, =local.data=, =local.order=, =local.query=, =local.collect=.
+
+Request and response shapes are identical to their =global.*= counterparts, minus the =txn= field.
+
+Example:
+
+#+begin_src json
+{"op": "local.set", "name": "TEMP", "key": ["x"], "value": 42}
+#+end_src
+
+Response: ={}=
+
+#+begin_src json
+{"op": "local.get", "name": "TEMP", "key": ["x"]}
+#+end_src
+
+Response: ={"value": 42}=
+
+All local variables are discarded when the session ends.
+
+* Wire encoding
+
+JSON primitives are inferred to RUMPS types automatically for the common case. For types where inference is not enough, a =$=-prefixed tag system provides explicit type control. Tags are single-key JSON objects: ={"$tag": value}=.
+
+** Subscript types
+
+Subscripts (the elements of a =key= array) use the following inference rules:
+
+| JSON value   | RUMPS type |
+|--------------+------------|
+| =true= / =false= | =Boolean=    |
+| number       | =Number=     |
+| ="string"=     | =String=     |
+
+Explicit tags for subscripts:
+
+| Tag     | Example             | RUMPS type |
+|---------+---------------------+------------|
+| =$bool=   | ={"$bool": true}=     | =Boolean=    |
+| =$number= | ={"$number": 42}=     | =Number=     |
+| =$str=    | ={"$str": "hello"}=   | =String=     |
+| =$char=   | ={"$char": "A"}=      | =Char=       |
+| =$json=   | ={"$json": {"a": 1}}= | =Json=       |
+
+All numbers in subscripts are stored as =f64=; there is no integer/float distinction at the subscript level (this is why integers in keys appear as e.g. =123.0= in responses).
+
+On output, the server uses bare JSON for =Boolean=, =Number=, and =String=, and tags only for =Char= and =Json=.
+
+** Value types
+
+Values use the following inference rules:
+
+| JSON value     | RUMPS type |
+|----------------+------------|
+| =true= / =false=   | =Boolean=    |
+| integer (no =.=) | =Integer=    |
+| float (has =.=)  | =Double=     |
+| ="string"=       | =String=     |
+
+Explicit tags for values:
+
+| Tag    | Example             | RUMPS type |
+|--------+---------------------+------------|
+| =$bool=  | ={"$bool": true}=     | =Boolean=    |
+| =$int=   | ={"$int": 42}=        | =Integer=    |
+| =$float= | ={"$float": 42}=      | =Double=     |
+| =$str=   | ={"$str": "hello"}=   | =String=     |
+| =$char=  | ={"$char": "A"}=      | =Char=       |
+| =$json=  | ={"$json": {"a": 1}}= | =Json=       |
+
+Note that values distinguish =Integer= (=$int=) and =Double= (=$float=), whereas subscripts have a single =Number= (=$number=) type. The =$float= tag is useful when you want to force a whole number to be stored as a double: ={"$float": 42}= stores =42.0=, not the integer =42=.
+
+On output, the server uses bare JSON for =Boolean=, =Integer=, =Double=, and =String=, and tags only for =Char= and =Json=.
+
+** Keys
+
+Keys are JSON arrays of subscripts. An empty array =[]= represents the root key.
+
+#+begin_src json
+[123, "NAME"]
+[true, 1, {"$char": "A"}, "foo"]
+[]
+#+end_src
+
+** Increment amounts
+
+The =amount= field in =increment= operations accepts:
+
+| JSON value     | Increment type |
+|----------------+----------------|
+| integer (no =.=) | =Integer=        |
+| float (has =.=)  | =Double=         |
+
+Explicit tags =$int= and =$float= are also accepted:
+
+#+begin_src json
+{"$int": 5}
+{"$float": 0.5}
+#+end_src
+
+* Error responses
+
+In addition to an appropriate HTTP status code, all server errors are JSON objects with a single =error= field containing a human-readable message:
+
+#+begin_src json
+{"error": "session expired or not found"}
+#+end_src
+
+| HTTP status | Condition                                              |
+|-------------+--------------------------------------------------------|
+| =400=         | Bad request, malformed JSON, unknown op, invalid types |
+| =401=         | Missing or invalid auth token; missing session token   |
+| =403=         | Write operation sent without a transaction             |
+| =408=         | Transaction timed out                                  |
+| =409=         | Write conflict or transaction busy                     |
+| =410=         | Session or transaction expired/not found               |
+| =429=         | Too many concurrent transactions                       |
+| =500=         | Internal server error                                  |
