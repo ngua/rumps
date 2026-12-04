@@ -1,10 +1,10 @@
 //! UI rendering for the RUMPS database explorer.
 
+use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Table};
-use ratatui::Frame;
 use rumps_types::DataStatus;
 
 use crate::app::{App, Screen};

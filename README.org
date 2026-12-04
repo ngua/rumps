@@ -12,6 +12,7 @@
 - [[#quick-start][Quick start]]
   - [[#rust-api][Rust API]]
   - [[#query-language][Query language]]
+  - [[#http-server][HTTP server]]
 - [[#database-explorer][Database explorer]]
 - [[#performance][Performance]]
 - [[#further-reading][Further reading]]
@@ -33,8 +34,8 @@ Key properties:
 - *Sparse*: No need to fill gaps or pad; if /only/ keys =1=, =2=, =10= are set, there is no padding for =3= through =9=
 - *Sorted*: Iteration always yields keys /in order/; no post-hoc sorting needed, ever
 - *Hierarchical*: Theoretically unlimited nesting depth
-- *Schema-less*: Structure emerges from keys; no =CREATE TABLE=, no migrations
-- *ACID*: Full transactional semantics for writes to globals (see [[./docs/concepts.org#acid-guarantees][ACID guarantees]])
+- *Schema-less*: Structure emerges from keys; no need for =CREATE TABLE= or migrations
+- *ACID*: Full transactional semantics for writes to globals (see [[./docs/concepts.org][ACID guarantees]])
 - *Async-native*: Built on =tokio= from the ground up; all I/O is non-blocking
 
 * Use cases
@@ -166,18 +167,18 @@ RUMPS is experimental and under active development. For production systems that 
       let status = db.data(&patients, &key![1]).await?;
       assert_eq!(status, DataStatus::HasDescendants);
 
-      // `collect`: stream records; ALWAYS yields in sorted key order
-      // (sorting is inherent to RUMPS data storage)
+      // `collect`: stream `(Key, Option<Value>)` pairs in sorted key order
+      // (sorting is inherent to RUMPS data storage);
+      // use standard stream combinators to filter/transform
       let names: Vec<String> = db
-          .collect(
-              &patients,
-              None,
-              // Predicate to extract data
-              |k, _| k.len() == 2 && k.get(1) == Some(&subscript!("NAME")),
-              // Mapping/transformation of data
-              |_, v| v.as_ref()?.as_str().map(str::to_uppercase),
-          )
+          .collect(&patients, None)
           .await?
+          .try_filter_map(|(k, v)| {
+              let out = (k.len() == 2 && k.get(1) == Some(&subscript!("NAME")))
+                  .then(|| v.as_ref()?.as_str().map(str::to_uppercase))
+                  .flatten();
+              std::future::ready(Ok(out))
+          })
           .try_collect()
           .await?;
 
@@ -194,6 +195,120 @@ RUMPS is experimental and under active development. For production systems that 
   #+end_src
 ** Query language
 *WIP*: The query language is nowhere near completion.
+
+** HTTP server
+
+The =rumps-server= crate wraps a RUMPS database in an HTTP RPC server so that any language with an HTTP client can read and write RUMPS data. Everything goes through a single =POST /rpc= endpoint; a JSON =op= field selects the operation. See the [[./crates/rumps-server/README.org][rumps-server README]] for full documentation and the [[./crates/rumps-server/docs/api.org][API reference]] for every operation's request/response shapes. Note that the default authentication method is a bearer token, as displayed below, but the auth is pluggable via the =auth::Validator= trait (e.g. OAuth, JWT, etc...). This requires using =rumps-server= as a library and using your own server implementation (overriding via a single method).
+
+Start the server with bearer token auth via an environment variable:
+
+#+begin_src sh
+RUMPS_AUTH_TOKEN=my-secret cargo run -p rumps-server
+#+end_src
+
+This binds =0.0.0.0:7700= by default and stores data in =./data=. With the server running:
+
+#+begin_src sh
+# Start a session
+SESSION=$(curl -s localhost:7700/rpc \
+  -H "Authorization: Bearer my-secret" \
+  -d '{"op": "session.start"}' | jq -r .id)
+
+# Write in a transaction
+TXN=$(curl -s localhost:7700/rpc \
+  -H "Authorization: Bearer my-secret" \
+  -H "X-Session-Id: $SESSION" \
+  -d '{"op": "txn.start"}' | jq -r .txn)
+
+curl -s localhost:7700/rpc \
+  -H "Authorization: Bearer my-secret" \
+  -H "X-Session-Id: $SESSION" \
+  -d "{\"op\": \"global.set\", \"txn\": \"$TXN\",
+       \"name\": \"PATIENT\", \"key\": [1, \"NAME\"], \"value\": \"Alice\"}"
+
+curl -s localhost:7700/rpc \
+  -H "Authorization: Bearer my-secret" \
+  -H "X-Session-Id: $SESSION" \
+  -d "{\"op\": \"txn.commit\", \"txn\": \"$TXN\"}"
+
+# Read without a transaction
+curl -s localhost:7700/rpc \
+  -H "Authorization: Bearer my-secret" \
+  -H "X-Session-Id: $SESSION" \
+  -d '{"op": "global.get", "name": "PATIENT", "key": [1, "NAME"]}'
+# => {"value":"Alice"}
+#+end_src
+
+*** Rust HTTP client
+
+A first-party Rust client is available behind the =client= feature flag on =rumps-server=. It mirrors the native =Database= / =Transaction= API over HTTP, managing sessions automatically:
+
+#+begin_src toml
+[dependencies]
+rumps = { path = "..." }
+rumps-server = { path = "...", features = ["client"] }
+#+end_src
+
+#+begin_src rust
+use std::sync::Arc;
+
+use futures::TryStreamExt;
+use rumps::*;
+use rumps_server::auth;
+use rumps_server::client::{self, Client};
+
+#[tokio::main]
+async fn main() -> client::Result<()> {
+    // Connect with bearer token auth; sends `session.start` automatically
+    //
+    // Token-based auth is the default method, but anything that implements
+    // `auth::Provider` can be used. Note that is MUST match the `auth::Validator`
+    // in the server binary
+    let provider: Arc<dyn auth::Provider> =
+        auth::Method::Bearer(auth::BearerSource::Env("RUMPS_AUTH_TOKEN".into()))
+            .try_into()?;
+
+    let client = Client::builder()
+        .url("http://localhost:7700")
+        .auth(provider)
+        .connect()
+        .await?;
+
+    // Writes go through a transaction; auto-commits on `Ok`, auto-rolls-back on `Err`
+    //
+    // `Client::txn` provides a direct handle to the transaction for RAII-style use
+    client.transaction(|txn| async move {
+        txn.set("PATIENT", &key![3, "NAME"], value!("Carol")).await?;
+        txn.set("PATIENT", &key![1, "NAME"], value!("Alice")).await?;
+        txn.set("PATIENT", &key![2, "NAME"], value!("Bob")).await?;
+        Ok(())
+    }).await?;
+
+    // Reads work without a transaction, just like the native API
+    let name = client.get("PATIENT", &key![1, "NAME"]).await?;
+    assert_eq!(name, Some(value!("Alice")));
+
+    // collect streams (Key, Option<Value>) pairs in sorted key order
+    let names: Vec<_> = client
+        .collect("PATIENT", rumps_types::Scan::full(), None)
+        .await?
+        .try_filter_map(|(k, v)| {
+            let out = (k.len() == 2 && k.get(1) == Some(&subscript!("NAME")))
+                .then(|| v.as_ref()?.as_string().map(str::to_uppercase))
+                .flatten();
+            std::future::ready(Ok(out))
+        })
+        .try_collect()
+        .await?;
+    assert_eq!(names, vec!["ALICE", "BOB", "CAROL"]);
+
+    // Explicit close sends `session.end`; `Client` also has
+    // a best-effort `Drop` impl
+    client.close().await?;
+
+    Ok(())
+}
+#+end_src
 
 * Database explorer
 The =rumps-explorer= crate provides a TUI executable for browsing RUMPS databases. You can point it at a database directory and navigate the tree structure interactively:
@@ -257,7 +372,7 @@ All read operations work outside transactions. Traversal (=query=, =order=, =col
 Float deltas (integer-to-double promotion) have no measurable overhead versus integer deltas. The hot-key path sustains ~3.1 Melem/s because every operation hits the same B-tree leaf; spreading across 1000 distinct keys drops to ~94 Kelem/s due to per-key traversal cost.
 
 *** In-memory (=Database::in_memory()=)
-No WAL, no =fsync=, no disk I/O. Useful for caching, testing, or scratch workspaces where you want transactional semantics without persistence.
+This runs without WAL, =fsync=, or disk I/O. Useful for caching, testing, or scratch workspaces where you want transactional semantics without persistence.
 
 **** Writes
 | *Workload*                                   | *Throughput*       |

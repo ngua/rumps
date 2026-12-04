@@ -935,11 +935,7 @@ mod encoding {
             let shifted = v >> 7;
             let done = (shifted == 0 && byte & 0x40 == 0)
                 || (shifted == -1 && byte & 0x40 != 0);
-            if done {
-                byte
-            } else {
-                byte | 0x80
-            }
+            if done { byte } else { byte | 0x80 }
         })
         .collect();
 

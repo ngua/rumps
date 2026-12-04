@@ -13,12 +13,12 @@ use std::fmt;
 use std::path::Path;
 
 use criterion::{
-    black_box, criterion_group, criterion_main, BatchSize, Criterion,
-    Throughput,
+    BatchSize, Criterion, Throughput, black_box, criterion_group,
+    criterion_main,
 };
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, future};
 use rumps_storage::{Database, Increment, SyncMode, Transaction};
-use rumps_types::{global, key, local, value, Name, Scan, Value};
+use rumps_types::{Name, Scan, Value, global, key, local, value};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
@@ -438,13 +438,9 @@ fn bench_collect(c: &mut Criterion) {
                         let n = name.clone();
                         async move {
                             let vals: Vec<Value> = txn
-                                .collect(
-                                    &n,
-                                    None,
-                                    |_, _| true,
-                                    |_, v| v.clone(),
-                                )
+                                .collect(&n, None)
                                 .await?
+                                .try_filter_map(|(_, v)| future::ready(Ok(v)))
                                 .try_collect()
                                 .await?;
                             black_box(vals.len());
@@ -487,13 +483,9 @@ fn bench_collect_10k(c: &mut Criterion) {
                         let n = name.clone();
                         async move {
                             let vals: Vec<Value> = txn
-                                .collect(
-                                    &n,
-                                    None,
-                                    |_, _| true,
-                                    |_, v| v.clone(),
-                                )
+                                .collect(&n, None)
                                 .await?
+                                .try_filter_map(|(_, v)| future::ready(Ok(v)))
                                 .try_collect()
                                 .await?;
                             black_box(vals.len());
@@ -539,13 +531,9 @@ fn bench_collect_range(c: &mut Criterion) {
                             let scan =
                                 Scan::forward(key![2000i64]..key![3000i64]);
                             let vals: Vec<Value> = txn
-                                .collect(
-                                    &n2,
-                                    scan,
-                                    |_, _| true,
-                                    |_, v| v.clone(),
-                                )
+                                .collect(&n2, scan)
                                 .await?
+                                .try_filter_map(|(_, v)| future::ready(Ok(v)))
                                 .try_collect()
                                 .await?;
                             black_box(vals.len());
@@ -587,13 +575,9 @@ fn bench_collect_reverse(c: &mut Criterion) {
                         let n2 = name.clone();
                         async move {
                             let vals: Vec<Value> = txn
-                                .collect(
-                                    &n2,
-                                    Scan::reverse(..),
-                                    |_, _| true,
-                                    |_, v| v.clone(),
-                                )
+                                .collect(&n2, Scan::reverse(..))
                                 .await?
+                                .try_filter_map(|(_, v)| future::ready(Ok(v)))
                                 .try_collect()
                                 .await?;
                             black_box(vals.len());
@@ -639,13 +623,9 @@ fn bench_collect_reverse_range(c: &mut Criterion) {
                             let scan =
                                 Scan::reverse(key![2000i64]..key![3000i64]);
                             let vals: Vec<Value> = txn
-                                .collect(
-                                    &n2,
-                                    scan,
-                                    |_, _| true,
-                                    |_, v| v.clone(),
-                                )
+                                .collect(&n2, scan)
                                 .await?
+                                .try_filter_map(|(_, v)| future::ready(Ok(v)))
                                 .try_collect()
                                 .await?;
                             black_box(vals.len());

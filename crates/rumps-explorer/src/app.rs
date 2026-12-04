@@ -1,8 +1,8 @@
 //! Application state and event loop for the RUMPS database explorer.
 
 use std::collections::BTreeSet;
-use std::io;
 use std::num::NonZeroUsize;
+use std::{future, io};
 
 use crossterm::event::{
     Event, EventStream, KeyCode, KeyEventKind, KeyModifiers,
@@ -11,8 +11,8 @@ use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 use lru::LruCache;
 use miette::{IntoDiagnostic, Result};
-use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
 use rumps_storage::Database;
 use rumps_types::{DataStatus, Key, Name, Subscript};
 
@@ -449,14 +449,15 @@ impl App {
 
         // Collect unique subscripts at the next level
         let results: Vec<Subscript> = db
-            .collect(
-                &name,
-                None,
-                |k, _| k.len() > depth && k.starts_with(path),
-                |k, _| k.get(depth).cloned(),
-            )
+            .collect(&name, None)
             .await
             .into_diagnostic()?
+            .try_filter_map(|(k, _)| {
+                let out = (k.len() > depth && k.starts_with(path))
+                    .then(|| k.get(depth).cloned())
+                    .flatten();
+                future::ready(Ok(out))
+            })
             .try_collect()
             .await
             .into_diagnostic()?;

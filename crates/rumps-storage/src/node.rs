@@ -623,7 +623,6 @@ impl<'de> Deserialize<'de> for NodeData {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use rumps_types::{key, value};
     use smallvec::smallvec;

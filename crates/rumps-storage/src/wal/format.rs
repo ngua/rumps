@@ -253,7 +253,6 @@ pub(crate) async fn try_read_record_at(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

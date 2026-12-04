@@ -30,7 +30,7 @@ The existing `MergeState` in `Transaction` merges a snapshot stream (from `Datab
 
 **Choice**: Rename `collects` to `collect` at every layer (`BTree::collect_at`, `Database::collect`, `Transaction::collect`, internal helpers `collect_internal`, `collect_prefix_internal`). Remove `collects_vec`, `collects_prefix_vec`, and `collects_vec_at` entirely.
 
-**Rationale**: `collects` was named to avoid shadowing `Iterator::collect()`, but `db.collect(name, scan, pred, extract)` has a completely different signature; there is no ambiguity for the compiler or the reader. `collect` is the natural name. The `_vec` variants are one-liners (`.try_collect().await` on the stream); having dedicated methods adds API surface without value and sets a precedent we would not follow (we would not add `collect_hashmap`, `collect_count`, etc.). Callers who want a `Vec` write `db.collect(...).await?.try_collect().await`.
+**Rationale**: `collects` was named to avoid shadowing `Iterator::collect()`, but `db.collect(name, scan)` has a completely different signature; there is no ambiguity for the compiler or the reader. `collect` is the natural name. The `_vec` variants are one-liners (`.try_collect().await` on the stream); having dedicated methods adds API surface without value and sets a precedent we would not follow (we would not add `collect_hashmap`, `collect_count`, etc.). Callers who want a `Vec` write `db.collect(...).await?.try_collect().await`.
 
 ### 2. Unified `Scan` type collapses the API
 
@@ -53,12 +53,9 @@ pub struct Scan {
 `Scan::forward(bounds)` and `Scan::reverse(bounds)` are symmetric convenience constructors; `Scan::new(bounds, dir)` covers all combinations. `From<Option<&Key>>` for `Scan` builds `Scan { bounds: Bounds(Excluded(key) | Unbounded, Unbounded), dir: Dir::Forward }`, making existing call sites work via `impl Into<Scan>` with no changes (beyond the rename). The signature becomes:
 
 ```rust
-pub async fn collect<'a, S, P, F, T>(
-    &'a self, name: &'a Name, scan: S, pred: P, extract: F,
-) -> Result<impl Stream<Item = Result<T>> + Send + 'a>
-where
-    S: Into<Scan>,
-    // ...
+pub async fn collect(
+    &self, name: &Name, scan: impl Into<Scan>,
+) -> Result<impl Stream<Item = Result<(Key, Option<Value>)>> + Send + '_>
 ```
 
 No separate `collect_rev`, `collect_range`, etc. The `collect_prefix` family stays as a convenience (prefix termination is key-structure-aware, not just a range bound) and gains a `Dir` parameter for reverse prefix iteration (see decision 10).
@@ -121,7 +118,7 @@ This is used for `seek_back` (seek to the last key <= start bound) and for `adva
 
 **Choice**: Not included in this change.
 
-**Rationale**: The `pred` and `extract` closures in `collect` are synchronous (`Fn`, not `AsyncFn`), so there is nothing to parallelize inside the iteration itself. Parallelism only helps when the *caller* does async work per record (e.g. `rumps-query` running a subquery per row). Adding it here would mean either making `extract` async (which changes every call site and complicates `MergeState`) or adding a `collect_par` variant that is effectively `stream.map(f).buffer_unordered(n)`, something the caller can already do in one line on the returned `Stream`. The cursor gives the foundation (a proper `Stream` with `O(1)` amortized steps); `buffer_unordered` is a one-liner on top. Better to design that API when the concrete consumer exists in `rumps-query`.
+**Rationale**: `collect` returns a plain `Stream` of `(Key, Option<Value>)` pairs. Parallelism only helps when the *caller* does async work per record (e.g. `rumps-query` running a subquery per row), and adding a `collect_par` variant would be effectively `stream.map(f).buffer_unordered(n)`, something the caller can already do in one line on the returned `Stream`. The cursor gives the foundation (a proper `Stream` with `O(1)` amortized steps); `buffer_unordered` is a one-liner on top. Better to design that API when the concrete consumer exists in `rumps-query`.
 
 ### 10. `collect_prefix` gains `Dir` via `Subscript::successor` and `Key::prefix_upper_bound`
 

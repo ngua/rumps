@@ -187,7 +187,7 @@ assert_eq!(v, value!(1));
 #+end_src
 
 * =collect=
-=collect= takes a =Scan= (which keys to visit, in which direction), a predicate (which entries to include), and an extractor (how to transform them), then produces a stream of results. Results are in key order according to the scan direction: ascending for =Forward=, descending for =Reverse=.
+=collect= takes a =Scan= (which keys to visit, in which direction) and produces a stream of =(Key, Option<Value>)= pairs. Results are in key order according to the scan direction: ascending for =Forward=, descending for =Reverse=. Use standard stream combinators (=.filter()=, =.map()=, =.try_filter_map()=, etc.) for filtering and transformation.
 
 *This is a RUMPS extension*; traditional MUMPS doesn't have this. Instead, you'd write imperative loops with =@ORDER=. RUMPS provides =collect= as a declarative, stream-based alternative that's more idiomatic for Rust and modern programming.
 
@@ -195,7 +195,7 @@ Why the extension? A few reasons:
 1. *Composability*: Streams chain naturally with =.map()=, =.filter()=, =.take()=, etc.
 2. *Laziness*: Doesn't load everything into memory; yields entries on demand
 3. *Async-native*: Works seamlessly with Rust's async ecosystem
-4. *Functional style*: Separates "what to collect" from "how to process it"
+4. *Minimal surface*: =collect= yields raw pairs; your stream pipeline does the rest
 
 *Transaction context*: Not required. Works outside transactions as it is read-only.
 
@@ -229,16 +229,16 @@ The =scan= parameter accepts =impl Into<Scan>=, so =Option<&Key>= also works dir
 use rumps_types::key;
 
 // These are equivalent:
-db.collect(&name, None, pred, extract).await?;
-db.collect(&name, Scan::forward(..), pred, extract).await?;
+db.collect(&name, None).await?;
+db.collect(&name, Scan::forward(..)).await?;
 
 // And these are equivalent (resume after a known key):
 let last = key![42];
-db.collect(&name, Some(&last), pred, extract).await?;
+db.collect(&name, Some(&last)).await?;
 db.collect(&name, Scan::forward(Bounds::new(
     Bound::Excluded(last),
     Bound::Unbounded,
-)), pred, extract).await?;
+))).await?;
 #+end_src
 
 Range bounds provide early termination at the cursor level; the B-tree seeks directly to the start of the range and stops at the end, so bounded scans only visit the keys within the range.
@@ -247,13 +247,10 @@ Range bounds provide early termination at the cursor level; the B-tree seeks dir
 The simplest use: get all key-value pairs from a variable.
 
 #+begin_src rust
+use futures::StreamExt;
+
 // Stream-based
-let mut stream = db.collect(
-    &global!("X"),
-    Scan::forward(..),
-    |_, _| true,  // include all
-    |k, v| Some((k.clone(), v.clone())),
-).await?;
+let mut stream = db.collect(&global!("X"), Scan::forward(..)).await?;
 
 while let Some(item) = stream.next().await {
     let (key, val) = item?;
@@ -262,12 +259,7 @@ while let Some(item) = stream.next().await {
 
 // Or collect to Vec directly (needs `futures::TryStreamExt`)
 let all: Vec<(Key, Option<Value>)> = db
-    .collect(
-        &global!("X"),
-        Scan::forward(..),
-        |_, _| true,
-        |k, v| Some((k.clone(), v.clone())),
-    )
+    .collect(&global!("X"), Scan::forward(..))
     .await?
     .try_collect()
     .await?;
@@ -280,26 +272,18 @@ use futures::TryStreamExt;
 
 // Assuming ^SENSOR{1} through ^SENSOR{1000} exist.
 // Collect only keys 100..200 (half-open: includes 100, excludes 200)
-let vals: Vec<Value> = db
-    .collect(
-        &global!("SENSOR"),
-        Scan::forward(key![100]..key![200]),
-        |_, _| true,
-        |_, v| v.clone(),
-    )
+let vals: Vec<Option<Value>> = db
+    .collect(&global!("SENSOR"), Scan::forward(key![100]..key![200]))
     .await?
+    .map_ok(|(_, v)| v)
     .try_collect()
     .await?;
 
 // Closed range: includes both endpoints
-let vals: Vec<Value> = db
-    .collect(
-        &global!("SENSOR"),
-        Scan::forward(key![100]..=key![200]),
-        |_, _| true,
-        |_, v| v.clone(),
-    )
+let vals: Vec<Option<Value>> = db
+    .collect(&global!("SENSOR"), Scan::forward(key![100]..=key![200]))
     .await?
+    .map_ok(|(_, v)| v)
     .try_collect()
     .await?;
 #+end_src
@@ -311,25 +295,17 @@ use futures::TryStreamExt;
 
 // All keys in descending order
 let keys: Vec<Key> = db
-    .collect(
-        &global!("X"),
-        Scan::reverse(..),
-        |_, _| true,
-        |k, _| Some(k.clone()),
-    )
+    .collect(&global!("X"), Scan::reverse(..))
     .await?
+    .map_ok(|(k, _)| k)
     .try_collect()
     .await?;
 
 // Reverse within a range: keys from 500 down to 100 (half-open)
 let keys: Vec<Key> = db
-    .collect(
-        &global!("X"),
-        Scan::reverse(key![100]..key![500]),
-        |_, _| true,
-        |k, _| Some(k.clone()),
-    )
+    .collect(&global!("X"), Scan::reverse(key![100]..key![500]))
     .await?
+    .map_ok(|(k, _)| k)
     .try_collect()
     .await?;
 // yields [499], [498], ..., [100]
@@ -342,13 +318,14 @@ use rumps_types::Scan;
 use futures::TryStreamExt;
 
 let names: Vec<String> = db
-    .collect(
-        &global!("P"),
-        Scan::forward(..),
-        |k, _| k.len() == 2 && k.get(1) == Some(&subscript!("NAME")),
-        |_, v| v.as_ref()?.as_str().map(str::to_owned),
-    )
+    .collect(&global!("P"), Scan::forward(..))
     .await?
+    .try_filter_map(|(k, v)| {
+        let out = (k.len() == 2 && k.get(1) == Some(&subscript!("NAME")))
+            .then(|| v.as_ref()?.as_str().map(str::to_owned))
+            .flatten();
+        std::future::ready(Ok(out))
+    })
     .try_collect()
     .await?;
 
@@ -358,20 +335,21 @@ assert_eq!(names, vec!["Alice", "Bob", "Carol"]);  // sorted by key
 ** Filtering and transformation
 #+begin_src rust
 use rumps_types::Scan;
+use futures::TryStreamExt;
 
 // Same data as above; get patients with ID > 1, uppercase names
 let names: Vec<String> = db
-    .collect(
-        &global!("P"),
-        Scan::forward(..),
-        |k, _| {
-            k.len() == 2
-                && k.get(0).and_then(|s| s.as_i64()).is_some_and(|id| id > 1)
-                && k.get(1) == Some(&subscript!("NAME"))
-        },
-        |_, v| v.as_ref()?.as_str().map(|s| s.to_uppercase()),
-    )
+    .collect(&global!("P"), Scan::forward(..))
     .await?
+    .try_filter_map(|(k, v)| {
+        let ok = k.len() == 2
+            && k.get(0).and_then(|s| s.as_i64()).is_some_and(|id| id > 1)
+            && k.get(1) == Some(&subscript!("NAME"));
+        let out = ok
+            .then(|| v.as_ref()?.as_str().map(|s| s.to_uppercase()))
+            .flatten();
+        std::future::ready(Ok(out))
+    })
     .try_collect()
     .await?;
 
@@ -381,16 +359,13 @@ assert_eq!(names, vec!["BOB", "CAROL"]);
 ** Collecting into a Vec directly
 #+begin_src rust
 use rumps_types::Scan;
+use futures::TryStreamExt;
 
-// `try_collect` gathers the stream into a `Vec`
-let vals: Vec<Value> = db
-    .collect(
-        &global!("P"),
-        Scan::forward(..),
-        |k, _| k.len() == 2,
-        |_, v| v.clone(),
-    )
+// =try_collect= gathers the stream into a =Vec=
+let vals: Vec<(Key, Option<Value>)> = db
+    .collect(&global!("P"), Scan::forward(..))
     .await?
+    .try_filter(|(k, _)| std::future::ready(k.len() == 2))
     .try_collect()
     .await?;
 #+end_src
@@ -402,13 +377,9 @@ use futures::StreamExt;
 
 // Standard stream combinators work
 let first_two: Vec<String> = db
-    .collect(
-        &global!("P"),
-        Scan::forward(..),
-        |_, _| true,
-        |k, _| Some(format!("{:?}", k)),
-    )
+    .collect(&global!("P"), Scan::forward(..))
     .await?
+    .map_ok(|(k, _)| format!("{:?}", k))
     .take(2)
     .try_collect()
     .await?;

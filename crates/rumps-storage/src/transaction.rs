@@ -45,8 +45,8 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Bound, ControlFlow, Deref};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 use std::{fmt, future};
 
@@ -64,14 +64,14 @@ use crate::node::{NodeData, NodeId};
 
 /// Lazy wrapper around the snapshot `BoxStream`, tracking the next
 /// peeked entry, stream exhaustion, and any error encountered.
-struct SnapshotState<'a, T> {
-    stream: BoxStream<'a, crate::error::Result<(Key, T)>>,
-    next: Option<(Key, T)>,
+struct SnapshotState<'a> {
+    stream: BoxStream<'a, crate::error::Result<(Key, Option<Value>)>>,
+    next: Option<(Key, Option<Value>)>,
     error: Option<StorageError>,
     done: bool,
 }
 
-impl<T: Send> SnapshotState<'_, T> {
+impl SnapshotState<'_> {
     async fn advance(&mut self) {
         if self.next.is_none() && !self.done {
             match self.stream.next().await {
@@ -96,37 +96,25 @@ impl<T: Send> SnapshotState<'_, T> {
 /// without per-entry lookups.
 ///
 /// Buffered entries take precedence over snapshot entries with the same key.
-struct MergeState<'a, T, F, P>
-where
-    F: Fn(&Key, &Option<Value>) -> Option<T>,
-    P: Fn(&Key, &Option<Value>) -> bool,
-{
-    /// Owned guard for the writes BTreeMap - O(1) memory.
+struct MergeState<'a> {
+    /// Owned guard for the writes BTreeMap; O(1) memory.
     writes_guard: OwnedRwLockReadGuard<BTreeMap<(Name, Key), WriteOp>>,
     /// Target name for filtering buffered entries.
     name: Name,
     /// Last buffered key visited (for range iteration). `None` = start.
     last_buffered_key: Option<Key>,
     /// Next buffered entry: `Some((key, Some(val)))` = yieldable Set,
-    /// `Some((key, None))` = non-yieldable (Delete/Kill or failed pred).
-    next_buffered: Option<(Key, Option<T>)>,
-    /// Extract function to convert `Option<Value>` to `T`.
-    extract: F,
-    /// Predicate for filtering entries.
-    pred: P,
+    /// `Some((key, None))` = non-yieldable (Delete/Kill).
+    next_buffered: Option<(Key, Option<(Key, Option<Value>)>)>,
     /// Scan bounds for filtering buffered entries.
     bounds: Bounds,
     /// Iteration direction.
     dir: Dir,
     /// Snapshot stream state.
-    snapshot: SnapshotState<'a, T>,
+    snapshot: SnapshotState<'a>,
 }
 
-impl<'a, T: Send, F, P> MergeState<'a, T, F, P>
-where
-    F: Fn(&Key, &Option<Value>) -> Option<T> + Clone + Send + Sync,
-    P: Fn(&Key, &Option<Value>) -> bool + Send + Sync,
-{
+impl MergeState<'_> {
     /// Advances to the next buffered entry using O(log n) range lookup.
     ///
     /// Includes ALL write ops (Set, Delete, KillSubtree) so the merge logic
@@ -142,10 +130,7 @@ where
             } else {
                 match op {
                     WriteOp::Set(data) => {
-                        let val = (self.pred)(k, &data.value)
-                            .then(|| (self.extract)(k, &data.value))
-                            .flatten();
-                        Some((k.clone(), val))
+                        Some((k.clone(), Some((k.clone(), data.value.clone()))))
                     }
                     WriteOp::Delete | WriteOp::KillSubtree => {
                         Some((k.clone(), None))
@@ -183,7 +168,9 @@ where
     }
 
     /// Core merge logic with O(n + m) complexity.
-    async fn next(&mut self) -> Option<crate::error::Result<T>> {
+    async fn next(
+        &mut self,
+    ) -> Option<crate::error::Result<(Key, Option<Value>)>> {
         let mut out = None;
         let mut again = Some(());
         while again.take().is_some() {
@@ -207,7 +194,7 @@ where
                         (None, None) => ControlFlow::Break(None),
                         (Some(_), None) => ControlFlow::Continue(false),
                         (None, Some(_)) => ControlFlow::Break(
-                            self.snapshot.next.take().map(|(_, v)| Ok(v)),
+                            self.snapshot.next.take().map(Ok),
                         ),
                         (Some(bk), Some(sk)) => {
                             let cmp = match self.dir {
@@ -218,10 +205,7 @@ where
                                 Ordering::Less => ControlFlow::Continue(false),
                                 Ordering::Equal => ControlFlow::Continue(true),
                                 Ordering::Greater => ControlFlow::Break(
-                                    self.snapshot
-                                        .next
-                                        .take()
-                                        .map(|(_, v)| Ok(v)),
+                                    self.snapshot.next.take().map(Ok),
                                 ),
                             }
                         }
@@ -562,7 +546,11 @@ impl fmt::Display for TransactionMetadata {
         write!(
             f,
             "Transaction {{ id: {}, state: {}, start: {}, commit: {:?}, isolation: {} }}",
-            self.id, self.state, self.start_timestamp, self.commit_timestamp, self.isolation_level
+            self.id,
+            self.state,
+            self.start_timestamp,
+            self.commit_timestamp,
+            self.isolation_level
         )
     }
 }
@@ -1149,6 +1137,7 @@ impl TransactionBuilder {
             deleted_subtrees: Arc::new(RwLock::new(HashSet::new())),
             snapshot,
             start_time: Instant::now(),
+            owner: true,
         })
     }
 }
@@ -1185,7 +1174,6 @@ impl TransactionBuilder {
 /// # Ok::<(), rumps_storage::Error>(())
 /// # });
 /// ```
-#[derive(Clone)]
 pub struct Transaction {
     // Identity & Lifecycle
     id: TransactionId,
@@ -1209,6 +1197,32 @@ pub struct Transaction {
     snapshot: Arc<Snapshot>,
 
     start_time: Instant,
+
+    /// Whether this instance is the original (owning) handle. Only the owner
+    /// aborts the transaction on drop; clones are passive references. This
+    /// prevents the `Drop` impl from aborting a still-active transaction when
+    /// a clone handed to a closure is dropped before the owner commits.
+    owner: bool,
+}
+
+impl Clone for Transaction {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            state: Arc::clone(&self.state),
+            start_timestamp: self.start_timestamp,
+            db: self.db.clone(),
+            isolation: self.isolation,
+            conflict_strategy: self.conflict_strategy,
+            timeout: self.timeout,
+            retry_count: self.retry_count,
+            writes: Arc::clone(&self.writes),
+            deleted_subtrees: Arc::clone(&self.deleted_subtrees),
+            snapshot: Arc::clone(&self.snapshot),
+            start_time: self.start_time,
+            owner: false,
+        }
+    }
 }
 
 // Public API
@@ -1455,7 +1469,8 @@ impl Transaction {
         self.order_impl(name, prefix, after).await
     }
 
-    /// Creates a stream of entries within this transaction's context.
+    /// Creates a stream of `(Key, Option<Value>)` entries within this
+    /// transaction's context.
     ///
     /// The stream reflects buffered writes combined with the snapshot.
     /// Buffered sets may add entries, buffered kills may remove them.
@@ -1464,18 +1479,15 @@ impl Transaction {
     /// - Holding an owned lock guard (not collecting the write buffer)
     /// - Using key-based range iteration (O(log n) per access)
     /// - Checking buffered membership via BTreeMap lookup
-    pub async fn collect<'a, P, F, T>(
+    pub async fn collect<'a>(
         &'a self,
         name: &'a Name,
         scan: impl Into<Scan>,
-        pred: P,
-        extract: F,
-    ) -> Result<impl futures::stream::Stream<Item = Result<T>> + Send + 'a>
-    where
-        P: Fn(&Key, &Option<Value>) -> bool + Send + Sync + Clone + 'a,
-        F: Fn(&Key, &Option<Value>) -> Option<T> + Send + Sync + Clone + 'a,
-        T: Send + 'a,
-    {
+    ) -> Result<
+        impl futures::stream::Stream<Item = Result<(Key, Option<Value>)>>
+        + Send
+        + 'a,
+    > {
         let scan = scan.into();
 
         let writes_guard = Arc::clone(&self.writes).read_owned().await;
@@ -1487,34 +1499,19 @@ impl Transaction {
             .collect();
         drop(deleted);
 
-        // Excludes killed keys from the snapshot; buffered writes are NOT
-        // filtered here (handled in `MergeState`).
-        let pred_clone = pred.clone();
-        let pred_with_deletes = move |k: &Key, val: &Option<Value>| {
-            let in_deleted =
-                deleted_list.iter().any(|del_key| k.starts_with(del_key));
-
-            if in_deleted {
-                false
-            } else {
-                pred_clone(k, val)
-            }
-        };
-
-        let extract_with_key = {
-            let extract = extract.clone();
-            move |k: &Key, val: &Option<Value>| {
-                extract(k, val).map(|t| (k.clone(), t))
-            }
-        };
-
         let dir = scan.dir();
         let bounds = scan.bounds().clone();
 
+        // Excludes killed keys from the snapshot; buffered writes are NOT
+        // filtered here (handled in `MergeState`).
         let snapshot_stream = self
             .db
-            .collect(name, scan, pred_with_deletes, extract_with_key)
+            .collect(name, scan)
             .await?
+            .try_filter(move |(k, _)| {
+                let skip = deleted_list.iter().any(|del| k.starts_with(del));
+                future::ready(!skip)
+            })
             .map(|r| {
                 r.map_err(|e| {
                     let rumps_types::Error::Storage(se) = e;
@@ -1527,8 +1524,6 @@ impl Transaction {
             name: name.clone(),
             last_buffered_key: None,
             next_buffered: None,
-            extract,
-            pred,
             bounds,
             dir,
             snapshot: SnapshotState {
@@ -1947,8 +1942,29 @@ impl Transaction {
     }
 }
 
+/// Only the owning handle aborts on drop; clones are passive. See the
+/// `Clone` impl and the `owner` field.
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        if self.owner
+            && self
+                .state
+                .try_read()
+                .is_ok_and(|s| *s == TransactionState::Active)
+        {
+            if let Ok(mut s) = self.state.try_write() {
+                *s = TransactionState::Aborted;
+            }
+            let mgr = self.db.txn_manager.clone();
+            let id = self.id;
+            tokio::spawn(async move {
+                let _ = mgr.abort(id).await;
+            });
+        }
+    }
+}
+
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -2250,7 +2266,7 @@ mod tests {
 
     /// Tests for `Transaction::order` ($ORDER semantics).
     mod order_tests {
-        use rumps_types::{global, key, value, Subscript};
+        use rumps_types::{Subscript, global, key, value};
 
         use crate::Database;
 
@@ -2501,7 +2517,7 @@ mod tests {
 
     /// Tests for `Transaction::increment`.
     mod increment_tests {
-        use rumps_types::{global, key, value, Increment};
+        use rumps_types::{Increment, global, key, value};
 
         use crate::Database;
 
@@ -2629,10 +2645,11 @@ mod tests {
     }
 
     mod merge_direction {
+        use std::future;
         use std::ops::Bound;
 
         use futures::TryStreamExt;
-        use rumps_types::{global, key, value, Bounds, Key, Scan, Value};
+        use rumps_types::{Bounds, Key, Scan, Value, global, key, value};
 
         use crate::Database;
 
@@ -2661,13 +2678,9 @@ mod tests {
             let name = global!("T");
             db.transaction(|txn| async move {
                 let keys: Vec<Key> = txn
-                    .collect(
-                        &name,
-                        scan,
-                        |_, v| v.is_some(),
-                        |k, _| Some(k.clone()),
-                    )
+                    .collect(&name, scan)
                     .await?
+                    .try_filter_map(|(k, v)| future::ready(Ok(v.map(|_| k))))
                     .try_collect()
                     .await?;
                 Ok(keys)
@@ -2727,13 +2740,11 @@ mod tests {
                     txn.set(&name, &key![4], value!(4)).await?;
                     txn.set(&name, &key![6], value!(6)).await?;
                     let keys: Vec<Key> = txn
-                        .collect(
-                            &name,
-                            Scan::reverse(..),
-                            |_, v| v.is_some(),
-                            |k, _| Some(k.clone()),
-                        )
+                        .collect(&name, Scan::reverse(..))
                         .await?
+                        .try_filter_map(|(k, v)| {
+                            future::ready(Ok(v.map(|_| k)))
+                        })
                         .try_collect()
                         .await?;
                     Ok(keys)
@@ -2753,13 +2764,11 @@ mod tests {
                 .transaction(|txn| async move {
                     txn.kill(&name, &key![3]).await?;
                     let keys: Vec<Key> = txn
-                        .collect(
-                            &name,
-                            Scan::reverse(..),
-                            |_, v| v.is_some(),
-                            |k, _| Some(k.clone()),
-                        )
+                        .collect(&name, Scan::reverse(..))
                         .await?
+                        .try_filter_map(|(k, v)| {
+                            future::ready(Ok(v.map(|_| k)))
+                        })
                         .try_collect()
                         .await?;
                     Ok(keys)
@@ -2779,13 +2788,11 @@ mod tests {
                 .transaction(|txn| async move {
                     txn.set(&name, &key![3], value!(99)).await?;
                     let vs: Vec<(Key, Value)> = txn
-                        .collect(
-                            &name,
-                            Scan::reverse(..),
-                            |_, v| v.is_some(),
-                            |k, v| v.clone().map(|val| (k.clone(), val)),
-                        )
+                        .collect(&name, Scan::reverse(..))
                         .await?
+                        .try_filter_map(|(k, v)| {
+                            future::ready(Ok(v.map(|val| (k, val))))
+                        })
                         .try_collect()
                         .await?;
                     Ok(vs)
@@ -2812,13 +2819,11 @@ mod tests {
                         Bound::Excluded(key![9]),
                     ));
                     let keys: Vec<Key> = txn
-                        .collect(
-                            &name,
-                            scan,
-                            |_, v| v.is_some(),
-                            |k, _| Some(k.clone()),
-                        )
+                        .collect(&name, scan)
                         .await?
+                        .try_filter_map(|(k, v)| {
+                            future::ready(Ok(v.map(|_| k)))
+                        })
                         .try_collect()
                         .await?;
                     Ok(keys)
@@ -2841,13 +2846,11 @@ mod tests {
                     txn.set(&name, &key![7], value!(7)).await?;
                     txn.set(&name, &key![11], value!(11)).await?;
                     let keys: Vec<Key> = txn
-                        .collect(
-                            &name,
-                            Scan::reverse(key![3]..=key![8]),
-                            |_, v| v.is_some(),
-                            |k, _| Some(k.clone()),
-                        )
+                        .collect(&name, Scan::reverse(key![3]..=key![8]))
                         .await?
+                        .try_filter_map(|(k, v)| {
+                            future::ready(Ok(v.map(|_| k)))
+                        })
                         .try_collect()
                         .await?;
                     Ok(keys)

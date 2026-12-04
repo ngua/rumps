@@ -111,10 +111,11 @@ use std::fs;
 use std::future::Future;
 use std::io::{self, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use fs2::FileExt;
+use futures::future;
 use futures::stream::{self, Stream, StreamExt, TryStreamExt};
 use rumps_types::{
     DataStatus, Dir, Increment, Key, Name, Result, Scan, Subscript, Value,
@@ -362,6 +363,33 @@ impl Database {
         Fut: Future<Output = Result<R>>,
     {
         self.build_transaction().begin(f).await
+    }
+
+    /// Starts a transaction and returns the handle directly (RAII-style).
+    ///
+    /// The caller is responsible for calling [`Transaction::commit()`] or
+    /// [`Transaction::rollback()`]. If dropped without either, the
+    /// transaction is aborted.
+    ///
+    /// Shorthand for `self.build_transaction().start().await`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio_test::block_on(async {
+    /// use rumps_storage::Database;
+    /// use rumps_types::{global, key, Value};
+    ///
+    /// let db = Database::in_memory()?;
+    ///
+    /// let txn = db.txn().await?;
+    /// txn.set(&global!("DATA"), &key![1], Value::from("hello")).await?;
+    /// txn.commit().await?;
+    /// # Ok::<(), rumps_storage::Error>(())
+    /// # });
+    /// ```
+    pub async fn txn(&self) -> Result<Transaction> {
+        self.build_transaction().start().await
     }
 
     /// Creates a transaction builder for custom configuration.
@@ -953,8 +981,9 @@ impl Database {
     /// Creates a stream of entries from the tree (RUMPS `$COLLECT`).
     ///
     /// This is a RUMPS extension providing stream-based iteration.
-    /// The stream yields entries that match the predicate, transformed
-    /// by the extract function. Read-only operation; no WAL logging.
+    /// Returns a stream of `(Key, Option<Value>)` pairs; use standard
+    /// stream combinators (`.filter()`, `.map()`, etc.) for filtering
+    /// and transformation. Read-only operation; no WAL logging.
     ///
     /// # Examples
     ///
@@ -963,6 +992,7 @@ impl Database {
     /// use rumps_storage::Database;
     /// use rumps_types::{local, key, Scan, Value};
     /// use futures::stream::StreamExt;
+    /// use futures::{future, TryStreamExt};
     ///
     /// let db = Database::in_memory()?;
     /// let name = local!("DATA");
@@ -970,44 +1000,27 @@ impl Database {
     /// db.set(&name, &key![1, "B"], Value::from("y")).await?;
     /// db.set(&name, &key![2, "A"], Value::from("z")).await?;
     ///
-    /// // Collect all values where key starts with `[1]`
-    /// let mut stream = db.collect(
-    ///     &name,
-    ///     Scan::forward(..),
-    ///     |k, _| k.len() == 2 && k.get(0) == Some(&1.into()),
-    ///     |_, val| val.clone(),
-    /// ).await?;
-    ///
-    /// let mut results = Vec::new();
-    /// while let Some(val) = stream.next().await {
-    ///     results.push(val?);
-    /// }
-    /// assert_eq!(results.len(), 2);
+    /// // Collect entries with values
+    /// let results: Vec<_> = db.collect(&name, Scan::forward(..)).await?
+    ///     .try_filter(|(_, v)| future::ready(v.is_some()))
+    ///     .try_collect()
+    ///     .await?;
+    /// assert_eq!(results.len(), 3);
     /// # Ok::<(), rumps_storage::Error>(())
     /// # });
     /// ```
-    pub async fn collect<'a, P, F, T>(
-        &'a self,
-        name: &'a Name,
+    pub async fn collect(
+        &self,
+        name: &Name,
         scan: impl Into<Scan>,
-        pred: P,
-        extract: F,
-    ) -> Result<impl Stream<Item = Result<T>> + Send + 'a>
-    where
-        P: Fn(&Key, &Option<Value>) -> bool + Send + Sync + 'a,
-        F: Fn(&Key, &Option<Value>) -> Option<T> + Send + Sync + 'a,
-        T: Send + 'a,
+    ) -> Result<impl Stream<Item = Result<(Key, Option<Value>)>> + Send + '_>
     {
-        let pred_wrap = move |k: &Key, data: &NodeData| pred(k, &data.value);
-        let extract_wrap =
-            move |k: &Key, data: &NodeData| extract(k, &data.value);
-
         let opt_root = self.get_root(name).await?;
         let s = match opt_root {
             Some(root) => self
                 .btree
-                .collect_at(root, scan.into(), pred_wrap, extract_wrap, None)
-                .map(|r| r.map_err(Into::into))
+                .collect_at(root, scan.into(), None)
+                .map(|r| r.map(|(k, data)| (k, data.value)).map_err(Into::into))
                 .boxed(),
             None => stream::empty().boxed(),
         };
@@ -1284,17 +1297,12 @@ impl Database {
 
                         let descendants: Vec<(Key, NodeData)> = self
                             .btree
-                            .collect_at(
-                                root,
-                                Scan::from(Some(key)),
-                                |k, _| k.starts_with(key),
-                                |k, data| Some((k.clone(), data.clone())),
-                                None,
-                            )
-                            .collect::<Vec<_>>()
-                            .await
-                            .into_iter()
-                            .collect::<crate::error::Result<Vec<_>>>()?;
+                            .collect_at(root, Scan::from(Some(key)), None)
+                            .try_filter(|(k, _)| {
+                                future::ready(k.starts_with(key))
+                            })
+                            .try_collect()
+                            .await?;
 
                         entries.extend(descendants);
                         Some(entries)
@@ -1364,27 +1372,19 @@ impl Database {
     /// * `name` - The variable name (global or local)
     /// * `prefix` - The key prefix to match
     /// * `dir` - Iteration direction (`Forward` or `Reverse`)
-    /// * `extract` - Extractor returning `Some(T)` to yield, `None` to skip
-    pub(crate) async fn collect_prefix<'a, F, T>(
+    pub(crate) async fn collect_prefix<'a>(
         &'a self,
         name: &'a Name,
         prefix: &'a Key,
         dir: Dir,
-        extract: F,
-    ) -> Result<impl Stream<Item = Result<T>> + Send + 'a>
-    where
-        F: Fn(&Key, &Option<Value>) -> Option<T> + Send + Sync + 'a,
-        T: Send + 'a,
+    ) -> Result<impl Stream<Item = Result<(Key, Option<Value>)>> + Send + 'a>
     {
-        let extract_wrap =
-            move |k: &Key, data: &NodeData| extract(k, &data.value);
-
         let opt_root = self.get_root(name).await?;
         let s = match opt_root {
             Some(root) => self
                 .btree
-                .collect_prefix_at(root, prefix, dir, extract_wrap)
-                .map(|r| r.map_err(Into::into))
+                .collect_prefix_at(root, prefix, dir)
+                .map(|r| r.map(|(k, data)| (k, data.value)).map_err(Into::into))
                 .boxed(),
             None => stream::empty().boxed(),
         };
@@ -2466,13 +2466,9 @@ async fn collect_batch(
     batch_sz: usize,
 ) -> Result<Option<Vec<(Key, Value)>>> {
     let entries: Vec<(Key, Value)> = db
-        .collect(
-            name,
-            start,
-            |_, v| v.is_some(),
-            |k, v| v.clone().map(|val| (k.clone(), val)),
-        )
+        .collect(name, start)
         .await?
+        .try_filter_map(|(k, v)| future::ready(Ok(v.map(|val| (k, val)))))
         .take(batch_sz)
         .try_collect()
         .await?;
@@ -2684,7 +2680,7 @@ mod tests {
 
     #[tokio::test]
     async fn database_operations_with_wal() {
-        use rumps_types::{key, Value};
+        use rumps_types::{Value, key};
         use tempfile::TempDir;
 
         let temp_dir = TempDir::new().unwrap();
@@ -3182,7 +3178,7 @@ mod tests {
 
         #[tokio::test]
         async fn relaxed_sync_mode_with_transaction() {
-            use rumps_types::{global, key, Value};
+            use rumps_types::{Value, global, key};
 
             let temp = TempDir::new().unwrap();
             let path = temp.path().join("test.db");
@@ -3423,8 +3419,8 @@ mod tests {
         /// race condition where both could pass validation before either recorded.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn atomic_validation_prevents_race() {
-            use std::sync::atomic::{AtomicUsize, Ordering};
             use std::sync::Barrier;
+            use std::sync::atomic::{AtomicUsize, Ordering};
 
             let db = Arc::new(Database::in_memory().unwrap());
             let name = rumps_types::global!("RACE");
@@ -4188,10 +4184,12 @@ mod tests {
             let result = Database::reconfigure(&src).rebuild().apply().await;
 
             assert!(result.is_err());
-            assert!(result
-                .unwrap_err()
-                .to_string()
-                .contains("requires output path"));
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("requires output path")
+            );
         }
 
         #[tokio::test]

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use futures::stream::{self, StreamExt};
 use tokio::fs;
 
-use super::format::FileHeader;
 use super::WalSequence;
+use super::format::FileHeader;
 use crate::error::{Result, StorageError};
 
 /// Metadata for a single WAL file.
@@ -144,7 +144,6 @@ fn validate_sequence_continuity(files: &[WalFileInfo]) -> Result<()> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::path::PathBuf;
 
@@ -196,8 +195,10 @@ mod tests {
         ];
 
         cases.iter().for_each(|name| {
-            assert!(WalFileInfo::from_archive_name(PathBuf::from(name), name)
-                .is_none());
+            assert!(
+                WalFileInfo::from_archive_name(PathBuf::from(name), name)
+                    .is_none()
+            );
         });
     }
 

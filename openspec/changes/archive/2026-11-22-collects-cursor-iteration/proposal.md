@@ -1,6 +1,6 @@
 ## Why
 
-The `collects` iteration system performs a full root-to-leaf B-tree traversal (`find_successor_entry`, `O(log n)`) for every entry yielded, making a scan of `m` entries cost `O(m * log n)`. A cursor-based approach reduces this to `O(log n)` initial seek plus `O(m)` amortized iteration. Additionally, `collects` currently lacks range bounds (relying on predicates for termination, which cannot early-terminate on the general path) and reverse iteration, both of which are needed for efficient range queries and reverse `$ORDER`/`$QUERY`.
+The `collects` iteration system performs a full root-to-leaf B-tree traversal (`find_successor_entry`, `O(log n)`) for every entry yielded, making a scan of `m` entries cost `O(m * log n)`. A cursor-based approach reduces this to `O(log n)` initial seek plus `O(m)` amortized iteration. Additionally, `collects` currently lacks range bounds and reverse iteration, both of which are needed for efficient range queries and reverse `$ORDER`/`$QUERY`.
 
 ## What Changes
 
