@@ -214,10 +214,9 @@ impl Client {
     /// Sends `txn.start`, passes `&Txn` to `f`, commits on `Ok`,
     /// rolls back on `Err`. On panic, `Txn`'s `Drop` impl spawns
     /// a best-effort rollback.
-    pub async fn transaction<F, Fut, T>(&self, f: F) -> Result<T>
+    pub async fn transaction<F, T>(&self, f: F) -> Result<T>
     where
-        F: FnOnce(&Txn) -> Fut,
-        Fut: Future<Output = Result<T>>,
+        F: AsyncFnOnce(&Txn) -> Result<T>,
     {
         self.build_txn().begin(f).await
     }
@@ -716,10 +715,9 @@ impl<'a> TxnBuilder<'a> {
     /// Sends `txn.start`, passes `&Txn` to `f`, commits on `Ok`,
     /// rolls back on `Err`. On panic, `Txn`'s `Drop` impl spawns
     /// a best-effort rollback.
-    pub async fn begin<F, Fut, T>(self, f: F) -> Result<T>
+    pub async fn begin<F, T>(self, f: F) -> Result<T>
     where
-        F: FnOnce(&Txn) -> Fut,
-        Fut: Future<Output = Result<T>>,
+        F: AsyncFnOnce(&Txn) -> Result<T>,
     {
         let txn = self.start().await?;
 
