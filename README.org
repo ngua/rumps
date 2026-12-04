@@ -33,8 +33,8 @@ Key properties:
 - *Sparse*: No need to fill gaps or pad; if /only/ keys =1=, =2=, =10= are set, there is no padding for =3= through =9=
 - *Sorted*: Iteration always yields keys /in order/; no post-hoc sorting needed, ever
 - *Hierarchical*: Theoretically unlimited nesting depth
-- *Schema-less*: Structure emerges from keys; no =CREATE TABLE=, no migrations
-- *ACID*: Full transactional semantics for writes to globals (see [[./docs/concepts.org#acid-guarantees][ACID guarantees]])
+- *Schema-less*: Structure emerges from keys; no need for =CREATE TABLE= or migrations
+- *ACID*: Full transactional semantics for writes to globals (see [[./docs/concepts.org][ACID guarantees]])
 - *Async-native*: Built on =tokio= from the ground up; all I/O is non-blocking
 
 * Use cases
@@ -257,7 +257,7 @@ All read operations work outside transactions. Traversal (=query=, =order=, =col
 Float deltas (integer-to-double promotion) have no measurable overhead versus integer deltas. The hot-key path sustains ~3.1 Melem/s because every operation hits the same B-tree leaf; spreading across 1000 distinct keys drops to ~94 Kelem/s due to per-key traversal cost.
 
 *** In-memory (=Database::in_memory()=)
-No WAL, no =fsync=, no disk I/O. Useful for caching, testing, or scratch workspaces where you want transactional semantics without persistence.
+This runs without WAL, =fsync=, or disk I/O. Useful for caching, testing, or scratch workspaces where you want transactional semantics without persistence.
 
 **** Writes
 | *Workload*                                   | *Throughput*       |
