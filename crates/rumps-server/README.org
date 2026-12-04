@@ -1,0 +1,295 @@
+* Table of Contents :toc@2@gh:
+- [[#introduction][Introduction]]
+- [[#quick-start][Quick start]]
+  - [[#running-the-binary][Running the binary]]
+  - [[#embedding-in-rust][Embedding in Rust]]
+- [[#configuration][Configuration]]
+- [[#rust-client][Rust client]]
+- [[#wire-encoding][Wire encoding]]
+- [[#authentication][Authentication]]
+
+* Introduction
+
+RUMPS is an embedded database (i.e. embedded into the application, not embedded as in embedded devices). You can link it into your Rust program and communicate with it via a Rust API, which is great if you are writing Rust, and useless if you are not. =rumps-server= bridges the gap: it wraps a RUMPS database in an HTTP RPC server so that /any/ language with an HTTP client can read and write RUMPS data. The overhead of HTTP framing, etc... is made up for by not needing to implement some esoteric wire protocol. This means that if your language of choice has an HTTP implementation, it's possible to write a RUMPS client for it fairly easily.
+
+The design is deliberately simple. Everything goes through a single =POST /rpc= endpoint; the JSON body contains an =op= field that selects the operation, and the remaining fields carry its arguments. There is no REST resource mapping (RUMPS tree operations do not map naturally to REST), query string encoding, or content negotiation. JSON types are inferred automatically for the common case (numbers, strings, booleans work as one would expect); for more exotic types like =Char= and =Json= when inference is not enough, there is a =$=-prefixed tag system.
+
+Sessions and transactions map to the same lifecycle you would use in the native Rust API. A client starts a session, performs reads and writes (writes require an explicit transaction), and ends the session when done. =collect= operations stream results as NDJSON rather than buffering the entire result set, so large traversals do not blow up server memory.
+
+The crate ships both a standalone binary (=rumps-server=) and a library for embedding the server in a custom application. A first-party Rust client module is available behind the =client= feature flag.
+
+* Quick start
+** Running the binary
+
+Build and start the server against a local database directory:
+
+#+begin_src sh
+cargo build -p rumps-server
+cargo run -p rumps-server -- --no-auth
+#+end_src
+
+This binds =0.0.0.0:7700= by default and stores data in =./data=. The =--no-auth= flag disables authentication for local development (see [[#authentication][Authentication]] for production use).
+
+With the server running, a full session looks like this:
+
+#+begin_src sh
+# Start a session; every subsequent request carries the returned ID
+SESSION=$(curl -s localhost:7700/rpc \
+  -d '{"op": "session.start"}' | jq -r .id)
+
+# Writes require an explicit transaction
+TXN=$(curl -s localhost:7700/rpc \
+  -H "X-Session-Id: $SESSION" \
+  -d '{"op": "txn.start"}' | jq -r .txn)
+
+# Insert some patients out of order
+curl -s localhost:7700/rpc -H "X-Session-Id: $SESSION" \
+  -d "{\"op\": \"global.set\", \"txn\": \"$TXN\",
+       \"name\": \"PATIENT\", \"key\": [3, \"NAME\"], \"value\": \"Carol\"}"
+curl -s localhost:7700/rpc -H "X-Session-Id: $SESSION" \
+  -d "{\"op\": \"global.set\", \"txn\": \"$TXN\",
+       \"name\": \"PATIENT\", \"key\": [1, \"NAME\"], \"value\": \"Alice\"}"
+
+# Commit; when this returns, the data is on disk
+curl -s localhost:7700/rpc -H "X-Session-Id: $SESSION" \
+  -d "{\"op\": \"txn.commit\", \"txn\": \"$TXN\"}"
+
+# Reads work without a transaction; the server uses an implicit snapshot
+curl -s localhost:7700/rpc -H "X-Session-Id: $SESSION" \
+  -d '{"op": "global.get", "name": "PATIENT", "key": [1, "NAME"]}'
+# => {"value":"Alice"}
+
+# collect streams all entries as NDJSON, in sorted key order
+curl -s localhost:7700/rpc -H "X-Session-Id: $SESSION" \
+  -d '{"op": "global.collect", "name": "PATIENT"}'
+# => {"key":[1.0,"NAME"],"value":"Alice"}
+# => {"key":[3.0,"NAME"],"value":"Carol"}
+
+# Clean up
+curl -s localhost:7700/rpc -H "X-Session-Id: $SESSION" \
+  -d '{"op": "session.end"}'
+#+end_src
+
+This is the full lifecycle: start a session, write in a transaction, read without one, stream with =collect=. Reads always come back in sorted key order; that is inherent to the storage model, not a server-side sort. The API also supports the full =collect= API that can perform bidirectional scan operations, etc... If you prefer your data backwards, that is also possible.
+
+** Embedding in Rust
+
+The library exposes a =Server= builder for embedding the server in your own application:
+
+#+begin_src rust
+use std::sync::Arc;
+
+use rumps_server::config::Config;
+use rumps_server::{Server, auth};
+
+#[tokio::main]
+async fn main() -> rumps_server::error::Result<()> {
+    let mut cfg = Config::default();
+    cfg.database.path = "./my_data".into();
+    cfg.server.port = 9000;
+
+    let validator: Arc<dyn auth::Validator> =
+        auth::Method::Bearer(auth::BearerSource::Env("MY_TOKEN".into()))
+            .try_into()?;
+
+    Server::new(cfg)
+        .auth(validator)
+        .run()
+        .await
+}
+#+end_src
+
+=Server::run= opens the database, spawns session and transaction reapers, binds the listener, and blocks until =SIGTERM= or =SIGINT=. On shutdown it drains in-flight requests, rolls back active transactions, and flushes the WAL before returning.
+
+For custom authentication (JWT, mTLS, etc.), implement the =auth::Validator= trait and pass it via =auth::Validator::custom(validator)=.
+
+* Configuration
+
+The server is configured in TOML. Every section is optional; missing values use the defaults shown below:
+
+#+begin_src toml
+[server]
+bind = "0.0.0.0"        # listen address
+port = 7700             # listen port
+# body_limit = 1048576  # max request body in bytes; default 1 MB
+
+[database]
+path = "./data"         # directory for data.db + wal/
+
+[session]
+idle_timeout_secs = 300 # sessions reaped after 5 minutes of inactivity
+
+[transaction]
+idle_timeout_secs = 30  # transactions rolled back after 30 seconds idle
+
+[auth]
+# This is the _default_ auth method, but can be overridden using the `Validator`
+# approach outlined above. This is for demonstrating how to configure default
+# token-based auth
+method = "bearer"
+# Exactly one of these must be set:
+env = "RUMPS_AUTH_TOKEN"            # read token from environment variable
+# token = "dev-only-plaintext"      # plaintext token (development only!)
+# file = "/run/secrets/rumps"       # read token from file (trimmed)
+#+end_src
+
+CLI flags (=--bind=, =--port=, =--db=, =--no-auth=) override their config counterparts. Pass =-c server.toml= to load a config file; without it, the server uses built-in defaults.
+
+Structured JSON logging is configured via =RUST_LOG=; the default filter is =rumps_server=info=.
+
+#+begin_src sh
+RUST_LOG=rumps_server=debug cargo run -p rumps-server -- -c server.toml
+#+end_src
+
+* Rust client
+
+The =client= feature flag enables a first-party Rust client that mirrors the native =rumps= crate =Database= / =Transaction= API over HTTP. It manages sessions automatically and handles wire encoding transparently.
+
+#+begin_src toml
+[dependencies]
+rumps = { path = "..." }
+rumps-server = { path = "...", features = ["client"] }
+#+end_src
+
+#+begin_src rust
+use std::{future, str};
+use std::sync::Arc;
+
+use futures::TryStreamExt;
+use rumps::*;
+use rumps_types::{Increment, Scan};
+use rumps_server::auth;
+use rumps_server::client::{self, Client};
+
+#[tokio::main]
+async fn main() -> client::Result<()> {
+    // Connect with authentication; this sends session.start automatically
+    let provider: Arc<dyn auth::Provider> =
+        auth::Method::Bearer(auth::BearerSource::Env("MY_TOKEN".into()))
+            .try_into()?;
+
+    let client = Client::builder()
+        .url("http://localhost:7700")
+        .auth(provider)
+        .connect()
+        .await?;
+
+    // For --no-auth servers, just:
+    // let client = Client::connect("http://localhost:7700").await?;
+
+    // Writes go through a transaction; CPS-style auto-commits on Ok,
+    // auto-rolls-back on Err
+    client.transaction(|txn| async move {
+        txn.set("PATIENT", &key![3, "NAME"], value!("Carol")).await?;
+        txn.set("PATIENT", &key![1, "NAME"], value!("Alice")).await?;
+        txn.set("PATIENT", &key![2, "NAME"], value!("Bob")).await?;
+        Ok(())
+    }).await?;
+
+    // Transactions can be configured with a builder
+    client.build_txn()
+        .timeout(5000)
+        .begin(|txn| async move {
+            txn.increment("COUNTER", &key!["visits"], Increment::Integer(1)).await?;
+            Ok(())
+        }).await?;
+
+    // Reads work without a transaction, just like the native API
+    let name = client.get("PATIENT", &key![1, "NAME"]).await?;
+    assert_eq!(name, Some(value!("Alice")));
+
+    // collect streams (Key, Option<Value>) pairs as NDJSON; results arrive
+    // in sorted key order. Backpressure is handled by TCP flow control.
+    let names: Vec<_> = client
+        .collect("PATIENT", Scan::full(), None)
+        .await?
+        .try_filter_map(|(k, v)| {
+            let name = Subscript::from("NAME");
+            let out = (k.len() == 2 && k.get(1) == Some(&name))
+                .then(|| v.as_ref().and_then(|v| v.as_string().map(str::to_uppercase)))
+                .flatten();
+            future::ready(Ok(out))
+        })
+        .try_collect()
+        .await?;
+    assert_eq!(names, vec!["ALICE", "BOB", "CAROL"]);
+
+    // Session-local variables are accessed through a Locals handle
+    let locals = client.locals();
+    locals.set("TEMP", &key!["x"], value!(42)).await?;
+    let v = locals.get("TEMP", &key!["x"]).await?;
+    assert_eq!(v, Some(value!(42)));
+
+    // Explicit close sends session.end; dropping the client sends a
+    // best-effort background cleanup instead
+    client.close().await?;
+
+    Ok(())
+}
+#+end_src
+
+RAII-style transactions are also available for cases where the closure style does not fit:
+
+#+begin_src rust
+let txn = client.txn().await?;
+txn.set("PATIENT", &key![999, "NAME"], value!("Dave")).await?;
+txn.commit().await?;
+// If dropped without commit or rollback, a background rollback is spawned
+#+end_src
+
+* Wire encoding
+
+JSON primitives map naturally to RUMPS types: =true= / =false= become booleans, integers become =Integer= (for values) or =Number= (for subscripts), floats become =Double= / =Number=, and strings stay strings. For common cases, this is just plain JSON and it does what one would expect.
+
+Some RUMPS types have no natural JSON representation. A =Char= subscript, for instance, is a single character with distinct semantics from a one-character string; a =Json= value stores an arbitrary JSON blob /as a value/, which is ambiguous if the wire format is itself JSON. For these, the =$=-prefixed tag system provides explicit type control:
+
+| Tag    | Example             | Type    |
+|--------+---------------------+---------|
+| =$bool=  | ={"$bool": true}=     | Boolean |
+| =$int=   | ={"$int": 42}=        | Integer |
+| =$float= | ={"$float": 42}=      | Double  |
+| =$char=  | ={"$char": "A"}=      | Char    |
+| =$str=   | ={"$str": "hello"}=   | String  |
+| =$json=  | ={"$json": {"a": 1}}= | Json    |
+
+Tags are always accepted on input. On output, the server uses bare JSON for =Boolean=, =Integer=, =Double=, and =String=, and tags only for =Char= and =Json=; this keeps responses compact while ensuring lossless round-trips.
+
+* Authentication
+
+The server refuses to start unless authentication is configured or =--no-auth= is explicitly passed. This is a deliberate and running without auth prints a warning to stderr.
+
+Bearer token authentication is the built-in method as outlined above. The token can come from one of three sources in the config file (exactly one must be set):
+
+#+begin_src toml
+[auth]
+method = "bearer"
+env = "RUMPS_AUTH_TOKEN"          # environment variable
+# token = "dev-only-plaintext"   # literal (development only)
+# file = "/run/secrets/rumps"    # file on disk (trimmed)
+#+end_src
+
+Clients send ~Authorization: Bearer <token>~ on every request to =/rpc= and =/status=. The =/health= endpoint never requires authentication.
+
+For custom authentication schemes (JWT, mTLS, OAuth), embed the server via the library and implement the =auth::Validator= trait:
+
+#+begin_src rust
+use rumps_server::auth;
+use rumps_server::Server;
+
+struct MyValidator { /* ... */ }
+
+impl auth::Validator for MyValidator {
+    fn validate(
+        &self,
+        parts: &axum::http::request::Parts,
+    ) -> rumps_server::error::Result<()> {
+        // your logic here
+        Ok(())
+    }
+}
+
+let server = Server::new(config)
+    .auth(auth::Validator::custom(MyValidator { /* ... */ }));
+#+end_src
+
+With a custom =Validator=, the =[auth]= section above it not necessary and overrides the default token-based authentication.
