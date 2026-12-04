@@ -291,21 +291,13 @@ async fn txn_order() {
     assert_eq!(first, Some(Subscript::String("a".into())));
 
     let second = txn
-        .order(
-            "DATA",
-            &key![1],
-            Some(&Subscript::String("a".into())),
-        )
+        .order("DATA", &key![1], Some(&Subscript::String("a".into())))
         .await
         .unwrap();
     assert_eq!(second, Some(Subscript::String("b".into())));
 
     let none = txn
-        .order(
-            "DATA",
-            &key![1],
-            Some(&Subscript::String("b".into())),
-        )
+        .order("DATA", &key![1], Some(&Subscript::String("b".into())))
         .await
         .unwrap();
     assert_eq!(none, None);
@@ -607,11 +599,7 @@ async fn local_order() {
     assert_eq!(first, Some(Subscript::String("a".into())));
 
     let second = locals
-        .order(
-            "X",
-            &Key::new(),
-            Some(&Subscript::String("a".into())),
-        )
+        .order("X", &Key::new(), Some(&Subscript::String("a".into())))
         .await
         .unwrap();
     assert_eq!(second, Some(Subscript::String("b".into())));
@@ -702,4 +690,121 @@ async fn error_message_accessor() {
     let res = Client::connect(&url).await;
     let err = res.err().expect("expected connection error");
     assert!(!err.message().is_empty());
+}
+
+mod ndjson {
+    use std::io;
+
+    use axum::http;
+    use bytes::Bytes;
+    use futures::TryStreamExt;
+    use rumps_types::{Key, Value, key};
+
+    use crate::client::RpcHandle;
+
+    fn mock_resp(chunks: Vec<&[u8]>) -> reqwest::Response {
+        let owned: Vec<Bytes> =
+            chunks.into_iter().map(Bytes::copy_from_slice).collect();
+        let stream =
+            futures::stream::iter(owned.into_iter().map(Ok::<_, io::Error>));
+        let body = reqwest::Body::wrap_stream(stream);
+        let http_resp =
+            http::Response::builder().status(200).body(body).unwrap();
+        reqwest::Response::from(http_resp)
+    }
+
+    async fn collect(resp: reqwest::Response) -> Vec<(Key, Option<Value>)> {
+        RpcHandle::ndjson(resp).try_collect().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_reassembly() {
+        let resp = mock_resp(vec![
+            b"{\"key\":[1.0],\"value\":10}\n",
+            b"{\"key\":[2.0],\"value\":20}\n",
+            b"{\"key\":[3.0],\"value\":30}\n",
+        ]);
+        let entries = collect(resp).await;
+
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0], (key![1.0], Some(Value::Integer(10))));
+        assert_eq!(entries[1], (key![2.0], Some(Value::Integer(20))));
+        assert_eq!(entries[2], (key![3.0], Some(Value::Integer(30))));
+    }
+
+    #[tokio::test]
+    async fn partial_line_spanning_chunks() {
+        let resp = mock_resp(vec![
+            b"{\"key\":[1.0],\"val",
+            b"ue\":10}\n{\"ke",
+            b"y\":[2.0],\"value\":20}\n",
+        ]);
+        let entries = collect(resp).await;
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], (key![1.0], Some(Value::Integer(10))));
+        assert_eq!(entries[1], (key![2.0], Some(Value::Integer(20))));
+    }
+
+    #[tokio::test]
+    async fn trailing_line_without_newline() {
+        let resp = mock_resp(vec![
+            b"{\"key\":[1.0],\"value\":10}\n",
+            b"{\"key\":[2.0],\"value\":20}",
+        ]);
+        let entries = collect(resp).await;
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], (key![1.0], Some(Value::Integer(10))));
+        assert_eq!(entries[1], (key![2.0], Some(Value::Integer(20))));
+    }
+
+    #[tokio::test]
+    async fn empty_stream() {
+        let resp = mock_resp(vec![]);
+        let entries = collect(resp).await;
+
+        assert!(entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn null_value() {
+        let resp = mock_resp(vec![
+            b"{\"key\":[1.0],\"value\":null}\n",
+            b"{\"key\":[2.0],\"value\":10}\n",
+        ]);
+        let entries = collect(resp).await;
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], (key![1.0], None));
+        assert_eq!(entries[1], (key![2.0], Some(Value::Integer(10))));
+    }
+
+    #[tokio::test]
+    async fn interleaved_small_and_large_chunks() {
+        let large = b"{\"key\":[1.0,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"],\"value\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}\n";
+        let resp = mock_resp(vec![
+            b"{",
+            b"\"key\":[0.0],\"value\":1}\n",
+            large.as_slice(),
+            b"{\"key\":",
+            b"[2.0],\"value\"",
+            b":99}\n",
+        ]);
+        let entries = collect(resp).await;
+
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].0, key![0.0]);
+        assert_eq!(entries[0].1, Some(Value::Integer(1)));
+        assert_eq!(
+            entries[1].0,
+            key![1.0, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+        );
+        assert_eq!(
+            entries[1].1,
+            Some(Value::String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()))
+        );
+        assert_eq!(entries[2].0, key![2.0]);
+        assert_eq!(entries[2].1, Some(Value::Integer(99)));
+    }
 }
