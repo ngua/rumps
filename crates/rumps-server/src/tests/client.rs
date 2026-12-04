@@ -2,7 +2,7 @@ use std::future::IntoFuture;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use rumps_types::{DataStatus, Increment, Key, Scan, Subscript, Value, key};
 use tokio::net::TcpListener;
 
@@ -444,12 +444,7 @@ async fn txn_collect_streaming() {
 
     let txn = c.txn().await.unwrap();
     let stream = txn.collect("DATA", Scan::default(), None).await.unwrap();
-    let entries: Vec<_> = stream
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let entries: Vec<_> = stream.try_collect().await.unwrap();
 
     assert_eq!(entries.len(), 3);
     assert_eq!(entries[0].0, key![1.0]);
@@ -474,12 +469,7 @@ async fn txn_collect_with_limit() {
 
     let txn = c.txn().await.unwrap();
     let stream = txn.collect("DATA", Scan::default(), Some(2)).await.unwrap();
-    let entries: Vec<_> = stream
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let entries: Vec<_> = stream.try_collect().await.unwrap();
 
     assert_eq!(entries.len(), 2);
 
@@ -498,12 +488,7 @@ async fn convenience_collect() {
     txn.commit().await.unwrap();
 
     let stream = c.collect("DATA", Scan::default(), None).await.unwrap();
-    let entries: Vec<_> = stream
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let entries: Vec<_> = stream.try_collect().await.unwrap();
 
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].1, Some(Value::Integer(10)));
@@ -635,12 +620,7 @@ async fn local_collect() {
     locals.set("X", &key![2], Value::Integer(20)).await.unwrap();
 
     let stream = locals.collect("X", Scan::default(), None).await.unwrap();
-    let entries: Vec<_> = stream
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let entries: Vec<_> = stream.try_collect().await.unwrap();
 
     // Root node of the local tree (empty key, no value) is included in the scan
     assert_eq!(entries.len(), 3);
