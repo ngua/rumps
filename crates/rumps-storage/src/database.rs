@@ -109,7 +109,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
-use std::io::{self, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -120,8 +120,6 @@ use futures::stream::{self, Stream, StreamExt, TryStreamExt};
 use rumps_types::{
     DataStatus, Dir, Increment, Key, Name, Result, Scan, Subscript, Value,
 };
-use tokio::fs::OpenOptions;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::RwLock;
 
 use crate::btree::{BTree, BTreeBuilder, BTreeStats};
@@ -466,8 +464,7 @@ impl Database {
     /// Database::reconfigure("./data")
     ///     .sync_mode(SyncMode::Immediate)
     ///     .cache_size(4096)
-    ///     .apply()
-    ///     .await?;
+    ///     .apply()?;
     ///
     /// // All future opens use new config
     /// let db = Database::open("./data").await?;
@@ -2000,8 +1997,7 @@ impl DatabaseOverride {
 /// Database::reconfigure("./data")
 ///     .sync_mode(SyncMode::Immediate)
 ///     .cache_size(4096)
-///     .apply()
-///     .await?;
+///     .apply()?;
 ///
 /// // All future opens use new config
 /// let db = Database::open("./data").await?;
@@ -2083,8 +2079,7 @@ impl DatabaseReconfigure {
     /// 5. Syncs to disk for durability
     ///
     /// Fails if the database is currently open or the directory doesn't exist.
-    pub async fn apply(self) -> crate::error::Result<()> {
-        // Validate path exists
+    pub fn apply(self) -> crate::error::Result<()> {
         if !self.path.exists() {
             Err(StorageError::InvalidOperation(format!(
                 "database directory does not exist: {}",
@@ -2092,9 +2087,9 @@ impl DatabaseReconfigure {
             )))?;
         }
 
-        // Acquire exclusive lock (sync; required by fs2)
         let lock_path = self.path.join("db.lock");
-        let lock_file = std::fs::OpenOptions::new()
+
+        let lock_file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -2111,58 +2106,51 @@ impl DatabaseReconfigure {
                 path: self.path.clone(),
             }
         })?;
-        // Hold `lock_file` until end of function; lock released on drop.
 
-        // Open data file for read/write (async)
         let data_path = self.path.join("data.db");
-        let mut file = OpenOptions::new()
+
+        let mut file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&data_path)
-            .await
             .map_err(|e| StorageError::Io {
                 op: "open data file".into(),
                 path: data_path.clone(),
                 source: e,
             })?;
 
-        // Read superblock (page 0)
         let mut sb_buf = vec![0u8; page::PAGE_SIZE];
+
         file.seek(SeekFrom::Start(0))
-            .await
             .map_err(|e| StorageError::Io {
                 op: "seek to superblock".into(),
                 path: data_path.clone(),
                 source: e,
             })?;
-        file.read_exact(&mut sb_buf)
-            .await
-            .map_err(|e| StorageError::Io {
-                op: "read superblock".into(),
-                path: data_path.clone(),
-                source: e,
-            })?;
+
+        file.read_exact(&mut sb_buf).map_err(|e| StorageError::Io {
+            op: "read superblock".into(),
+            path: data_path.clone(),
+            source: e,
+        })?;
 
         let superblock = Superblock::deserialize(&sb_buf)?;
 
-        // Get metadata page location
         let meta_pid = superblock.metadata_root.ok_or_else(|| {
             StorageError::InvalidOperation(
                 "database has no metadata page".into(),
             )
         })?;
 
-        // Read metadata page
         let mut meta_buf = vec![0u8; page::PAGE_SIZE];
+
         file.seek(SeekFrom::Start(meta_pid.byte_offset()))
-            .await
             .map_err(|e| StorageError::Io {
                 op: "seek to metadata".into(),
                 path: data_path.clone(),
                 source: e,
             })?;
         file.read_exact(&mut meta_buf)
-            .await
             .map_err(|e| StorageError::Io {
                 op: "read metadata".into(),
                 path: data_path.clone(),
@@ -2170,9 +2158,9 @@ impl DatabaseReconfigure {
             })?;
 
         let mut metadata = MetadataPage::deserialize(&meta_buf)?;
+
         metadata.validate_runtime()?;
 
-        // Apply safe config changes
         if let Some(cs) = self.config.cache_size {
             metadata.cache_size = cs as u64;
         }
@@ -2185,25 +2173,22 @@ impl DatabaseReconfigure {
             metadata.wal_max_file_size = ws;
         }
 
-        // Write updated metadata back
         let new_meta = metadata.serialize();
+
         file.seek(SeekFrom::Start(meta_pid.byte_offset()))
-            .await
             .map_err(|e| StorageError::Io {
                 op: "seek to metadata for write".into(),
                 path: data_path.clone(),
                 source: e,
             })?;
-        file.write_all(&new_meta)
-            .await
-            .map_err(|e| StorageError::Io {
-                op: "write metadata".into(),
-                path: data_path.clone(),
-                source: e,
-            })?;
 
-        // Sync for durability
-        file.sync_all().await.map_err(|e| StorageError::Io {
+        file.write_all(&new_meta).map_err(|e| StorageError::Io {
+            op: "write metadata".into(),
+            path: data_path.clone(),
+            source: e,
+        })?;
+
+        file.sync_all().map_err(|e| StorageError::Io {
             op: "sync data file".into(),
             path: data_path,
             source: e,
@@ -3820,7 +3805,6 @@ mod tests {
             Database::reconfigure(&path)
                 .cache_size(2048)
                 .apply()
-                .await
                 .unwrap();
 
             // Reopen; new cache size should be active
@@ -3865,7 +3849,6 @@ mod tests {
             Database::reconfigure(&path)
                 .sync_mode(SyncMode::Immediate)
                 .apply()
-                .await
                 .unwrap();
 
             // Verify data can still be written with new mode
@@ -3911,7 +3894,6 @@ mod tests {
             Database::reconfigure(&path)
                 .wal_max_file_size(16 * 1024 * 1024)
                 .apply()
-                .await
                 .unwrap();
 
             // Verify can still open and use
@@ -3940,8 +3922,7 @@ mod tests {
             let db = Database::create(&path).await.unwrap();
 
             // Attempt to reconfigure while open
-            let result =
-                Database::reconfigure(&path).cache_size(4096).apply().await;
+            let result = Database::reconfigure(&path).cache_size(4096).apply();
 
             assert!(result.is_err());
             let err = result.unwrap_err();
@@ -3956,7 +3937,6 @@ mod tests {
             Database::reconfigure(&path)
                 .cache_size(4096)
                 .apply()
-                .await
                 .unwrap();
         }
 
@@ -3977,7 +3957,6 @@ mod tests {
                 .sync_mode(SyncMode::Relaxed)
                 .wal_max_file_size(8 * 1024 * 1024)
                 .apply()
-                .await
                 .unwrap();
 
             // Verify cache_size was applied
@@ -3997,8 +3976,7 @@ mod tests {
             let temp = TempDir::new().unwrap();
             let path = temp.path().join("nonexistent_db");
 
-            let result =
-                Database::reconfigure(&path).cache_size(1024).apply().await;
+            let result = Database::reconfigure(&path).cache_size(1024).apply();
 
             assert!(result.is_err());
         }
@@ -4028,7 +4006,6 @@ mod tests {
             Database::reconfigure(&path)
                 .cache_size(2048)
                 .apply()
-                .await
                 .unwrap();
 
             // Verify data preserved
