@@ -419,6 +419,52 @@ impl From<TransactionTimestamp> for u64 {
     }
 }
 
+/// Monotonically increasing epoch for snapshot-based garbage collection.
+///
+/// Each snapshot records its epoch at creation time. GC candidates
+/// (old B-tree roots replaced by COW commits) are tagged with the
+/// epoch at which they were superseded. A candidate is reclaimable
+/// when its epoch is strictly less than the minimum epoch of all
+/// active snapshots.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize
+)]
+pub(crate) struct Epoch(u64);
+
+impl fmt::Display for Epoch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Epoch({})", self.0)
+    }
+}
+
+impl From<u64> for Epoch {
+    fn from(e: u64) -> Self {
+        Self(e)
+    }
+}
+
+impl From<Epoch> for u64 {
+    fn from(e: Epoch) -> Self {
+        e.0
+    }
+}
+
+impl Deref for Epoch {
+    type Target = u64;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Transaction isolation level.
 ///
 /// Defines the level of isolation between concurrent transactions.
@@ -1016,6 +1062,24 @@ pub(crate) struct Snapshot {
     /// - Or a copy-on-write data structure
     /// - Or version chains with timestamps
     pub(crate) roots: HashMap<Name, NodeId>,
+}
+
+/// An old B-tree root that was replaced by a COW commit and is
+/// pending garbage collection.
+///
+/// After a transaction commits and swaps a global's root via CAS,
+/// the previous root becomes a GC candidate. It is safe to reclaim
+/// (deallocate the nodes reachable exclusively from `root`) once
+/// `epoch` is strictly less than the minimum epoch of all active
+/// snapshots.
+#[derive(Debug, Clone)]
+pub(crate) struct GcCandidate {
+    /// The global whose root was replaced.
+    pub(crate) name: Name,
+    /// The old root `NodeId` that was superseded.
+    pub(crate) root: NodeId,
+    /// The epoch at which the replacement occurred.
+    pub(crate) epoch: Epoch,
 }
 
 impl TransactionBuilder {
