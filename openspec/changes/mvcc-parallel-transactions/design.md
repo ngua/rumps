@@ -6,49 +6,165 @@ The WAL is already concurrent-safe (mpsc channel + group commit). Conflict detec
 
 This change is split into two phases:
 
-- **Phase A** (COW MVCC): copy-on-write B-tree, snapshot isolation, epoch GC, revised commit protocol. Delivers correctness; single-write throughput should be comparable to today.
-- **Phase B** (write-optimized B-tree): replace the standard B-tree with a Bε-tree (fractal tree) that buffers writes at internal nodes, amortizing deep-tree walks and reducing COW path-copy cost. Delivers write throughput improvement.
+- **Phase A** (Bε-tree): replace the standard B-tree with a Bε-tree (fractal tree) that buffers writes at internal nodes. This changes the tree structure and all traversal/mutation code but does not change the concurrency model (still in-place mutation via `DashMap`). Delivers write throughput improvement and establishes the final node structure.
+- **Phase B** (COW MVCC): convert the Bε-tree from in-place mutation to copy-on-write, wire up snapshot isolation, add epoch-based GC, and revise the commit protocol. Delivers concurrency correctness. Because Phase A already established the Bε-tree's buffered write path, most COW writes only clone O(1) nodes (the root buffer insertion), not O(height).
 
 ## Goals / Non-Goals
 
 **Goals:**
 
-- True snapshot isolation: each transaction reads from a frozen point-in-time view of the B-tree
+- Write-optimized storage: amortize per-key write cost from O(height) to O((log N) / B) via buffered writes at internal nodes
+- True snapshot isolation: each transaction reads from a frozen point-in-time view of the tree
 - Safe concurrent commits: multiple transactions can commit in parallel without corrupting shared state
-- No single-transaction throughput regression: a lone writer should be as fast as today (or faster, since COW eliminates `DashMap` write contention on shared nodes)
-- Structural sharing: unmodified subtrees are shared across snapshots via `Arc<Node>`, not copied
-- Incremental: the change is decomposable into phases that each leave the system correct
-- Pave the way for Phase B (write-optimized storage) without requiring another MVCC rewrite
+- No single-transaction throughput regression for reads: point reads and range scans must not regress beyond the cost of buffer scanning at each level
+- Structural sharing (Phase B): unmodified subtrees are shared across snapshots via `Arc<Node>`, not copied
+- Incremental: each phase leaves the system correct and testable independently
 
 **Non-Goals:**
 
 - Read-write lock elimination on `Database::roots` (the brief lock for snapshotting roots is acceptable; the goal is to eliminate contention *during the apply phase*)
 - Serializable isolation (snapshot isolation is the target; write skew is accepted)
-- Cross-global atomic commits (each global's COW tree is independent; atomicity is per-global within a transaction, with the WAL providing crash-recovery atomicity across globals)
+- Cross-global atomic commits (each global's tree is independent; atomicity is per-global within a transaction, with the WAL providing crash-recovery atomicity across globals)
 - Online compaction or background GC tuning knobs (GC runs inline at commit for now; a background GC can be added later)
 
 ## Phase A Decisions
 
-### 1. Path-copying COW over full-node cloning
+### 1. Replace standard B-tree with a Bε-tree
 
-**Decision**: When a write modifies a node, allocate a new `NodeId`, clone the node, apply the mutation, insert the new node into the cache, and propagate the new ID up to the root. Unmodified siblings and subtrees keep their existing `NodeId`/`Arc<Node>`.
+**Decision**: the storage engine's B-tree is replaced wholesale by a Bε-tree (also known as a fractal tree). The Bε-tree retains B-tree ordering and balance invariants but adds a sorted message buffer to each internal node. Writes become message insertions at the root; messages cascade downward in batches when buffers overflow. The direct top-down insertion and deletion code paths (`set_at_node`, `insert_non_full`, `insert_non_full_with_data`, `kill_internal`, `remove_prefix_range`, `ensure_ancestors`, `update_ancestors_after_kill`) are removed and replaced by the buffered write + flush cascade path.
 
-**Why**: This is the standard COW B-tree technique. It preserves structural sharing (only O(height) nodes are cloned per write), which keeps memory overhead proportional to the number of *modified paths*, not the tree size. The current `set_at`/`kill_at` already return new root `NodeId`s, so the caller-side API is unchanged.
+**Why**: the current B-tree performs O(height) node modifications per key write. Any future COW scheme turns these into O(height) node allocations per write. The Bε-tree amortizes this by absorbing writes into internal-node buffers and flushing them down in batches. The per-write cost drops from O(height) to O((log N) / B) amortized I/Os. By doing this rewrite *before* COW, we avoid rewriting the traversal/mutation code twice: once for COW on a standard B-tree, then again when the Bε-tree replaces the write path entirely.
 
 **Alternatives considered**:
-- *Full-tree snapshot* (clone entire `DashMap` per transaction): O(n) memory per snapshot; unacceptable for large trees.
-- *Undo log* (mutate in-place, record undo entries, roll back on conflict): complex rollback logic, readers still see partial state during apply.
+- *COW first, Bε-tree second* (the original Phase A/B ordering): rewrites all 15 `modify`/`try_modify` call sites for COW, then discards most of that work when the Bε-tree replaces direct insertion with buffered writes. Wasteful.
+- *LSM-tree*: better write throughput than a B-tree, but range scans require multi-level merging and compaction is complex. The Bε-tree gives similar write amortization while keeping the single-tree sorted structure that MUMPS semantics (hierarchical `$ORDER`, `$QUERY`, prefix `KILL`) rely on.
+- *Keep the standard B-tree, batch COW writes per commit*: sorts all keys and walks the tree once per global per commit, reducing redundant upper-node clones. Decent intermediate optimization, but still O(N * height / fanout) in practice and doesn't help single-key write latency.
+
+### 2. Node layout: pivots + buffer + children
+
+**Decision**: each internal `Node` gains a `buffer: SmallVec<[BufferEntry; BUF_INLINE_CAP]>` field, kept sorted by `(key, seq)`. `BufferEntry` is a struct containing a `key: Key`, a `msg: Message`, and a `seq: u64` (monotonic within the transaction, to resolve ordering when multiple messages target the same key). Leaf nodes always have an empty buffer; messages are applied directly to leaf `keys`/`values` when they arrive during a flush cascade.
+
+The `Message` enum has three variants:
+- `Set(NodeData)`: set or update a key's value and data
+- `Delete`: delete a single key
+- `DeleteSubtree`: delete a key and all its descendants (corresponds to MUMPS `KILL`)
+
+**Why**: the buffer must be sorted so that flush cascade can efficiently partition messages by child (binary search on pivot keys). The `seq` field resolves ordering for same-key messages (e.g., a `Set` followed by a `Delete` to the same key within one transaction; the higher `seq` wins). Leaf nodes don't need buffers because messages are applied directly to the leaf's `keys`/`values` arrays during flush.
+
+**Alternatives considered**:
+- *Unsorted buffer with sort-on-flush*: simpler insertion (append), but flush becomes O(B log B) instead of O(B) for the partition step. Sorted insertion is O(B) worst case (shift elements) but typically much cheaper due to `SmallVec` locality.
+- *Separate buffer from pivots* (e.g., a sidecar `HashMap`): loses data locality. The buffer and pivots are accessed together during both reads (scan buffer then descend) and flushes (partition by pivots).
+- *Timestamp instead of `seq`*: timestamps are coarser and require clock synchronization. A per-transaction monotonic counter is simpler and sufficient.
+
+### 3. Epsilon parameter and capacity
+
+**Decision**: use ε = 0.5 as the default. For a node with block size B, this gives `B^0.5` pivot slots and `B^0.5` buffer slots. In practice, with `min_degree = 3` (max `2*3 - 1 = 5` keys per node), the buffer capacity is approximately 5 entries. For larger `min_degree` values, the buffer scales accordingly.
+
+The buffer capacity and pivot capacity are derived from `min_degree` and ε at tree construction time and stored in the `BTree` struct (not per-node). All nodes in the same tree share the same capacity parameters.
+
+**Why**: ε = 0.5 is the standard starting point in the literature; it balances write amortization against read overhead. Tuning can adjust this later based on profiling.
+
+**Alternatives considered**:
+- *ε = 1* (no buffer, pure B-tree): equivalent to the current implementation; defeats the purpose.
+- *ε close to 0* (huge buffers, tiny fanout): excellent write amortization but deep trees and expensive reads. Not suitable for RUMPS's mixed read/write workload.
+
+### 4. Write path: buffer insertion + flush cascade
+
+**Decision**: `set_at(root, key, value)` becomes:
+1. Clone the root node (in Phase A this is an in-place mutation; in Phase B this becomes a COW clone)
+2. Insert a `BufferEntry { key, msg: Message::Set(data), seq }` into the root's buffer in sorted position
+3. If the root's buffer exceeds capacity, trigger `flush_buffer`: select the child whose key range has the most pending messages, move those messages to the child's buffer (or apply them directly if the child is a leaf), and recurse if the child's buffer also overflows
+4. If the root itself needs to split (too many pivots after flush-induced child splits propagate up), split as usual, partitioning the buffer between the two halves
+
+For `kill_at(root, key)`: same path, but inserts a `Message::DeleteSubtree(key)` message.
+
+**Why**: this is the standard Bε-tree write path. Most writes only touch the root node's buffer. Flushes cascade lazily, batching `O(B^(1-ε))` messages per cascade step, which gives the amortized `O((log N) / B)` per-write cost.
+
+### 5. Flush cascade: child selection and message partitioning
+
+**Decision**: when a node's buffer overflows:
+1. Partition the buffer entries by child: for each entry, binary-search the node's pivot keys to determine which child the entry belongs to
+2. Select the child with the largest partition (most pending messages); on ties, pick the leftmost
+3. Move that child's partition of messages from the parent's buffer to the child:
+   - If the child is a leaf: apply messages directly to the leaf's `keys`/`values` (inserts, updates, deletes)
+   - If the child is internal: merge the messages into the child's buffer (sorted merge)
+4. If the child's buffer now overflows, recurse
+5. If applying messages to a leaf causes it to exceed capacity, split the leaf and propagate upward as in a normal B-tree split
+
+**Message resolution during flush**: when multiple messages for the same key arrive at a child (or leaf) in one flush batch, they are resolved by `seq` order (highest wins). A `Delete` or `DeleteSubtree` with higher `seq` annihilates a preceding `Set`. A `Set` with higher `seq` overrides a preceding `Delete`. When a `DeleteSubtree` cascades to a child buffer, it must annihilate all buffered `Set` and `Delete` messages whose keys are prefixed by the `DeleteSubtree`'s key.
+
+**Why**: selecting the child with the most messages maximizes the work done per flush step, which is what gives the amortized bound. Partitioning by pivot keys is O(buffer_size * log(fanout)) via binary search.
+
+### 6. Read path: buffer resolution at each level
+
+**Decision**: `get_at(root, key)` walks root-to-leaf as today, but at each internal node, before descending to the child, it scans the node's buffer for messages targeting the requested key. If a matching message is found, it is resolved immediately:
+- `Set(data)`: the read returns `data`; no further descent is needed (the buffer has the most recent state for this key)
+- `Delete`: the read returns `None`; the key has been deleted
+- `DeleteSubtree`: the read returns `None` for this key and signals "no descendants" for `$DATA` semantics
+
+If no matching message is found in the buffer, the read descends to the appropriate child as usual.
+
+The buffer scan is a binary search on the sorted buffer for the target key. If multiple entries match the same key, the one with the highest `seq` wins.
+
+**Why**: the buffer is sorted, so the scan is O(log(buffer_size)) per level, which is O(log(B^(1-ε))) = O((1-ε) * log B) per level. Total read overhead is O(height * (1-ε) * log B), which for typical parameters is modest.
+
+### 7. Range scan (`collect`) with buffer merging
+
+**Decision**: the `Cursor`-based iteration in `collect_at` is updated to merge buffered messages at each internal node on the scan path. Conceptually, at each level the cursor maintains two iterators: one over the child's entries and one over the buffer entries that fall within the scan range. These are merged in sorted order, with buffer entries (higher `seq`) winning on key collisions.
+
+Implementation: when the cursor descends to a child at level L, it first collects all buffer entries from level L's node that fall within the scan range (via binary search for the range bounds). These are held in a per-level buffer slice on the cursor's stack. As the cursor yields entries from the child subtree, it interleaves buffer entries at the correct positions and resolves collisions (buffer wins). `Delete` and `DeleteSubtree` messages suppress entries from the child subtree.
+
+**Why**: this is the most complex change in Phase A. The cursor already maintains a stack of positions for iterating the tree; adding a per-level buffer slice extends this naturally. The merge is similar to a k-way merge but bounded by the tree height.
+
+### 8. Split/merge with buffer partitioning
+
+**Decision**: when a node splits, its buffer is partitioned between the two halves based on the split pivot key. All buffer entries with keys < pivot go to the left half; entries with keys >= pivot go to the right half. When nodes merge, their buffers are combined via sorted merge.
+
+When a split propagates to a parent (new pivot key inserted into parent), the parent's own buffer does not need re-partitioning; the parent's existing buffer entries are still correctly partitioned by the parent's (now-updated) pivot keys, because the new pivot is being added to separate the two new children.
+
+**Why**: this preserves the invariant that each buffer entry in a node belongs to one of that node's children. Partitioning is O(buffer_size) via binary search for the split key.
+
+### 9. Ancestor maintenance under buffered writes
+
+**Decision**: the current `ensure_ancestors` and `update_ancestors_after_kill` methods are removed. Under the Bε-tree, ancestor (`has_descendants`) maintenance is handled at message-application time (when messages reach a leaf during flush cascade) rather than as a separate post-write pass.
+
+When a `Set` message is applied to a leaf and the key has a parent prefix that does not yet exist in the tree, a `Set(NodeData::with_descendants())` message for the parent prefix is injected into the parent node's buffer (or applied directly if the parent is being flushed). Similarly, when a `Delete` or `DeleteSubtree` removes the last descendant of a key, the ancestor's `has_descendants` flag is cleared during the same flush pass.
+
+**Why**: the current ancestor maintenance does a separate top-down walk after each write, which is O(key_depth * height). Under buffered writes, this walk cannot happen eagerly (the write hasn't reached the leaf yet). Deferring ancestor maintenance to flush time is both correct (the leaf state is known) and efficient (batched with other message applications).
+
+### 10. `$DATA` semantics with buffered messages
+
+**Decision**: `data_internal` is updated with the same buffer-scanning logic as `get_internal`. At each internal node, it checks the buffer for messages targeting the requested key:
+- `Set(data)`: the data result is derived from the message's `NodeData` (has_value, has_descendants flags)
+- `Delete`: `$DATA` returns `0` (no value, no descendants at this key; though descendants may still exist via other paths, so the buffer scan alone is not sufficient; the read must also check for buffered `Set` messages at descendant keys, or fall through to the child)
+- `DeleteSubtree`: `$DATA` returns `0`
+
+For `$DATA` to correctly report `has_descendants`, the read path must also check whether any buffered messages at the current level or below create descendants. This is a prefix scan on the buffer for entries whose keys are prefixed by the target key.
+
+**Why**: `$DATA` is a core MUMPS operation and must reflect the latest state including buffered messages. The prefix scan is O(log(buffer_size) + matched_entries) per level.
+
+## Phase B Decisions
+
+### 11. Path-copying COW over in-place mutation
+
+**Decision**: when a write modifies a node (buffer insertion, flush cascade, split, merge, leaf application), allocate a new `NodeId`, clone the node, apply the mutation, insert the new node into the cache, and propagate the new ID up to the root. Unmodified siblings and subtrees keep their existing `NodeId`/`Arc<Node>`.
+
+**Why**: this is the standard COW technique. It preserves structural sharing (only modified nodes are cloned). Because the Bε-tree's write path usually only touches the root node's buffer, most COW writes allocate only 1 new node (the root clone with the new buffer entry). Flush cascades allocate O(1) additional nodes per cascade step (the flushed child). This is dramatically cheaper than COW on a standard B-tree, which clones O(height) nodes per write.
+
+**Alternatives considered**:
+- *Full-tree snapshot* (clone entire `DashMap` per transaction): O(n) memory per snapshot; unacceptable.
+- *Undo log* (mutate in-place, record undo entries, roll back on conflict): complex rollback logic, readers see partial state.
 - *Per-name write lock* (serialize commits per global): simpler, but caps throughput at one concurrent writer per global and doesn't give true snapshot reads.
 
-### 2. Per-transaction root map replaces shared `Database::roots` during writes
+### 12. Per-transaction root map replaces shared `Database::roots` during writes
 
-**Decision**: At transaction start, snapshot the current `Database::roots` into `Snapshot.roots`. During the transaction, reads and writes operate against `Snapshot.roots` (which tracks the transaction's private COW root per global). `Database::roots` is only touched at commit time (atomic swap) and at snapshot time (read-only clone).
+**Decision**: at transaction start, snapshot the current `Database::roots` into `Snapshot.roots`. During the transaction, reads and writes operate against the transaction's private root map (initialized from `Snapshot.roots`). `Database::roots` is only touched at commit time (atomic swap) and at snapshot time (read-only clone).
 
-**Why**: This eliminates all contention on `Database::roots` during the read/write phase. The `roots` map is small (one entry per global name, not per key), so cloning it is cheap.
+**Why**: this eliminates all contention on `Database::roots` during the read/write phase. The `roots` map is small (one entry per global name, not per key), so cloning it is cheap.
 
-### 3. Commit path restructuring: direct B-tree ops, not `Database` indirection
+### 13. Commit path restructuring: direct B-tree ops, not `Database` indirection
 
-**Decision**: The commit path changes from streaming ops through `db.set_with_txn()` / `db.kill_with_txn()` (which each do `ensure_root` -> `btree.set_at` -> `update_root` on the shared roots) to calling `btree.set_at()` / `btree.kill_at()` directly against the transaction's private root chain. The commit builds up a final `HashMap<Name, NodeId>` of COW roots, then does the swap+WAL+flush as a batch.
+**Decision**: the commit path changes from streaming ops through `db.set_with_txn()` / `db.kill_with_txn()` (which each do `ensure_root` -> `btree.set_at` -> `update_root` on the shared roots) to calling `btree.set_at()` / `btree.kill_at()` directly against the transaction's private root chain. The commit builds up a final `HashMap<Name, NodeId>` of COW roots, then does the swap+WAL+flush as a batch.
 
 This is necessary because the current path mutates `Database::roots` after every single key write; under COW, those intermediate roots must remain private until the atomic swap.
 
@@ -57,9 +173,9 @@ This is necessary because the current path mutates `Database::roots` after every
 - `Database::set_with_txn` / `kill_with_txn` are either removed or refactored to accept and return a root rather than touching `Database::roots`
 - WAL records are batched per-global rather than interleaved with root updates
 
-### 4. Commit protocol: validate, WAL, root swap, flush
+### 14. Commit protocol: validate, WAL, root swap, flush
 
-**Decision**: At commit:
+**Decision**: at commit:
 1. Apply buffered writes against the private root via direct B-tree calls (produces final COW roots + per-transaction dirty node set)
 2. `validate_and_record` (unchanged; write-write conflict detection on key sets under a single lock)
 3. WAL append: write `Set`/`KillEntry` records + `TxnCommit` record
@@ -70,7 +186,7 @@ This is necessary because the current path mutates `Database::roots` after every
 8. Mark the transaction as completed in the `TransactionManager`
 9. Run GC pass
 
-**Why**: The WAL must be durable *before* the root swap so that crash recovery can replay committed transactions. If we crash after the root swap but before flushing pages, the pages aren't on disk, but the WAL records are; recovery replays the WAL to reconstruct the COW tree. Batching all root swaps into one lock acquisition prevents serialization between disjoint-global commits on the roots lock.
+**Why**: the WAL must be durable *before* the root swap so that crash recovery can replay committed transactions. If we crash after the root swap but before flushing pages, the pages aren't on disk, but the WAL records are; recovery replays the WAL to reconstruct the COW tree. Batching all root swaps into one lock acquisition prevents serialization between disjoint-global commits on the roots lock.
 
 The key-level `validate_and_record` already prevents most conflicts. The root CAS is a cheap structural invariant that guarantees no lost updates even if the key-level check has a gap (e.g., a `KILL` that affects keys not in the write set). Separating validation from the root swap keeps the critical section small.
 
@@ -79,117 +195,81 @@ The key-level `validate_and_record` already prevents most conflicts. The root CA
 - *Merge at commit* (reconcile diverged trees structurally): much more complex, benefits workloads where non-overlapping writes to the same global are common. Can be added later as an optimization behind `ConflictStrategy::Merge`.
 - *Global commit lock* (serialize the entire commit): simple but eliminates the parallelism we're after.
 
-### 5. `NodeCache` retains `DashMap`, but `modify`/`try_modify` are removed
+### 15. `NodeCache` retains `DashMap`, but `modify`/`try_modify` are removed
 
-**Decision**: The `DashMap<NodeId, Arc<Node>>` stays as the node cache. COW operations use `get` (to read the existing node), then `insert` (with a new `NodeId` for the cloned-and-mutated copy). The `modify`/`try_modify` methods (which do `Arc::make_mut` in-place) are removed.
+**Decision**: the `DashMap<NodeId, Arc<Node>>` stays as the node cache. COW operations use `get` (to read the existing node), then `insert` (with a new `NodeId` for the cloned-and-mutated copy). The `modify`/`try_modify` methods (which do `Arc::make_mut` in-place) are removed.
 
-**Why**: `DashMap` is already well-suited for concurrent reads + disjoint writes. COW never modifies an existing entry; it always inserts at a new `NodeId`. This means concurrent readers of old snapshots naturally see the old nodes (their `NodeId`s still resolve), while the committing transaction's new nodes are visible only after the root swap.
+**Why**: `DashMap` is already well-suited for concurrent reads + disjoint writes. COW never modifies an existing entry; it always inserts at a new `NodeId`. Concurrent readers of old snapshots naturally see the old nodes (their `NodeId`s still resolve), while the committing transaction's new nodes are visible only after the root swap.
 
-### 6. Epoch-based GC for unreachable nodes
+### 16. Epoch-based GC for unreachable nodes
 
-**Decision**: Each snapshot records the set of root `NodeId`s it was created from. When a transaction commits and swaps roots, the old roots (and their exclusive subtrees) become candidates for reclamation. A node is reclaimable when no active snapshot references a root that can reach it.
+**Decision**: each snapshot records the set of root `NodeId`s it was created from. When a transaction commits and swaps roots, the old roots (and their exclusive subtrees) become candidates for reclamation. A node is reclaimable when no active snapshot references a root that can reach it.
 
 Implementation: maintain a monotonic epoch counter. Each snapshot records its epoch. When a commit replaces a root, push `(old_root, epoch)` onto a GC queue. Periodically (at commit time or on a background task), scan the queue: for any entry whose epoch is older than the oldest active snapshot's epoch, walk the old root's tree and deallocate nodes that are not reachable from the current live roots.
 
-**Why**: Reference counting (`Arc`) handles the in-memory lifetime automatically (nodes stay alive while any snapshot holds an `Arc` path to them). But for disk-backed storage, we also need to reclaim *pages*. Epoch-based GC aligns with the existing `cleanup_old_commits` pattern (which already tracks the oldest active transaction).
+**Why**: reference counting (`Arc`) handles the in-memory lifetime automatically (nodes stay alive while any snapshot holds an `Arc` path to them). But for disk-backed storage, we also need to reclaim *pages*. Epoch-based GC aligns with the existing `cleanup_old_commits` pattern (which already tracks the oldest active transaction).
 
 **Alternatives considered**:
 - *Pure reference counting*: works for in-memory nodes (`Arc` drop = dealloc), but doesn't reclaim disk pages unless we add a finalizer or ref-count pages separately.
 - *Immediate reclamation on commit*: unsafe; a concurrent reader's snapshot may still reference the old nodes.
 
-### 7. Flush scoped to committing transaction's new nodes
+### 17. Flush scoped to committing transaction's new nodes
 
-**Decision**: Instead of `flush_with_resolver` scanning the global `DirtyPageTracker`, each commit builds a set of `NodeId`s it allocated (the COW path), and flushes only those pages. The dirty tracker is replaced by (or supplemented with) a per-transaction dirty set.
+**Decision**: instead of `flush_with_resolver` scanning the global `DirtyPageTracker`, each commit builds a set of `NodeId`s it allocated (the COW path), and flushes only those pages. The dirty tracker is replaced by (or supplemented with) a per-transaction dirty set.
 
-**Why**: This eliminates flush races (two concurrent commits no longer contend on the same dirty set) and is more efficient (each commit flushes only its own pages, not pages dirtied by other in-progress transactions).
-
-## Phase B Decisions (Outline)
-
-### 8. Replace standard B-tree with a Bε-tree
-
-**Decision**: The storage engine's B-tree is replaced wholesale by a Bε-tree (also known as a fractal tree). The Bε-tree retains B-tree ordering and balance invariants but adds a sorted message buffer to each internal node. Writes become message insertions at the root; messages cascade downward in batches when buffers overflow. The previous direct top-down insertion and deletion code paths (`set_at_node`, `insert_non_full_with_data`, the `remove_prefix_range` stack machine, etc.) are removed and replaced by the buffered write + flush cascade path.
-
-Phase A's COW and MVCC semantics are preserved unchanged: any node whose buffer or structure is modified is COW-cloned, snapshots hold root `NodeId`s, and epoch-based GC reclaims old nodes.
-
-**Why**: Under Phase A's COW, a transaction with N writes to the same global performs N separate root-to-leaf walks, each cloning O(height) nodes. Many clones overlap at the top of the tree. A Bε-tree amortizes this by absorbing writes into internal-node buffers and flushing them down in batches, reducing the per-write cost from O(height) to O((log N) / B) amortized I/Os.
+**Why**: this eliminates flush races (two concurrent commits no longer contend on the same dirty set) and is more efficient (each commit flushes only its own pages, not pages dirtied by other in-progress transactions).
 
 ## Phase A Risks / Trade-offs
 
-**[Memory overhead from COW path copies]** Each write clones O(height) nodes. For a B-tree with `min_degree=3` and 1M keys, height is ~10, so each write creates ~10 new nodes (~few KB). Structural sharing via `Arc` means unmodified subtrees cost zero extra memory.
-*Mitigation*: epoch-based GC reclaims old nodes promptly. Memory is bounded by `(active_snapshots * writes_per_snapshot * height * node_size)`.
+**[Read overhead from buffer scanning]** each point read pays O(log(buffer_size)) per internal node on the path to scan the buffer. For ε = 0.5 and `min_degree = 3`, buffer_size is ~5, so this is ~2-3 comparisons per level. Total overhead is modest (O(height * log(buffer_size))), but it is a regression from the current zero-overhead read path.
+*Mitigation*: the buffer is small and contiguous (`SmallVec`), so it fits in cache. Profiling will determine whether ε needs adjustment.
 
-**[Root CAS can fail even when key-level validation passed]** A `KILL` on `^FOO{ 1 }` affects all descendants, but the write set might only record `(^FOO, [1])`. If another transaction inserted `^FOO{ 1,"x" }` and committed, key-level validation wouldn't detect the overlap, but the root CAS would.
+**[Range scan complexity]** `collect_at` must merge buffer entries at every level. This is the most complex code change and the most likely source of bugs.
+*Mitigation*: extensive testing of range scans with various buffer fill levels, including edge cases (buffer entries at range boundaries, `DeleteSubtree` messages overlapping with range, empty buffers at some levels).
+
+**[Ancestor maintenance correctness]** deferring ancestor maintenance to flush time means that between a `set_at` call and the next flush cascade that reaches the relevant leaf, the tree's `has_descendants` flags may be stale. Reads that check `has_descendants` (e.g., `$DATA`) during this window must resolve the flag from buffered messages, not just the leaf state.
+*Mitigation*: the read-path buffer resolution (Decision 6, Decision 10) handles this. Any read that reaches a node checks the buffer first.
+
+**[Flush cascade depth]** in the worst case, a flush cascade can propagate all the way from root to leaf. This is O(height) node modifications in one operation.
+*Mitigation*: this is the same depth as a standard B-tree write. The amortized cost is still O((log N) / B) per key because each cascade step moves O(B^(1-ε)) messages.
+
+**[`set_at_node` removal scope]** `set_at_node` is ~400 lines of B-tree insertion with splits. It, along with `insert_non_full` (~30 lines), `insert_non_full_with_data` (~180 lines), `kill_internal` (~50 lines), `remove_prefix_range` (~400+ lines), `ensure_ancestors` (~100+ lines), and `update_ancestors_after_kill` (~120+ lines) are all replaced by the new buffered write path. This is a large change.
+*Mitigation*: the existing test suite covers all the behavioral invariants. The new code must pass all existing tests with no behavioral change, only structural.
+
+## Phase B Risks / Trade-offs
+
+**[Memory overhead from COW path copies]** under the Bε-tree, most writes only clone the root node (buffer insertion). Flush cascades clone O(1) additional nodes per step. Memory overhead is bounded by `(active_snapshots * (flushes_per_snapshot * nodes_per_flush + writes_per_snapshot) * node_size)`. With structural sharing via `Arc`, this is much lower than COW on a standard B-tree.
+*Mitigation*: epoch-based GC reclaims old nodes promptly.
+
+**[Root CAS can fail even when key-level validation passed]** a `KILL` on `^FOO{ 1 }` affects all descendants, but the write set might only record `(^FOO, [1])`. If another transaction inserted `^FOO{ 1,"x" }` and committed, key-level validation wouldn't detect the overlap, but the root CAS would.
 *Mitigation*: this is the intended behavior; root CAS is the safety net. The transaction retries or aborts per `ConflictStrategy`.
 
-**[GC complexity]** Walking old trees to find exclusive nodes is O(old_tree_size) in the worst case.
-*Mitigation*: in practice, most of the old tree is shared with the new tree (only the COW path diverges). A simple "diff walk" that stops at shared `NodeId`s makes this O(height) per commit in the common case.
+**[GC complexity]** walking old trees to find exclusive nodes is O(old_tree_size) in the worst case.
+*Mitigation*: in practice, most of the old tree is shared with the new tree (only the COW path diverges). A "diff walk" that stops at shared `NodeId`s makes this O(modified_nodes) per commit in the common case.
 
-**[Disk page reclamation lag]** Pages for old nodes aren't freed until all snapshots referencing them complete.
+**[Disk page reclamation lag]** pages for old nodes aren't freed until all snapshots referencing them complete.
 *Mitigation*: long-running read-only transactions should be rare in RUMPS. The `max_concurrent` limit bounds the number of active snapshots. A "snapshot too old" error can be added if GC lag becomes problematic.
 
-**[`set_at_node` rewrite scope]** `set_at_node` is ~400 lines of B-tree insertion with splits. Converting from in-place mutation to COW touches every node modification site (15 `modify`/`try_modify` call sites).
-*Mitigation*: the conversion is mechanical (replace `modify(id, |n| ...)` with `get(id) -> clone -> mutate -> insert(new_id, ...)`). The algorithmic logic is unchanged.
+## Cross-Phase Decisions
 
-**[N-write amplification per commit]** A transaction with N writes to the same global performs N separate path copies. For 100 writes at height 12, that is ~1200 node allocations, many re-cloning the same upper-tree nodes.
-*Mitigation*: acceptable for Phase A. Phase B (Bε-tree) amortizes this. A bulk COW insert (sorting keys and walking the tree once per commit) is a potential intermediate optimization if profiling shows this is a bottleneck before Phase B lands.
+### 18. WAL records key-level messages, not flush events
 
-## Phase B Outline: Bε-tree (Write-Optimized B-tree)
+**Decision**: the WAL records individual key-level operations (`Set(key, value)`, `KillEntry(key)`) and `TxnCommit` markers. It does NOT record buffer-flush events or tree-structural operations (node splits, buffer cascades, etc.). Recovery replays the key-level records through the Bε-tree's `set_at`/`kill_at` path, which re-inserts messages into buffers and triggers flush cascades as needed.
 
-### Motivation
+**Why**: key-level recording matches the current WAL format (no format migration). Recovery is simple: replay each record as a `set_at`/`kill_at` call. The WAL is decoupled from tree internals (buffer sizes, ε parameter, flush order); changing any of those in the future does not require a WAL format migration. The tradeoff is that recovery re-does the buffering and flushing work, which is slower than directly reconstructing the tree structure, but recovery speed is not a primary concern for RUMPS.
 
-Under Phase A, every individual key write is a full root-to-leaf COW walk. For write-heavy workloads (bulk inserts, batch updates), this means O(N * height) node clones per transaction. The Bε-tree reduces this to O(N * (log N / B)) amortized by batching writes at each tree level.
+**Alternatives considered**:
+- *Flush-level recording* (record the resulting node states after flushes): faster recovery, but tightly couples the WAL format to tree internals (buffer capacity, flush cascade order, node layout). Any change to the Bε-tree parameters would require a WAL migration or versioned recovery logic. Can be added as an optimization later if recovery time becomes a problem.
 
-### Core Idea
+## Deferred Tuning
 
-A Bε-tree (also called a fractal tree) is a B-tree variant where each internal node carries a **message buffer** in addition to its pivot keys and child pointers. Writes are "messages" (Set, Delete, KillSubtree) that are inserted into the root's buffer instead of being pushed all the way to a leaf. When a buffer fills, its messages are flushed to the appropriate child (which may buffer them again, recursively). Reads drain pending messages on the path to reconstruct the current value.
+- **ε parameter**: ε = 0.5 is the default (Decision 3). The right value for RUMPS's workload (hierarchical keys, variable-size values, mixed read/write) needs profiling with realistic data. This is a knob, not a design gap; the architecture is ε-agnostic.
 
-### Key Structural Differences from Current B-tree
+## Additional Phase A Risks
 
-1. **Node layout**: each `Node` gains a `buffer: Vec<(Key, Message)>` field, sorted by key, alongside the existing `keys`/`children`/`values` arrays. Leaf nodes have no buffer (messages are applied directly).
+**[`DeleteSubtree` prefix interaction during flush]** when a `DeleteSubtree(key=[1])` cascades into a child buffer that contains `Set(key=[1,"a"])`, the `DeleteSubtree` must annihilate the `Set` during the merge (Decision 5 specifies this). The implementation must do a prefix scan of the target buffer during merge, not just a point lookup. This is O(buffer_size) per `DeleteSubtree` message per flush step, but buffer sizes are small.
+*Mitigation*: the prefix scan is bounded by `buf_capacity`. The buffered-writes spec explicitly requires this annihilation behavior (see "Message resolution within a batch").
 
-2. **Fanout parameter**: a standard B-tree with `min_degree = t` has up to `2t - 1` keys per node. A Bε-tree partitions each node's space between pivots and buffer entries. The parameter ε (0 < ε <= 1) controls the split: `B^ε` pivots and `B^(1-ε)` buffer slots per node. For RUMPS, ε ~ 0.5 gives a good write/read tradeoff.
+## Additional Phase B Risks
 
-3. **Write path**: `set_at(root, key, value)` inserts a `Set(key, value)` message into the root node's buffer. If the root buffer overflows, the fullest child's pending messages are flushed one level down (cascading recursion). Under COW, only the root (and any nodes that flush) are cloned; most writes touch only the root node.
-
-4. **Read path**: `get_at(root, key)` walks root-to-leaf as today, but at each internal node it also scans the buffer for pending messages on this key. The most recent message wins (a pending `Set` overrides what the leaf says; a pending `Delete` masks it). The buffer scan is O(buffer_size) per node, but buffer_size is bounded by `B^(1-ε)`.
-
-5. **Range scans / `collect`**: must merge buffered messages at every level on the path. The cursor-based iteration already handles merge logic (snapshot + write buffer); the Bε-tree adds a per-node buffer merge layer.
-
-6. **Flush cascade**: when a node's buffer is full, pick the child with the most pending messages, flush them down, and COW-clone the child. This batches O(B^(1-ε)) messages per flush, amortizing the per-message cost.
-
-### Interaction with Phase A (COW / MVCC)
-
-- **COW is preserved**: flushing a buffer clones the target child and produces a new `NodeId`, same as any other COW mutation. The root is cloned when a message is inserted; the child is cloned when messages cascade.
-- **Snapshot isolation is preserved**: a snapshot holds the root `NodeId` at snapshot time. Buffered messages in that root's subtree are part of the snapshot; messages flushed after the snapshot don't affect it (they produce new `NodeId`s).
-- **GC is unchanged**: old nodes from pre-flush versions are reclaimed the same way as old COW path nodes.
-- **Write amplification is reduced**: instead of N root-to-leaf walks per commit, most writes touch only the root buffer. Flushes cascade lazily, so amortized write I/O is O((log N) / B) per key.
-
-### Impact on Existing Code
-
-- **`Node` struct** (`node.rs`): adds `buffer: SmallVec<[(Key, Message), N]>` field. `Message` is an enum (`Set(NodeData)`, `Delete`, `KillSubtree`).
-- **`BTree::set_at_node`**: simplified; inserts a message into the root buffer instead of full top-down insertion. Buffer overflow triggers a flush cascade.
-- **`BTree::get_at` / `get_internal`**: at each level, check the node buffer for pending messages before descending.
-- **`BTree::collect_at`**: cursor must merge node buffers at every level. This is the most complex change; the existing `Cursor` gains a per-level buffer iterator.
-- **`BTree::kill_internal`**: KILL becomes a `KillSubtree` message in the root buffer. Actual subtree removal happens when the message cascades to the affected range.
-- **Serialization** (`page.rs`): node pages must accommodate the buffer alongside pivots and children.
-- **`BTree::split_node`**: when splitting a node, the buffer is partitioned between the two halves based on pivot keys.
-
-### Rough Task Outline (Phase B)
-
-1. Add `Message` enum and `buffer` field to `Node`; update serialization
-2. Implement buffer insertion at root (new `BTree::buffer_write`)
-3. Implement flush cascade (`BTree::flush_buffer`) with COW semantics
-4. Rewrite `set_at_node` to use buffer insertion; remove direct leaf modification for writes
-5. Update `get_internal` to drain pending messages on the read path
-6. Update `collect_at` / cursor to merge buffers at every level
-7. Update split/merge to partition buffers
-8. Update `kill_internal` to use `KillSubtree` messages
-9. Tune ε parameter; benchmark against Phase A baseline
-10. Update WAL to record buffer-level operations (or continue recording key-level and replay through the buffer path)
-
-### Open Questions (Phase B)
-
-- **ε tuning**: what is the right fanout/buffer split for RUMPS's workload? Needs profiling with realistic data.
-- **WAL granularity**: should the WAL record individual key messages or buffer flush events? Key-level is simpler for recovery; flush-level is more efficient.
-- **Range delete efficiency**: a `KillSubtree` message in the buffer is elegant but its cascade into child buffers may need special handling when it overlaps with pending `Set` messages.
-- **Memory budget**: buffered messages consume memory. Need a bound on total buffer memory across all nodes, with eviction/flush pressure when the limit is reached.
+**[Buffer memory under concurrent COW snapshots]** each active snapshot holds a root that may reference internal nodes with non-empty buffers. Under COW, two snapshots may hold different versions of the same logical node, each with its own buffer contents. Total buffer memory is bounded by `active_snapshots * modified_internal_nodes * buf_capacity * avg_entry_size`. For Phase A (single writer), this is trivially bounded. For Phase B, the `max_concurrent` transaction limit bounds `active_snapshots`, and epoch-based GC ensures old versions are reclaimed promptly. No global memory pressure flush is needed initially; if profiling shows buffer memory growing unexpectedly, a pressure flush (force cascade on the largest buffers) can be added without changing the architecture.
