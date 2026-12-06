@@ -1,216 +1,478 @@
-## ADDED Requirements (Phase A)
+## ADDED Requirements
+
+Phase A.
 
 ### Requirement: Bε-tree replaces standard B-tree write path
-The storage engine SHALL replace the current direct top-down B-tree insertion and deletion code paths with a Bε-tree buffered write path. The existing methods `set_at_node`, `insert_non_full`, `insert_non_full_with_data`, `kill_internal`, `remove_prefix_range`, `ensure_ancestors`, and `update_ancestors_after_kill` SHALL be removed and replaced by buffer insertion + flush cascade.
+
+The storage engine SHALL replace the current direct top-down B-tree insertion and deletion code paths with a Bε-tree buffered write path. The existing methods `set_at_node`, `insert_non_full`, `insert_non_full_with_data`, `kill_internal`, `remove_prefix_range`, `ensure_ancestors`, and `update_ancestors_after_kill` SHALL be removed and replaced by batched buffer insertion plus flush cascade.
 
 The B-tree's ordering and balance invariants are preserved. The external API (`BTree::set_at`, `kill_at`, `get_at`, `collect_at`) is unchanged in signature.
 
 #### Scenario: Bε-tree is the sole write path
-- **WHEN** any write operation (`set_at`, `kill_at`) is performed after Phase A
+
+- **WHEN** any write operation is performed after Phase A
 - **THEN** the write is handled via the Bε-tree's buffered write path; the previous direct top-down insertion code path no longer exists
 
 #### Scenario: External API unchanged
+
 - **WHEN** `set_at(root, key, value, ctx)` is called
-- **THEN** the method signature, return type (`Result<NodeId>`), and semantic contract (returns new root) are unchanged from the current implementation
+- **THEN** the method signature, return type (`Result<NodeId>`), and semantic contract (returns new root) are unchanged
+
+### Requirement: Order-preserving key encoding
+
+Engine-internal keys SHALL be a named type, not a bare byte vector:
+
+- `EncodedKey`: owned, `SmallVec<[u8; 48]>` backed, deriving `Ord` from byte order alone
+- `EncodedKeyRef<'a>`: borrowed, for comparison and prefix tests
+
+`Ord` on `EncodedKey`, `memcmp` on its bytes, and `Ord` on the `Key` it was produced from SHALL be the same relation. `Key` remains the public type; `Key::encode` and `Key::decode` convert at the engine boundary.
+
+The encoding SHALL satisfy three properties:
+
+1. **Order-preserving**: `enc(a).cmp(enc(b)) == a.cmp(b)` for all `Key` pairs, reproducing the extended collation order (`Boolean` < `Number` < `Char` < `String` < `Json`) by tag-prefixing each subscript with its `Subscript` discriminant
+2. **Prefix-free per subscript**: no encoded subscript is a byte-prefix of a different encoded subscript. String and JSON payloads are self-terminating: `0x00` is escaped as `0x00 0xFF` and the payload terminates with `0x00 0x00`
+3. **Prefix-closed over descendants**: `b` is a descendant of `a` if and only if `enc(a)` is a byte-prefix of `enc(b)`
+
+Per-variant encodings SHALL be:
+
+- `Boolean`: one byte, `0x00` or `0x01`
+- `Number`: the order-preserving `8`-byte form of the `f64` (sign bit flipped when positive, all bits inverted when negative), so integers and floats interleave in one numeric order; `NaN` canonicalizes to a single bit pattern and sorts above all finite values, matching `OrderedFloat`
+- `Char`: UTF-8 bytes plus terminator
+- `String`: escaped and terminated per property `2`
+- `Json`: the escaped, terminated encoding of `serde_json::Value::to_string()`, which is what `Ord for Subscript` compares; the `preserve_order` feature SHALL remain off so the rendering is canonical
+
+`EncodedKey::prefix_successor` SHALL return the shortest byte string greater than every extension of the receiver, formed by incrementing the last byte below `0xFF` and truncating.
+
+Node pivots and leaf keys SHALL be front-coded: each key stores the length of its shared prefix with its predecessor plus its own suffix. Nodes SHALL use a slotted page layout written by `memcpy`; per-page bincode serialization plus LZ4 compression is removed.
+
+#### Scenario: Encoding preserves collation
+
+- **WHEN** two keys are compared via `memcmp` on their encodings
+- **THEN** the result equals the result of comparing the keys under the extended collation order, for every pair of subscript types
+
+#### Scenario: Round trip
+
+- **WHEN** a key is encoded and decoded
+- **THEN** the result equals the original, including empty strings, negative and fractional numbers, strings containing `0x00`, and nested JSON
+
+#### Scenario: Numbers order across the integer and float boundary
+
+- **WHEN** the keys `[-10]`, `[0]`, `[1.5]`, `[10]`, and `[100]` are encoded
+- **THEN** their byte orderings are ascending in that sequence
+
+#### Scenario: No encoded subscript prefixes another
+
+- **WHEN** `["AB"]` and `["ABC"]` are encoded
+- **THEN** neither encoding is a byte-prefix of the other
+
+#### Scenario: Descendants are exactly the byte-extensions
+
+- **WHEN** `enc(["AB"])` is tested as a byte-prefix of `enc(["AB","X"])` and of `enc(["ABC"])`
+- **THEN** it is a prefix of the first and not of the second, so a kill of `["AB"]` covers `["AB","X"]` and does not cover `["ABC"]`
+
+#### Scenario: Prefix successor bounds the subtree
+
+- **WHEN** `prefix_successor(enc(k))` is computed for any key `k`
+- **THEN** every encoding prefixed by `enc(k)` is strictly below it, and no encoding not prefixed by `enc(k)` lies in `[enc(k), prefix_successor(enc(k)))`
+
+#### Scenario: Comparison is a byte comparison
+
+- **WHEN** a node's pivots are binary-searched for a target key
+- **THEN** each comparison is a byte comparison; no `Vec` walk or `String` comparison is performed
+
+### Requirement: Capacity is a byte budget
+
+Node and buffer capacity SHALL be derived from the node size in bytes and the `e` parameter (default `e = 0.5`), stored on the `BTree`:
+
+- `pivot_budget = e * usable_node_bytes`
+- `buffer_budget = (1 - e) * usable_node_bytes`
+
+A node splits when its pivot region exceeds `pivot_budget`. A buffer flushes when its entries exceed `buffer_budget`. Buffer occupancy SHALL be accounted in bytes, never as an entry count.
+
+`min_degree` SHALL NOT be used as a capacity source. It is retained only as the structural underflow invariant: a node (other than the root) keeps at least `min_degree - 1` pivots.
+
+#### Scenario: Capacity is independent of `min_degree`
+
+- **WHEN** `min_degree` is `3` and the node size is `64KB`
+- **THEN** the buffer holds on the order of `10^3` entries, not `2 * min_degree - 1`
+
+#### Scenario: Byte accounting with mixed value sizes
+
+- **WHEN** a buffer holds a mix of small and large messages whose total size reaches `buffer_budget`
+- **THEN** a flush is triggered regardless of the entry count
+
+### Requirement: Multi-page nodes
+
+A node SHALL occupy a contiguous extent of `NODE_PAGES` pages (default `16`, giving `64KB` nodes). `NodeId` continues to name the extent's first `PageId`. The page allocator SHALL support contiguous extent allocation and deallocation.
+
+#### Scenario: Node extent allocation
+
+- **WHEN** a new node is allocated on a disk-backed tree
+- **THEN** `NODE_PAGES` contiguous pages are allocated and the first page's id becomes the `NodeId`
 
 ### Requirement: Message types
-The buffer SHALL support three message types, represented as a `Message` enum:
-- `Set(NodeData)`: set or update a key's value and data
+
+The buffer SHALL hold point messages, represented as a `Message` enum with two variants:
+
+- `Set(NodeDataRef)`: set or update a key's value and data
 - `Delete`: delete a single key's value
-- `DeleteSubtree`: delete a key and all its descendants (corresponds to MUMPS `KILL`)
 
-#### Scenario: Message enum variants
-- **WHEN** a `Set` message is created
-- **THEN** it carries a `NodeData` value (which includes both the optional `Value` and the `has_descendants` flag)
+Subtree deletion SHALL NOT be a `Message` variant; it is represented as a tombstone range.
 
-#### Scenario: Delete vs DeleteSubtree semantics
+#### Scenario: Delete semantics
+
 - **WHEN** `Delete` is applied to a key with descendants
 - **THEN** only the key's value is removed; descendants remain intact
-- **WHEN** `DeleteSubtree` is applied to a key with descendants
-- **THEN** both the key's value and all descendant keys are removed
+
+### Requirement: Value indirection for large values
+
+`Message::Set` SHALL carry a `NodeDataRef`, which is either an inline `Value` (below `INLINE_VALUE_MAX`, default `256` bytes) or a `BlobId` naming an overflow extent. Values at or above the threshold SHALL be written to a blob extent and referenced by id.
+
+**Ownership invariant**: a `BlobId` SHALL be referenced by exactly one buffer entry or leaf value per tree version. Every operation either moves the reference or drops it; none duplicates it. Specifically: a flush moves a `Set` message; a split partitions entries so each lands in one half; a tombstone fan-out copies tombstones, which carry no `NodeDataRef`; a COW clone copies the reference into a version that supersedes the original rather than coexisting with it logically.
+
+**Reclamation** SHALL be deferred to GC, never performed inline, because an older snapshot may still read the superseded version. A blob SHALL be enqueued as a `GcCandidate::Blob` at exactly these events:
+
+1. a `Set` or `Delete` is applied over a leaf value holding a `BlobId`
+2. a buffer merge or flush drops a lower-`seq` `Set` superseded by a higher-`seq` one for the same key
+3. a tombstone removes a covered leaf key whose value held a `BlobId`
+4. GC reclaims a node version reachable only from a killed-subtree root (see the `node-gc` capability)
+
+A blob SHALL NOT be enqueued when GC reclaims a node as a superseded version, because that reference moved into the current tree and is still live.
+
+#### Scenario: Large value is stored out of line
+
+- **WHEN** a `10KB` value is set
+- **THEN** it is written to a blob extent and the buffered message carries a `BlobId`
+
+#### Scenario: Buffered messages stay bounded
+
+- **WHEN** a transaction sets many large values
+- **THEN** each buffered message is bounded by `INLINE_VALUE_MAX`, so no buffer can overflow its node's page extent
+
+#### Scenario: Blob enqueued when a leaf value is overwritten
+
+- **WHEN** a `Set` carrying a new `BlobId` is applied over a leaf value holding an older `BlobId`
+- **THEN** the older blob is enqueued for GC and is not deallocated during the flush
+
+#### Scenario: Blob enqueued when a superseded message is dropped
+
+- **WHEN** a buffer holds `Set([1], blob=B1, seq=5)` and a merge adds `Set([1], blob=B2, seq=9)`, and the flush drops the `seq=5` entry
+- **THEN** `B1` is enqueued for GC
+
+#### Scenario: Reference is moved, not copied, by a flush
+
+- **WHEN** a `Set` carrying a `BlobId` is flushed from a parent's buffer into a child's buffer
+- **THEN** exactly one entry references that blob afterwards; the parent no longer does
+
+#### Scenario: Live blob survives reclamation of the old version
+
+- **WHEN** a key's large value is overwritten and GC later reclaims the superseded leaf version that still physically holds the new `BlobId`
+- **THEN** the new blob is not deallocated and the key's value still reads back
 
 ### Requirement: Buffer entry structure
-Each buffer entry SHALL be a `BufferEntry` struct containing:
-- `key: Key`: the target key for this message
+
+Each buffer entry SHALL be a `BufferEntry` containing:
+
+- `key: EncodedKey`: the encoded target key
 - `msg: Message`: the operation to perform
-- `seq: u64`: a monotonically increasing sequence number within the transaction; used to resolve ordering when multiple messages target the same key (the entry with the highest `seq` wins)
+- `seq: Lsn`: the commit LSN, a newtype over `u64`, assigned by the WAL append
 
-#### Scenario: Sequence number resolution
-- **WHEN** two `BufferEntry` values have the same `key` and one has `seq = 5` (a `Set`) and the other has `seq = 8` (a `Delete`)
-- **THEN** the `Delete` with `seq = 8` takes precedence; the key is considered deleted
+`seq` SHALL NOT be a per-transaction counter, and SHALL NOT be a bare `u64`. Because `Batch::build` resolves intra-transaction ordering by tick and the write buffer holds at most one write per key, there is at most one message per key per commit, so one `seq` per commit is sufficient; it is a field of `Batch`.
 
-#### Scenario: Sequence number ordering
-- **WHEN** a transaction writes `^A{ 1 } = "x"` (seq 1) then `^A{ 1 } = "y"` (seq 2)
-- **THEN** the buffer contains two entries for key `[1]`; `seq = 2` wins, so a read returns `"y"`
+#### Scenario: Ordering is total across transactions
 
-### Requirement: Internal-node message buffers
-Each internal `Node` in the B-tree SHALL maintain a sorted buffer of `BufferEntry` values. The buffer SHALL be sorted by `(key, seq)`. Leaf nodes SHALL NOT carry buffers; their `buffer` field SHALL always be empty. Messages are applied directly to leaf `keys`/`values` arrays during flush cascade, never buffered at the leaf level.
+- **WHEN** transaction `A` and transaction `B` both write key `[1]` and commit in that order
+- **THEN** `B`'s message carries the higher `seq`, and resolution returns `B`'s value
 
-#### Scenario: Write inserts message at root
-- **WHEN** `set_at(root, key, value, ctx)` is called
-- **THEN** a `BufferEntry { key, msg: Message::Set(data), seq }` is inserted into the root node's buffer in sorted position; no leaf is modified
+#### Scenario: Recovery reproduces resolution
 
-#### Scenario: Leaf buffer invariant
+- **WHEN** the WAL is replayed
+- **THEN** each message is stamped with the `Lsn` read from its record, so the resolved state matches the pre-crash state
+
+### Requirement: Range tombstones
+
+Subtree deletions SHALL be stored in a per-node `tombstones` list as `Tombstone { start: EncodedKey, end: EncodedKey, seq: Lsn }`, a half-open range `[start, end)`. `tombstones` is separate from `buffer`.
+
+A kill of key `k` SHALL produce `start = enc(k)` and `end = prefix_successor(enc(k))`, which by the encoding's prefix-closure property covers exactly `k` and its descendants.
+
+A tombstone suppresses a key within its range only when the tombstone's `seq` is strictly higher than that of the key's resolving message. A tombstone SHALL NOT unconditionally annihilate descendants.
+
+#### Scenario: Covering check is a range comparison
+
+- **WHEN** a read checks whether a subtree delete covers its target key
+- **THEN** the check is a range comparison against the tombstone list; the key's proper prefixes are not probed individually
+
+#### Scenario: Common case is one branch
+
+- **WHEN** a node's `tombstones` list is empty
+- **THEN** the covering check returns immediately after one emptiness test
+
+#### Scenario: Kill then set within one transaction
+
+- **WHEN** a transaction performs `KILL ^A(1)` and then `SET ^A(1,"x")=1`
+- **THEN** after commit, `^A(1,"x")` has its value; `Batch::build` resolved the ordering by tick, so the `Set` reaches the tree and shares the tombstone's `seq`, and the "strictly higher" rule leaves it standing
+
+#### Scenario: Set then kill within one transaction
+
+- **WHEN** a transaction performs `SET ^A(1,"x")=1` and then `KILL ^A(1)`
+- **THEN** after commit, `^A(1,"x")` is absent; `Batch::build` dropped the `Set` from the batch, so the tree never has to adjudicate two messages of equal `seq`
+
+#### Scenario: Later kill suppresses earlier set
+
+- **WHEN** a tombstone covering `[1]` has a higher `seq` than a `Set` for `[1,"a"]`
+- **THEN** `[1,"a"]` is suppressed
+
+### Requirement: Internal-node buffers and leaf invariant
+
+Each internal `Node` SHALL maintain `buffer` (sorted by `(key, seq)`) and `tombstones`. Leaf nodes SHALL always have both empty; messages are applied directly to leaf keys and values during flush cascade and are never buffered at a leaf.
+
+#### Scenario: Leaf invariant
+
 - **WHEN** any operation completes
-- **THEN** every leaf node in the tree has an empty `buffer` field
+- **THEN** every leaf node has an empty `buffer` and an empty `tombstones` list
 
 #### Scenario: Buffer sorted invariant
-- **WHEN** a `BufferEntry` is inserted into a node's buffer
-- **THEN** the buffer remains sorted by `(key, seq)` after insertion
 
-### Requirement: Buffer capacity and overflow
-Each internal node's buffer has a capacity derived from `min_degree` and the ε parameter (default ε = 0.5). The capacity is stored on the `BTree` struct, not per-node. When an insertion causes the buffer to exceed capacity, a flush cascade SHALL be triggered.
+- **WHEN** entries are merged into a node's buffer
+- **THEN** the buffer remains sorted by `(key, seq)`
 
-#### Scenario: Buffer overflow triggers flush
-- **WHEN** inserting a message into a node's buffer causes the buffer length to exceed `buf_capacity`
-- **THEN** a flush cascade is triggered: the child with the most pending messages receives its partition of the buffer
+### Requirement: Batched buffer insertion
 
-#### Scenario: Buffer below capacity
-- **WHEN** inserting a message into a node's buffer does NOT cause overflow
+`apply_batch(root, batch)` SHALL take a `&Batch` (point entries, tombstone ranges, and the commit LSN together), modify the root node once, sorted-merge the batch's entries into its buffer in a single `O(B + k)` pass, and append its tombstone ranges. A per-entry sorted insert SHALL NOT be provided, because it is `O(B)` per message and `O(B^2)` to fill a buffer.
+
+The merge SHALL NOT assume the incoming batch's `seq` exceeds every `seq` already in the buffer; commits can reach a global's apply lock out of LSN order.
+
+#### Scenario: Batch merged in one pass
+
+- **WHEN** a batch of `k` entries is applied to a node whose buffer holds `B` entries
+- **THEN** the merge is a single pass costing `O(B + k)`
+
+#### Scenario: Non-overflowing batch touches only the root
+
+- **WHEN** a batch is merged and neither budget is exceeded
 - **THEN** no flush cascade occurs; only the root node is modified
 
 ### Requirement: Flush cascade
-When a node's buffer overflows, the system SHALL:
-1. Partition the buffer entries by child: for each entry, determine which child it belongs to by binary-searching the node's pivot keys
-2. Select the child with the largest partition (most pending messages; ties broken by leftmost child)
-3. Move that child's partition from the parent's buffer to the child:
-   - If the child is a leaf: apply messages directly to the leaf's `keys`/`values` arrays
-   - If the child is internal: merge the messages into the child's buffer via sorted merge
-4. If the child's buffer now overflows, recurse
-5. If applying messages to a leaf or child causes a split, propagate the split upward
 
-#### Scenario: Flush to internal child
-- **WHEN** a flush cascade sends messages to an internal child
-- **THEN** the messages are merged into the child's buffer (sorted merge), not applied to keys/values
+When a node exceeds its buffer budget, the system SHALL handle tombstones first, then point messages.
+
+Tombstones:
+
+1. A tombstone whose range **fully covers a child's pivot range** SHALL remove that child pointer and free the entire subtree; the tombstone is not pushed into the child
+2. A tombstone that **partially overlaps** children SHALL be copied into each overlapped child's tombstone list
+3. A tombstone reaching a leaf SHALL remove the covered keys
+
+Point messages:
+
+4. Partition buffer entries by child via binary search on the pivots
+5. Select the child with the largest partition **in bytes**; ties broken leftmost
+6. Move that partition to the child: sorted-merge into an internal child's buffer, or apply directly to a leaf's keys and values
+7. Recurse if the receiving child's buffer now exceeds its budget
+8. Propagate any resulting split upward
+
+#### Scenario: Whole-subtree kill frees at the pivot
+
+- **WHEN** a tombstone's range fully covers child `2`'s pivot range
+- **THEN** child `2`'s pointer is removed and its subtree is freed; no message is written into child `2`
+
+#### Scenario: Tombstone fans out across children
+
+- **WHEN** a tombstone's range overlaps children `1`, `2`, and `3` without fully covering any
+- **THEN** the tombstone is copied into all three children's tombstone lists; it is not delivered to only one
+
+#### Scenario: Largest partition measured in bytes
+
+- **WHEN** child `0` has `50` small messages and child `1` has `5` large messages totalling more bytes
+- **THEN** child `1` is selected
 
 #### Scenario: Flush to leaf child
-- **WHEN** a flush cascade sends messages to a leaf child
-- **THEN** the messages are applied directly: `Set` inserts/updates keys; `Delete` removes keys; `DeleteSubtree` removes the key and all prefixed keys
+
+- **WHEN** a flush sends messages to a leaf child
+- **THEN** `Set` inserts or updates keys and `Delete` removes keys
 
 #### Scenario: Cascading flush
-- **WHEN** messages flushed to an internal child cause that child's buffer to also overflow
+
+- **WHEN** messages flushed to an internal child cause its buffer to exceed its budget
 - **THEN** a flush cascade is triggered recursively on that child
 
 #### Scenario: Leaf split after message application
-- **WHEN** applying messages to a leaf causes it to exceed its key capacity
-- **THEN** the leaf splits and the split propagates upward to the parent's pivot/children arrays
+
+- **WHEN** applying messages to a leaf causes it to exceed its pivot budget
+- **THEN** the leaf splits and the split propagates upward
 
 ### Requirement: Message resolution within a batch
-When multiple messages for the same key arrive in one flush batch, they SHALL be resolved by `seq` (highest `seq` wins):
-- A `Delete` or `DeleteSubtree` with higher `seq` annihilates a preceding `Set`
-- A `Set` with higher `seq` overrides a preceding `Delete`
-- A `DeleteSubtree` annihilates ALL buffered `Set` and `Delete` messages whose keys are prefixed by the `DeleteSubtree`'s key, regardless of `seq` (the subtree kill is absolute for its descendants)
 
-#### Scenario: Set then Delete same key
-- **WHEN** a batch contains `Set(key=[1], val="x", seq=1)` and `Delete(key=[1], seq=2)`
-- **THEN** after resolution, the key `[1]` is deleted (seq 2 > seq 1)
+When multiple messages for the same key arrive in one flush batch, they SHALL be resolved by `seq`, highest wins. A covering tombstone suppresses a message only when the tombstone's `seq` is strictly higher.
 
-#### Scenario: Delete then Set same key
+#### Scenario: Set then delete same key
+
+- **WHEN** a batch contains `Set(key=[1], seq=1)` and `Delete(key=[1], seq=2)`
+- **THEN** the key `[1]` is deleted
+
+#### Scenario: Delete then set same key
+
 - **WHEN** a batch contains `Delete(key=[1], seq=1)` and `Set(key=[1], val="x", seq=2)`
-- **THEN** after resolution, the key `[1]` has value `"x"` (seq 2 > seq 1)
+- **THEN** the key `[1]` has value `"x"`
 
-#### Scenario: DeleteSubtree annihilates descendant Sets
-- **WHEN** a batch contains `Set(key=[1,"a"], val="x", seq=5)` and `DeleteSubtree(key=[1], seq=3)`
-- **THEN** the `Set` for `[1,"a"]` is annihilated because `[1,"a"]` is prefixed by `[1]` and `DeleteSubtree` is absolute for descendants regardless of `seq`
+#### Scenario: Set survives an earlier tombstone
 
-#### Scenario: Set at the DeleteSubtree key itself respects seq
-- **WHEN** a batch contains `DeleteSubtree(key=[1], seq=3)` and `Set(key=[1], val="y", seq=5)`
-- **THEN** the key `[1]` itself has value `"y"` (the `Set` has higher `seq` for the key itself); descendants of `[1]` are still deleted by the `DeleteSubtree`
+- **WHEN** a tombstone covering `[1]` has `seq=3` and a `Set` for `[1,"a"]` has `seq=5`
+- **THEN** `[1,"a"]` has its value; the tombstone does not annihilate it
 
-### Requirement: Read-path buffer resolution
-`get_at(root, key)` SHALL check the buffer at each internal node on the path from root to leaf. At each node, the system binary-searches the buffer for entries matching the target key. If a matching entry is found (the entry with the highest `seq` among matches), it is resolved immediately:
-- `Set(data)`: the read returns `data.value`; no further descent is needed
-- `Delete`: the read returns `None`; no further descent is needed
-- `DeleteSubtree`: the read returns `None`; no further descent is needed
+### Requirement: Read-path resolution
 
-If no matching entry is found, the read descends to the appropriate child.
+`get_at(root, key)` SHALL, at each internal node on the path:
 
-Additionally, before descending, the read SHALL check whether any `DeleteSubtree` message in the buffer covers the target key (i.e., the target key is prefixed by or equal to the `DeleteSubtree`'s key). If such a covering `DeleteSubtree` exists and no later `Set` for the exact target key overrides it, the read returns `None` without descending.
+1. Check for a covering tombstone (returning immediately when `tombstones` is empty), recording the highest covering `seq`
+2. Binary-search `buffer` for the target key, taking the highest-`seq` match
+3. Resolve: a `Set` whose `seq` exceeds any covering tombstone returns its value; a `Delete`, or a covering tombstone with higher `seq`, returns `None`; both terminate the descent
+4. Otherwise descend, carrying the highest covering tombstone `seq` down
 
-#### Scenario: Buffered Set overrides leaf value
-- **WHEN** the leaf stores `key=[1] -> "old"` and an ancestor's buffer contains `Set(key=[1], "new", seq=1)`
+The covering check SHALL be performed once per level, not re-derived per prefix of the target key.
+
+#### Scenario: Buffered set overrides leaf value
+
+- **WHEN** the leaf stores `[1] -> "old"` and an ancestor's buffer holds `Set([1], "new")`
 - **THEN** `get_at(root, [1])` returns `"new"` without reaching the leaf
 
-#### Scenario: Buffered Delete masks leaf value
-- **WHEN** the leaf stores `key=[1] -> "val"` and an ancestor's buffer contains `Delete(key=[1], seq=1)`
+#### Scenario: Buffered delete masks leaf value
+
+- **WHEN** the leaf stores `[1] -> "val"` and an ancestor's buffer holds `Delete([1])`
 - **THEN** `get_at(root, [1])` returns `None`
 
-#### Scenario: Buffered DeleteSubtree masks descendant
-- **WHEN** the leaf stores `key=[1,"a"] -> "val"` and an ancestor's buffer contains `DeleteSubtree(key=[1], seq=1)`
-- **THEN** `get_at(root, [1,"a"])` returns `None` because `[1,"a"]` is prefixed by `[1]`
+#### Scenario: Tombstone masks descendant
 
-#### Scenario: Set after DeleteSubtree for same key
-- **WHEN** a node's buffer contains `DeleteSubtree(key=[1], seq=1)` and `Set(key=[1], val="new", seq=2)`
-- **THEN** `get_at(root, [1])` returns `"new"` (the `Set` has higher `seq` for the key itself)
-- **BUT** `get_at(root, [1,"a"])` returns `None` (the `DeleteSubtree` still applies to descendants)
+- **WHEN** the leaf stores `[1,"a"] -> "val"` and an ancestor holds a tombstone covering `[1]` with higher `seq`
+- **THEN** `get_at(root, [1,"a"])` returns `None`
 
-### Requirement: `$DATA` buffer resolution
-`data_internal` SHALL check the buffer at each internal node with the same logic as read-path resolution, plus additional logic to determine `has_descendants`:
-- If a `Set(data)` message is found for the target key, the data result includes `data.has_descendants`; additionally, the buffer SHALL be prefix-scanned for any `Set` messages whose keys are prefixed by the target key (indicating descendants exist in the buffer)
-- If a `Delete` message is found for the target key, `$DATA` returns `0` for the value component, but must still check for descendants (buffered `Set` messages at descendant keys, or entries in the child subtree)
-- If a `DeleteSubtree` message covers the target key and no later `Set` overrides it, `$DATA` returns `0`
+#### Scenario: Per-level cost on the common path
 
-#### Scenario: $DATA with buffered descendants
-- **WHEN** the buffer contains `Set(key=[1,"a"], val="x", seq=1)` and nothing at key `[1]`
-- **THEN** `$DATA(^VAR, [1])` reports `has_descendants = true` even though no leaf entry for `[1]` exists yet
+- **WHEN** a point read descends a path whose nodes have empty tombstone lists
+- **THEN** each level costs one binary search plus one emptiness test; no per-prefix probe loop runs
 
-#### Scenario: $DATA after DeleteSubtree
-- **WHEN** the buffer contains `DeleteSubtree(key=[1], seq=1)` and the leaf has `key=[1] -> "val"` with descendants
+### Requirement: Ancestor messages derived from the write batch
+
+`ensure_ancestors` and `update_ancestors_after_kill` SHALL be removed. When the commit path builds a batch, it SHALL emit a `Set(prefix, NodeData::with_descendants())` message for each proper prefix of each written key, then deduplicate. This SHALL involve no tree access. Ancestor messages travel and resolve like any other `Set`, merging `has_descendants` by `OR`.
+
+Ancestor messages SHALL NOT be injected upward into a parent's buffer during a flush.
+
+`has_descendants` SHALL be treated as "may have descendants": a `Delete` or tombstone does not eagerly clear ancestors' flags.
+
+#### Scenario: Ancestors derived without tree access
+
+- **WHEN** a batch contains a write to `[1,"a","b"]`
+- **THEN** `Set([1], with_descendants())` and `Set([1,"a"], with_descendants())` are added to the batch, with no read of the tree
+
+#### Scenario: Ancestor messages deduplicate
+
+- **WHEN** a transaction writes `1000` keys all prefixed by `[123]`
+- **THEN** the batch contains one ancestor message for `[123]`, not `1000`
+
+#### Scenario: No upward injection during flush
+
+- **WHEN** a `Set` message is applied to a leaf during a flush cascade
+- **THEN** no message is written into any ancestor node as part of that flush
+
+### Requirement: `$DATA` resolution
+
+`data_internal` SHALL resolve the value component as `get_at` does. For the descendants component:
+
+- a resolved `Set` with `has_descendants = false` reports no descendants
+- a resolved `Set` with `has_descendants = true` SHALL be confirmed by a single bounded prefix probe (one cursor seek to the first key strictly after the target that is prefixed by it, resolving buffers and tombstones as any scan does), because the flag is conservative
+- a highest-`seq` covering tombstone reports `0`
+
+`data_internal` SHALL NOT prefix-scan the buffer at every level of the path.
+
+#### Scenario: `$DATA` with buffered descendants
+
+- **WHEN** the buffer holds `Set([1,"a"], "x")` and the ancestor message `Set([1], with_descendants())`
+- **THEN** `$DATA(^VAR, [1])` reports `has_descendants = true`
+
+#### Scenario: `$DATA` after a conservative flag
+
+- **WHEN** `[1]` carries `has_descendants = true` but every descendant has since been deleted
+- **THEN** the prefix probe finds no descendant and `$DATA` reports no descendants
+
+#### Scenario: `$DATA` under a tombstone
+
+- **WHEN** a tombstone covering `[1]` has the highest `seq` and the leaf still holds `[1]` and its descendants
 - **THEN** `$DATA(^VAR, [1])` returns `0`
 
-### Requirement: Range scan buffer merging
-`collect_at` and cursor-based iteration SHALL merge buffered messages at every internal node on the scan path with the child's iteration results.
+#### Scenario: `$DATA` does not scan every buffer
 
-At each level, the cursor collects the buffer entries within the scan's key range. During iteration, these are merged with entries from the child subtree in sorted order:
-- Buffer entries win on key collisions (the buffer entry has the most recent state)
-- `Delete` messages suppress the corresponding key from the child subtree
-- `DeleteSubtree` messages suppress the key and all child-subtree entries whose keys are prefixed by the delete key
+- **WHEN** `$DATA` resolves a key from a buffer at level `1` of a height-`5` tree
+- **THEN** at most one prefix probe is performed, not one buffer prefix scan per level
+
+### Requirement: Range scan, `$ORDER`, and `$QUERY` buffer merging
+
+`collect_at`, `order_internal`, and `query_internal` SHALL merge buffered messages and tombstones at every internal node on the scan path.
+
+`Cursor`'s `StackEntry` SHALL hold, per level, an `Arc<Node>` pinning that node, an index `Range` naming the in-range window of its buffer, a merge position within that window, and the highest covering tombstone `seq` inherited from above. `StackEntry` consequently loses `Copy`.
+
+`StackEntry` SHALL NOT hold a borrowed slice of buffer entries: the entries live in an `Arc<Node>` owned by the `NodeCache`, which Phase B makes evictable, so a borrow cannot be held across the scan's await points. Holding the `Arc` pins the levels the cursor stands on.
+
+During iteration, buffer entries are merged with child-subtree entries in sorted order; buffer entries win on key collisions by `seq`; `Delete` suppresses the matching key; a tombstone suppresses every key in its range with lower `seq`.
+
+Because `order_internal` and `query_internal` are implemented on `Cursor`, they SHALL inherit this resolution rather than implementing their own.
 
 #### Scenario: Buffered entries appear in range scan
-- **WHEN** a range scan covers keys `[1]` through `[5]`, and an internal node's buffer contains `Set(key=[3], val="buffered", seq=1)`
-- **THEN** the range scan includes `[3] -> "buffered"` in the correct sorted position, overriding any leaf value for `[3]`
 
-#### Scenario: Buffered Delete suppresses entry in range scan
-- **WHEN** a range scan covers keys `[1]` through `[5]`, and the leaf has `[3] -> "val"`, and an ancestor's buffer contains `Delete(key=[3], seq=1)`
-- **THEN** the range scan does not include `[3]`
+- **WHEN** a scan covers `[1]` through `[5]` and an internal node's buffer holds `Set([3], "buffered")`
+- **THEN** the scan yields `[3] -> "buffered"` in sorted position, overriding any leaf value for `[3]`
 
-#### Scenario: Buffered DeleteSubtree suppresses range
-- **WHEN** a range scan covers keys `[1]` through `[5]`, and the leaf has entries at `[2]`, `[2,"a"]`, `[2,"b"]`, `[3]`, and an ancestor's buffer contains `DeleteSubtree(key=[2], seq=1)`
-- **THEN** the range scan does not include `[2]`, `[2,"a"]`, or `[2,"b"]`; it does include `[3]`
+#### Scenario: Buffered delete suppresses entry in range scan
 
-### Requirement: Split/merge buffer partitioning
-When an internal node splits, its buffer SHALL be partitioned between the two halves based on the split pivot key: entries with keys < pivot go to the left half; entries with keys >= pivot go to the right half.
+- **WHEN** a scan covers `[1]` through `[5]`, the leaf holds `[3] -> "val"`, and an ancestor's buffer holds `Delete([3])`
+- **THEN** the scan does not yield `[3]`
 
-When two sibling nodes merge, their buffers SHALL be combined via sorted merge.
+#### Scenario: Tombstone suppresses a range
+
+- **WHEN** a scan covers `[1]` through `[5]`, the leaf holds `[2]`, `[2,"a"]`, `[2,"b"]`, `[3]`, and an ancestor holds a tombstone covering `[2]`
+- **THEN** the scan yields `[3]` and none of `[2]`, `[2,"a"]`, `[2,"b"]`
+
+#### Scenario: `$ORDER` sees buffered siblings
+
+- **WHEN** a sibling exists only as a buffered `Set` and has not reached a leaf
+- **THEN** `$ORDER` returns it
+
+#### Scenario: `$ORDER` skips tombstoned siblings
+
+- **WHEN** a sibling's subtree is covered by a higher-`seq` tombstone
+- **THEN** `$ORDER` skips it
+
+### Requirement: Split and merge partitioning
+
+When an internal node splits, buffer entries with keys below the split pivot SHALL go to the left half and the rest to the right half. Tombstone ranges SHALL be clipped at the pivot and copied to whichever halves they still overlap.
+
+When two siblings merge, their buffers SHALL be combined via sorted merge and their tombstone lists concatenated; if the merged buffer exceeds its budget, a cascade runs immediately.
+
+`shrink_root_chain` SHALL flush or hand down the root's buffer and tombstones before collapsing the root.
 
 #### Scenario: Buffer partitioned on split
-- **WHEN** a node with buffer entries for keys `[1], [3], [5], [7]` splits at median `[4]`
-- **THEN** the left half's buffer contains entries for `[1], [3]`; the right half's buffer contains entries for `[5], [7]`
+
+- **WHEN** a node with buffer entries for `[1], [3], [5], [7]` splits at median `[4]`
+- **THEN** the left half holds `[1], [3]` and the right half holds `[5], [7]`; no entry appears in both
+
+#### Scenario: Tombstone clipped on split
+
+- **WHEN** a node holding a tombstone covering `[1]` through `[9]` splits at `[4]`
+- **THEN** both halves receive a tombstone clipped to their own key range, with the same `seq`; the covered range is neither lost nor widened
 
 #### Scenario: Buffers combined on merge
-- **WHEN** two sibling nodes merge, with left buffer `[Set([1], seq=1)]` and right buffer `[Set([5], seq=2)]`
-- **THEN** the merged node's buffer is `[Set([1], seq=1), Set([5], seq=2)]` (sorted)
 
-### Requirement: Ancestor maintenance via buffered messages
-The `ensure_ancestors` and `update_ancestors_after_kill` methods SHALL be removed. Ancestor (`has_descendants` flag) maintenance SHALL be handled during message application at flush time:
-- When a `Set` message is applied to a leaf and the key has parent prefixes that do not yet have entries, `Set(NodeData::with_descendants())` messages for those prefixes SHALL be injected into the appropriate parent node's buffer (or applied directly if the parent is the node currently being flushed)
-- When a `Delete` or `DeleteSubtree` removes the last descendant of a key, the ancestor's `has_descendants` flag SHALL be cleared during the same flush pass
-
-#### Scenario: Ancestor created on flush
-- **WHEN** a `Set(key=[1,"a","b"], val="x")` message is applied to a leaf and no entries exist for `[1]` or `[1,"a"]`
-- **THEN** `Set(key=[1], data=NodeData::with_descendants())` and `Set(key=[1,"a"], data=NodeData::with_descendants())` messages are injected to maintain ancestor entries
-
-#### Scenario: Ancestor cleared on last descendant deletion
-- **WHEN** a `DeleteSubtree(key=[1])` removes all entries prefixed by `[1]`, and `[1]` was the only descendant of an ancestor key
-- **THEN** the ancestor's `has_descendants` flag is cleared
+- **WHEN** two siblings merge with left buffer `[Set([1], seq=1)]` and right buffer `[Set([5], seq=2)]`
+- **THEN** the merged buffer is `[Set([1], seq=1), Set([5], seq=2)]`
 
 ### Requirement: Serialization format
-Node serialization SHALL include the `buffer` field. The serialized format appends the buffer after the existing fields (`keys`, `children`, `values`, `is_leaf`). An empty buffer serializes as a length of `0` followed by no entries. Each `BufferEntry` is serialized as `(Key, Message, u64)`.
 
-#### Scenario: Empty buffer serialization
-- **WHEN** a leaf node (empty buffer) is serialized and deserialized
-- **THEN** the deserialized node's buffer is empty; no data is lost from other fields
+Node serialization SHALL include the `buffer` and `tombstones` fields. Empty collections serialize as a length of `0`. Keys within the node are front-coded; the layout is slotted.
 
-#### Scenario: Non-empty buffer roundtrip
-- **WHEN** an internal node with 3 buffer entries is serialized and deserialized
-- **THEN** the deserialized node's buffer contains the same 3 entries in the same sorted order
+#### Scenario: Empty collections roundtrip
+
+- **WHEN** a leaf node is serialized and deserialized
+- **THEN** its `buffer` and `tombstones` are empty and no other field is lost
+
+#### Scenario: Non-empty roundtrip
+
+- **WHEN** an internal node with `3` buffer entries and `2` tombstones is serialized and deserialized
+- **THEN** both collections are restored with the same contents and order

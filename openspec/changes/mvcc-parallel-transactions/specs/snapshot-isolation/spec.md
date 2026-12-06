@@ -1,62 +1,116 @@
-## ADDED Requirements (Phase B)
+## ADDED Requirements
 
-### Requirement: Snapshot root population
-When a transaction starts via `TransactionBuilder::start`, the `Snapshot::roots` field SHALL be populated with a clone of the current `Database::roots` mapping (name to root `NodeId`). This snapshot SHALL be immutable for the lifetime of the transaction.
+Phase B.
+
+### Requirement: Snapshot root capture
+
+When a transaction starts via `TransactionBuilder::start`, `Snapshot::roots` SHALL be populated from a single `ArcSwap` load of the current root map, retaining an `Arc` to it. The map SHALL NOT be cloned entry by entry, and no lock SHALL be acquired. The snapshot SHALL be immutable for the lifetime of the transaction.
 
 #### Scenario: Snapshot captures current roots
-- **WHEN** `Database::roots` contains `{^A: 10, ^B: 20}` at the moment a transaction starts
-- **THEN** the transaction's `Snapshot.roots` contains `{^A: 10, ^B: 20}`
+
+- **WHEN** the root map contains `{^A: 10, ^B: 20}` as a transaction starts
+- **THEN** the transaction's snapshot resolves `^A` to `10` and `^B` to `20`
 
 #### Scenario: Snapshot is immutable after creation
+
 - **WHEN** another transaction commits and changes `^A`'s root from `10` to `15`
-- **THEN** the first transaction's snapshot still maps `^A` to root `10`
+- **THEN** the first transaction's snapshot still resolves `^A` to `10`
 
-### Requirement: Per-transaction root tracking
-Each `Transaction` SHALL maintain a private root map (`txn_roots`) that tracks COW root updates during the transaction. When the commit path applies a buffered write via `btree.set_at()` or `btree.kill_at()` against the private root, the returned new root `NodeId` SHALL update `txn_roots` (not `Database::roots`).
+#### Scenario: Snapshot is `O(1)`
 
-Because the Bε-tree's `buffer_write` usually only clones the root node (inserting a message into the buffer), most writes within a transaction produce a new root `NodeId` cheaply (O(1) node clone).
+- **WHEN** a transaction starts against a database with `10^4` globals
+- **THEN** capturing the snapshot performs one atomic load and no per-entry work
 
-#### Scenario: Write updates private root
-- **WHEN** the commit path calls `btree.set_at(private_root, key, val)` on `^A` and receives new root `NodeId` `25`
-- **THEN** the transaction's `txn_roots` maps `^A` to `25`; `Database::roots` still maps `^A` to `10`
+### Requirement: Snapshot roots are for reads only
 
-#### Scenario: Multiple writes accumulate roots
-- **WHEN** the commit path writes to `^A` (producing root `25`) and then to `^A` again (producing root `30`)
-- **THEN** the transaction's `txn_roots` maps `^A` to `30`
+The snapshot root SHALL be used for every read operation (`get`, `data`, `order`, `query`, `collect`). It SHALL NOT be used as the base for the commit's write application, and it SHALL NOT be used as a compare-and-swap expectation at commit.
 
-#### Scenario: Flush cascade during write updates root
-- **WHEN** a write to `^A` triggers a buffer overflow and flush cascade, producing a chain of new `NodeId`s culminating in new root `35`
-- **THEN** the transaction's `txn_roots` maps `^A` to `35`; all intermediate COW nodes are in the cache but only the final root `35` is tracked
+#### Scenario: Reads use the snapshot root
 
-### Requirement: Reads use snapshot roots
-`Transaction::get` (and other read operations: `data`, `order`, `query`, `collect`) SHALL resolve the root `NodeId` from the transaction's private root map (which starts as the snapshot roots and is updated by writes). Reads SHALL NOT consult `Database::roots`.
-
-Reads traverse the Bε-tree from the transaction's private root, resolving buffered messages at each level as specified by the buffered-writes spec.
-
-#### Scenario: Read sees own writes
-- **WHEN** a transaction sets `^A{ 1 } = "x"` (COW produces new root) and then reads `^A{ 1 }`
-- **THEN** the read returns `"x"`, traversing the transaction's private COW root (the value may be in the root's buffer or flushed to a leaf, depending on buffer capacity)
+- **WHEN** a transaction reads `^B{ 1 }` having never written to `^B`
+- **THEN** the read traverses from the root captured at transaction start, not the current live root
 
 #### Scenario: Read does not see concurrent commits
-- **WHEN** transaction A starts, then transaction B commits a write to `^A{ 2 } = "y"`, and then transaction A reads `^A{ 2 }`
-- **THEN** transaction A does not see `"y"` (it reads from its snapshot root, which predates B's commit; B's COW nodes are reachable only from B's new root, not from A's snapshot root)
 
-### Requirement: Snapshot root used for initial reads
-When a transaction reads from a global it has not yet written to, the read SHALL use the root `NodeId` captured in the snapshot at transaction start.
+- **WHEN** transaction `A` starts, transaction `B` commits a write to `^A{ 2 }`, and then `A` reads `^A{ 2 }`
+- **THEN** `A` does not see `B`'s value; `B`'s COW nodes are reachable only from `B`'s new root
 
-#### Scenario: Unmodified global uses snapshot root
-- **WHEN** a transaction has not written to `^B` and reads `^B{ 1 }`
-- **THEN** the read traverses from the root captured in the snapshot (`NodeId` `20`), not the current live root
+#### Scenario: Read sees own writes
 
-### Requirement: Commit path uses direct B-tree calls
-During commit, `Transaction::commit()` SHALL apply buffered writes by calling `btree.set_at()` / `btree.kill_at()` directly against the transaction's private root chain. It SHALL NOT go through `Database::set_with_txn()` / `kill_with_txn()`. This ensures intermediate COW roots remain private to the transaction until the atomic root swap.
+- **WHEN** a transaction sets `^A{ 1 } = "x"` and then reads `^A{ 1 }`
+- **THEN** the read returns `"x"` from the transaction's write buffer
 
-Under the Bε-tree, each call to `set_at` inserts a message into the private root's buffer (COW-cloning the root). If the buffer overflows, the flush cascade produces additional COW nodes; all of these are private to the transaction until the root swap.
+#### Scenario: Read sees own writes in order
 
-#### Scenario: Commit applies writes to private root
-- **WHEN** a transaction with buffered writes to `^A` commits
-- **THEN** the commit path calls `btree.set_at(txn_roots[^A], ...)` sequentially for each write, threading the returned root into the next call; `Database::roots` is not touched until the atomic swap step
+- **WHEN** a transaction sets `^A{ 1,"x" } = 1`, kills `^A{ 1 }`, and then reads `^A{ 1,"x" }`
+- **THEN** the read returns `None`, because buffered reads resolve by tick rather than letting any buffered write outrank a later kill of its ancestor
 
-#### Scenario: Private COW nodes invisible to other transactions
-- **WHEN** transaction A applies writes during commit, creating COW nodes `[25, 26, 27]` with final root `27`
-- **THEN** transactions B and C (which hold older snapshot roots) cannot reach nodes `25`, `26`, or `27` from their snapshot roots; those nodes are only reachable via root `27`, which is not in `Database::roots` until A's root swap completes
+### Requirement: Writes rebase onto the current root
+
+At commit, for each global the transaction modified, the commit path SHALL take that global's apply lock, read the **current** root from the live root map, apply the batch against that root, and install the result. A root that changed since the transaction's snapshot SHALL NOT be treated as a conflict.
+
+The system SHALL NOT compare-and-swap the root from the snapshot value, and SHALL NOT fail a commit because the root moved.
+
+#### Scenario: Disjoint writes to the same global both commit
+
+- **WHEN** transaction `A` writes `^PATIENT{ 1,"NAME" }` and transaction `B` writes `^PATIENT{ 999,"DOB" }`, both from the same snapshot root, and both commit
+- **THEN** both commits succeed; neither aborts, and both writes are present afterwards
+
+#### Scenario: Rebase onto a moved root
+
+- **WHEN** transaction `A` snapshotted `^X` at root `10`, transaction `B` commits moving it to `25`, and then `A` commits
+- **THEN** `A` applies its batch to root `25` and installs the result; `A` does not receive a write conflict
+
+#### Scenario: Overlapping keys still conflict
+
+- **WHEN** transaction `A` and transaction `B` both write `^X{ 1 }` and `B` commits first
+- **THEN** `A`'s validation fails with a write conflict; the conflict is detected at key level, not at root level
+
+### Requirement: Correctness of rebasing
+
+Rebasing SHALL NOT make the outcome depend on the order in which commits take a global's apply lock. Resolution SHALL follow the commit LSN, which the WAL append assigns, so two commits applied in either order resolve identically.
+
+Rebasing is admissible because validation has already established that no other transaction committed a write to any key in this transaction's write set since its snapshot, and because a batch of messages applies identically to any root of the same tree.
+
+#### Scenario: Validation precedes apply
+
+- **WHEN** a commit reaches the apply step
+- **THEN** its write set has already been validated and recorded, so no concurrently committed transaction wrote any key it writes
+
+#### Scenario: Kill not covered by key-level validation
+
+- **WHEN** transaction `A` kills `^FOO{ 1 }` and transaction `B` concurrently inserts `^FOO{ 1,"x" }`, and `B` commits first so it holds the lower LSN
+- **THEN** both commit, `A`'s tombstone carries the higher `seq` and suppresses `B`'s insert, and the outcome matches commit order; a caller that wants to be told rather than resolved can select `ConflictStrategy::AbortOnKill`
+
+#### Scenario: Kill loses to a later insert
+
+- **WHEN** transaction `A` kills `^FOO{ 1 }` and commits, and transaction `B` then commits an insert of `^FOO{ 1,"x" }` with a higher LSN
+- **THEN** `^FOO{ 1,"x" }` is present afterwards, whichever order the two batches reached `^FOO`'s apply lock in
+
+### Requirement: Per-global apply locks
+
+The system SHALL hold a per-global apply lock (sharded by `Name`) across the read of the current root, the batch application, and the installation of the new root. The critical section SHALL perform no disk I/O in the non-cascading case.
+
+#### Scenario: Apply critical section is short
+
+- **WHEN** a commit applies a batch that does not overflow the root's buffer
+- **THEN** the critical section performs one node clone and one map replace, with no page read or write
+
+#### Scenario: Disjoint globals do not contend
+
+- **WHEN** transaction `A` commits to `^X` and transaction `B` commits to `^Y` concurrently
+- **THEN** they take different apply locks and do not block each other
+
+#### Scenario: Cascade runs outside the commit
+
+- **WHEN** a batch application causes the root's buffer to exceed its budget
+- **THEN** a cascade is queued for the background flusher; the commit does not run the cascade unless buffer memory exceeds the high-water mark
+
+### Requirement: Private COW nodes are invisible before installation
+
+COW nodes created during a commit's apply step SHALL be unreachable from any other transaction's snapshot root until the new root is installed.
+
+#### Scenario: Private nodes unreachable
+
+- **WHEN** transaction `A` creates COW nodes `[25, 26, 27]` with final root `27`
+- **THEN** transactions holding older snapshot roots cannot reach `25`, `26`, or `27`, because those nodes are reachable only via root `27`, which is not in the live root map until installation completes
