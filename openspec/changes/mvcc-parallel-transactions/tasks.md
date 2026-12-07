@@ -4,7 +4,7 @@ Phase 0 lands before any tree-structure work so that Phase A is measured against
 
 ### P0.1 Baseline capture
 
-- [ ] P0.1.1 Add benchmarks for: random single-key writes; bulk commit (`10^4` keys in one transaction); `KILL` of a `10^5`-entry subtree; point reads; `$ORDER` loop over `10^5` siblings; `$DATA`; range scan of `10^5` entries
+- [ ] P0.1.1 Add benchmarks for: random single-key writes; bulk commit (`10^4` keys in one transaction); `@kill` of a `10^5`-entry subtree; point reads; `order` loop over `10^5` siblings; `data`; range scan of `10^5` entries
 - [ ] P0.1.2 Each benchmark runs in two configurations: memory-resident, and with a dataset deliberately larger than `max_memory_bytes` (the latter is the configuration the gates are judged on)
 - [ ] P0.1.3 Record the pre-change numbers in the change directory as the Phase 0 baseline
 
@@ -14,7 +14,7 @@ Lands before the batch work: `Batch::build` depends on it, and the Bε-tree's to
 
 - [ ] P0.2.1 Change `Transaction::writes` to `BTreeMap<(Name, Key), (Tick, WriteOp)>` with a per-transaction `Tick` counter incremented on every `set`, `delete`, and `kill`; remove `deleted_subtrees` and fold `KillSubtree` into the buffer with its tick
 - [ ] P0.2.2 Resolve buffered reads by tick in `Transaction::get`, `data`, `order`, `query`, and `collect`; a buffered write no longer unconditionally outranks a buffered kill of its ancestor
-- [ ] P0.2.3 Verify `SET ^A(1,"x")` then `KILL ^A(1)` leaves `^A(1,"x")` absent, inside the transaction and after commit; verify the reverse order leaves it present; verify nested kills
+- [ ] P0.2.3 Verify `@set ^A{1, "x"} 1` then `@kill ^A{1}` leaves `^A{1, "x"}` absent, inside the transaction and after commit; verify the reverse order leaves it present; verify nested kills
 - [ ] P0.2.4 Expect existing tests that assert "buffered sets after kills are visible" to fail; they encode the bug, so update them and record the semantic change in the commit message
 
 ### P0.3 Batch apply at commit
@@ -41,17 +41,17 @@ Lands before the batch work: `Batch::build` depends on it, and the Bε-tree's to
 - [ ] P0.5.1 Remove `old: Option<NodeData>` from `WalRecord::Set`; bump the WAL format version
 - [ ] P0.5.2 Remove the pre-write `get_internal` descent that existed only to capture `old`
 - [ ] P0.5.3 Replace `WalRecord::KillEntry` (one record per deleted key) with `WalRecord::KillSubtree { txn_id, name, key }`; update recovery to replay it through `kill_at`
-- [ ] P0.5.4 Remove the `collect_at` subtree walk from the kill path; a `KILL` no longer reads its subtree to log it
+- [ ] P0.5.4 Remove the `collect_at` subtree walk from the kill path; a `@kill` no longer reads its subtree to log it
 - [ ] P0.5.5 Add `Lsn(u64)` as a newtype; add `WalWriter::append_batch(&[WalRecord]) -> Result<Lsn>`: one channel round trip and one reply per commit instead of per record
 - [ ] P0.5.6 Assign the commit LSN **inside** `append_batch`, at the log's ordering point, stamp it into the records written, and return it; there is no separate LSN counter read before the append, so the log order, the `seq` the tree resolves by, and the order recovery replays in are one order
 - [ ] P0.5.7 Have recovery read the `Lsn` back from each record rather than inferring it from replay position; verify a replayed database resolves every key exactly as it did before the crash
-- [ ] P0.5.8 Verify `KILL` of a `10^5`-entry subtree writes one WAL record
+- [ ] P0.5.8 Verify `@kill` of a `10^5`-entry subtree writes one WAL record
 
-### P0.6 Cursor-based `$ORDER` and `$QUERY`
+### P0.6 Cursor-based `order` and `query`
 
 - [ ] P0.6.1 Reimplement `order_internal` on `Cursor` (seek once, then advance) instead of `find_successor_with_prefix` per step; remove `order_skip_same`'s repeated descents
 - [ ] P0.6.2 Reimplement `query_internal` on `Cursor`
-- [ ] P0.6.3 Verify an `$ORDER` loop over `N` siblings performs `O(N)` total node accesses, not `O(N * height)`
+- [ ] P0.6.3 Verify an `order` loop over `N` siblings performs `O(N)` total node accesses, not `O(N * height)`
 
 ### P0.7 Root map and conflict validation
 
@@ -115,11 +115,11 @@ Lands before the batch work: `Batch::build` depends on it, and the Bε-tree's to
 - [ ] A3.6 Recurse when the receiving child's buffer exceeds its budget; propagate splits upward
 - [ ] A3.7 Implement `BTree::apply_messages_to_leaf(&self, leaf_id, msgs) -> Result<NodeId>`: `Set` inserts or updates in sorted position, `Delete` removes, then check overflow and split, or underflow and signal merge
 - [ ] A3.7a Enqueue `GcCandidate::Blob` wherever a `BlobId`'s single logical reference is dropped: a `Set` or `Delete` applied over a leaf value holding one, a merge or flush dropping a lower-`seq` `Set` superseded by a higher-`seq` one, and a tombstone removing a covered leaf key. Never free a blob extent inline; an older snapshot may still read the superseded version
-- [ ] A3.8 Message resolution within a batch: highest `seq` wins per key; a covering tombstone suppresses a descendant `Set` **only when the tombstone's `seq` is strictly higher**. Both intra-transaction kill orderings are already settled by `Batch::build` (P0.2), so equal `seq` means the `Set` survives and `SET` then `KILL` never reaches the tree as a pair; blanket annihilation of descendants is incorrect
+- [ ] A3.8 Message resolution within a batch: highest `seq` wins per key; a covering tombstone suppresses a descendant `Set` **only when the tombstone's `seq` is strictly higher**. Both intra-transaction kill orderings are already settled by `Batch::build` (P0.2), so equal `seq` means the `Set` survives and `@set` then `@kill` never reaches the tree as a pair; blanket annihilation of descendants is incorrect
 - [ ] A3.9 Rewrite `BTree::set_at` as a single-entry `apply_batch`; rewrite `BTree::kill_at` to append a tombstone range
 - [ ] A3.10 Remove `set_at_node`, `insert_non_full`, `insert_non_full_with_data`, and the direct-traversal parts of `set_internal`
 - [ ] A3.11 Remove `kill_internal`, `remove_prefix_range`, and their helpers
-- [ ] A3.12 Remove `ensure_ancestors` and `update_ancestors_after_kill`; `has_descendants` becomes conservative ("may have descendants"), verified lazily by `$DATA` rather than cleared eagerly on delete
+- [ ] A3.12 Remove `ensure_ancestors` and `update_ancestors_after_kill`; `has_descendants` becomes conservative ("may have descendants"), verified lazily by `data` rather than cleared eagerly on delete
 - [ ] A3.13 Verify existing B-tree tests pass: single-key insert, bulk insert, splits at multiple levels, insert into empty tree, duplicate key update
 
 ### A4. Read path with buffer and tombstone resolution
@@ -133,8 +133,8 @@ Lands before the batch work: `Batch::build` depends on it, and the Bε-tree's to
 - [ ] A4.6 Verify: point reads return `None` for a buffered `Delete` over a live leaf key
 - [ ] A4.7 Verify: point reads return `None` under a covering tombstone, and return the value when a higher-`seq` `Set` overrides it
 - [ ] A4.8 Verify: range scans merge buffered entries with leaf entries in the correct order, and tombstones suppress whole ranges
-- [ ] A4.9 Verify: `$ORDER` and `$QUERY` skip buffered-deleted and tombstoned siblings, and see buffered-only siblings
-- [ ] A4.10 Verify: `$DATA` reports `has_descendants` when descendants exist only as buffered `Set` messages, and `0` under a covering tombstone
+- [ ] A4.9 Verify: `order` and `query` skip buffered-deleted and tombstoned siblings, and see buffered-only siblings
+- [ ] A4.10 Verify: `data` reports `has_descendants` when descendants exist only as buffered `Set` messages, and `0` under a covering tombstone
 - [ ] A4.11 Verify: the per-level read cost is one binary search when `tombstones` is empty (assert no prefix-probe loop on the common path)
 
 ### A5. Split and merge
@@ -148,14 +148,14 @@ Lands before the batch work: `Batch::build` depends on it, and the Bε-tree's to
 ### A6. Phase A gate
 
 - [ ] A6.1 Run the full test suite
-- [ ] A6.2 Add targeted Bε-tree tests: write `N` keys then read all back (unflushed, resolved from buffers); write enough to trigger cascades then read all back; interleave writes and reads; write then `KILL` then read; write, flush, write more, verify both leaf and buffer values; range scan spanning buffers and leaves; `$DATA` with ancestors only in buffers; `KILL` covering whole children (pivot-level subtree drop); large values via blob extents; both intra-transaction kill orderings from P0.2 re-verified through the buffered path; a batch stamped with a lower `Lsn` merged after one stamped higher
+- [ ] A6.2 Add targeted Bε-tree tests: write `N` keys then read all back (unflushed, resolved from buffers); write enough to trigger cascades then read all back; interleave writes and reads; write then `@kill` then read; write, flush, write more, verify both leaf and buffer values; range scan spanning buffers and leaves; `data` with ancestors only in buffers; `@kill` covering whole children (pivot-level subtree drop); large values via blob extents; both intra-transaction kill orderings from P0.2 re-verified through the buffered path; a batch stamped with a lower `Lsn` merged after one stamped higher
 - [ ] A6.3 Re-run the P0.1 benchmarks on the **larger-than-memory** configuration against the Phase 0 baseline and meet every gate below; Phase A does not land otherwise, because behavioral specs cannot catch a performance inversion:
   - Random single-key write throughput: at least `3x`
   - Bulk commit throughput (`10^4` keys per transaction): at least `3x`
-  - `KILL` of a `10^5`-entry subtree: at least `10x`
+  - `@kill` of a `10^5`-entry subtree: at least `10x`
   - Point read: no worse than `10%` slower
-  - `$ORDER` loop over `10^5` siblings: no worse than `5%` slower
-  - `$DATA`: no worse than `10%` slower
+  - `order` loop over `10^5` siblings: no worse than `5%` slower
+  - `data`: no worse than `10%` slower
   - Range scan of `10^5` entries: no worse than `10%` slower
 
 ## Phase B: COW MVCC

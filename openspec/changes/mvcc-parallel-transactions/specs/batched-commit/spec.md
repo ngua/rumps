@@ -121,7 +121,7 @@ The system SHALL run a background checkpointer that flushes dirty data pages, wr
 
 ### Requirement: Logical subtree kill records
 
-A `KILL` SHALL be logged as a single `WalRecord::KillSubtree { txn_id, name, key }` record. The per-entry `WalRecord::KillEntry` record SHALL be removed. The kill path SHALL NOT walk the subtree in order to log it.
+A `@kill` SHALL be logged as a single `WalRecord::KillSubtree { txn_id, name, key }` record. The per-entry `WalRecord::KillEntry` record SHALL be removed. The kill path SHALL NOT walk the subtree in order to log it.
 
 #### Scenario: One record per kill
 
@@ -248,18 +248,18 @@ Under `Abort` and `Overwrite`, kill-range overlap SHALL NOT be a conflict; the o
 - **WHEN** a transaction with `AbortOnKill` validates in a window during which no kill has committed
 - **THEN** the retained kill-range list is empty and validation performs the same work as `Abort`
 
-### Requirement: Cursor-based `$ORDER` and `$QUERY`
+### Requirement: Cursor-based `order` and `query`
 
 `order_internal` and `query_internal` SHALL be implemented on `Cursor` (seek once, then advance). They SHALL NOT perform a fresh root-to-leaf descent per step.
 
-#### Scenario: `$ORDER` loop cost
+#### Scenario: `order` loop cost
 
-- **WHEN** an `$ORDER` loop iterates over `N` siblings
+- **WHEN** an `order` loop iterates over `N` siblings
 - **THEN** total node accesses are `O(N)`, not `O(N * height)`
 
-#### Scenario: `$QUERY` traversal cost
+#### Scenario: `query` traversal cost
 
-- **WHEN** `$QUERY` walks `N` successive keys
+- **WHEN** `query` walks `N` successive keys
 - **THEN** each step is `O(1)` amortized rather than `O(height)`
 
 ### Requirement: File I/O off the async runtime

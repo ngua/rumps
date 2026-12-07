@@ -4,11 +4,11 @@ The B-tree currently mutates shared nodes in-place via `NodeCache::modify` (`Das
 
 The WAL is already concurrent-safe (mpsc channel + group commit). Conflict detection (`validate_and_record`) is atomic under a write lock. The gap is between validation and the apply phase: two transactions that pass validation can race on B-tree mutations and root updates for the same global.
 
-Separately, the transaction write buffer (`BTreeMap<(Name, Key), WriteOp>` plus a `deleted_subtrees` set) records no order between a `KILL` and writes to its descendants, so `SET ^A(1,"x")` followed by `KILL ^A(1)` leaves `^A(1,"x")` visible. That is wrong in MUMPS, and it is the premise the Bε-tree's tombstone resolution would otherwise be built on, so it is fixed in Phase 0 (Decision 1b) before the storage format changes.
+Separately, the transaction write buffer (`BTreeMap<(Name, Key), WriteOp>` plus a `deleted_subtrees` set) records no order between a `@kill` and writes to its descendants, so `@set ^A{1, "x"} 1` followed by `@kill ^A{1}` leaves `^A{1, "x"}` visible. That is wrong in MUMPS, and it is the premise the Bε-tree's tombstone resolution would otherwise be built on, so it is fixed in Phase 0 (Decision 1b) before the storage format changes.
 
 This change is split into three phases:
 
-- **Phase 0** (engine): changes that are independent of the tree structure and that dominate commit cost today; batch apply at commit, WAL-only commit durability with a background checkpointer, a redo-only WAL with logical subtree kills, cursor-based `$ORDER`/`$QUERY`, fingerprint-based conflict validation, and an `ArcSwap` root map. These establish the honest baseline the Bε-tree is measured against.
+- **Phase 0** (engine): changes that are independent of the tree structure and that dominate commit cost today; batch apply at commit, WAL-only commit durability with a background checkpointer, a redo-only WAL with logical subtree kills, cursor-based `order`/`query`, fingerprint-based conflict validation, and an `ArcSwap` root map. These establish the honest baseline the Bε-tree is measured against.
 - **Phase A** (Bε-tree): replace the standard B-tree with a Bε-tree (fractal tree) that buffers writes at internal nodes. Changes the tree structure, the key encoding, and all traversal/mutation code, but not the concurrency model (still in-place mutation via `DashMap`).
 - **Phase B** (COW MVCC): convert the Bε-tree from in-place mutation to copy-on-write, wire up snapshot isolation, add epoch-based GC, and revise the commit protocol for parallel commits.
 
@@ -20,8 +20,8 @@ This change is split into three phases:
 - True snapshot isolation: each transaction reads from a frozen point-in-time view of the tree
 - Parallel commits **within a single global**, not only across globals; MUMPS schemas concentrate all data in a handful of very large globals, so cross-global parallelism alone is close to worthless
 - Commit latency bounded by one WAL fsync; no data-page writes, bitmap writes, registry writes, or data-file fsync on the commit path
-- No read regression: point reads, `$DATA`, `$ORDER`, `$QUERY`, and range scans must not regress measurably
-- MUMPS-correct ordering: a `KILL` is ordered against writes to its descendants both within a transaction (by tick) and across transactions (by commit LSN), and the resolution is identical at runtime and after recovery
+- No read regression: point reads, `data`, `order`, `query`, and range scans must not regress measurably
+- MUMPS-correct ordering: a `@kill` is ordered against writes to its descendants both within a transaction (by tick) and across transactions (by commit LSN), and the resolution is identical at runtime and after recovery
 - Structural sharing (Phase B): unmodified subtrees are shared across snapshots via `Arc<Node>`, not copied
 - Incremental: each phase leaves the system correct and testable independently
 
@@ -54,7 +54,7 @@ pub(crate) struct Batch {
 }
 ```
 
-A `&[BufferEntry]` **cannot** express a commit, because a subtree delete is deliberately not a `Message` variant (Decision 7); a `KILL` is a `Tombstone`. The two collections must therefore travel together, and `Batch` is what carries the invariants the tree relies on: entries sorted and deduplicated by key, tombstones sorted and disjoint, and one `lsn` for the whole commit. `Batch::build(lsn, writes) -> Result<Batch>` is the only constructor, so an unsorted or multiply-keyed batch is unrepresentable rather than merely forbidden by prose.
+A `&[BufferEntry]` **cannot** express a commit, because a subtree delete is deliberately not a `Message` variant (Decision 7); a `@kill` is a `Tombstone`. The two collections must therefore travel together, and `Batch` is what carries the invariants the tree relies on: entries sorted and deduplicated by key, tombstones sorted and disjoint, and one `lsn` for the whole commit. `Batch::build(lsn, writes) -> Result<Batch>` is the only constructor, so an unsorted or multiply-keyed batch is unrepresentable rather than merely forbidden by prose.
 
 In Phase 0 `apply_batch` walks the tree once per batch; in Phase A it becomes a single sorted merge into the root's buffer followed by at most one cascade.
 
@@ -68,20 +68,20 @@ Batching makes the cost `O(1)` root modifications per global per commit, and it 
 
 ### 1b. The write buffer records intra-transaction order
 
-**Decision**: `Transaction::writes` becomes `BTreeMap<(Name, Key), (Tick, WriteOp)>`, where `Tick` is a per-transaction monotonic counter incremented on every `set` / `delete` / `kill`. `Transaction::deleted_subtrees` is removed; a `KILL` is just `WriteOp::KillSubtree` with its `Tick`. `Batch::build` resolves kill-versus-descendant ordering from the ticks, so the batch it produces needs no intra-commit disambiguation and the whole commit carries one `lsn`.
+**Decision**: `Transaction::writes` becomes `BTreeMap<(Name, Key), (Tick, WriteOp)>`, where `Tick` is a per-transaction monotonic counter incremented on every `set` / `delete` / `kill`. `Transaction::deleted_subtrees` is removed; a `@kill` is just `WriteOp::KillSubtree` with its `Tick`. `Batch::build` resolves kill-versus-descendant ordering from the ticks, so the batch it produces needs no intra-commit disambiguation and the whole commit carries one `lsn`.
 
 **Why**: this is a correctness bug in the current engine, and the rest of the plan silently depends on it being fixed.
 
-The write buffer is keyed by `(Name, Key)`, so it deduplicates and orders writes to **the same key**. It records nothing about the order of a `KILL` relative to writes to its **descendants**, which are different keys. `Transaction::kill` inserts `KillSubtree` at the killed key and leaves every already-buffered descendant `Set` in place; `Transaction::get` then documents "buffered writes always take precedence (sets after kills are visible)". So today:
+The write buffer is keyed by `(Name, Key)`, so it deduplicates and orders writes to **the same key**. It records nothing about the order of a `@kill` relative to writes to its **descendants**, which are different keys. `Transaction::kill` inserts `KillSubtree` at the killed key and leaves every already-buffered descendant `Set` in place; `Transaction::get` then documents "buffered writes always take precedence (sets after kills are visible)". So today:
 
 ```
-SET ^A(1,"x")=1
-KILL ^A(1)          ; must remove ^A(1,"x")
+@set ^A{1, "x"} 1
+@kill ^A{1}          ; must remove ^A{1, "x"}
 ```
 
-leaves `^A(1,"x")` visible both inside the transaction and after commit. That is wrong in MUMPS, where the two commands are ordered.
+leaves `^A{1, "x"}` visible both inside the transaction and after commit. That is wrong in MUMPS, where the two commands are ordered.
 
-Decision 9 asserts the opposite premise: "the batch is built from the transaction's write buffer, which has already resolved the ordering, so the tombstone and the surviving `Set` carry the same `seq` and the `Set` wins by construction". That reasoning is only valid for `KILL` **then** `SET`. With a single `seq` per commit and "a tombstone suppresses only a strictly lower `seq`", `SET` then `KILL` resolves the same way as `KILL` then `SET`; the `Set` wins in both directions. Building the Bε-tree's tombstone resolution on top of that premise would bake a MUMPS semantic violation into the new storage format, which is the one thing a format change must not do.
+Decision 9 asserts the opposite premise: "the batch is built from the transaction's write buffer, which has already resolved the ordering, so the tombstone and the surviving `Set` carry the same `seq` and the `Set` wins by construction". That reasoning is only valid for `@kill` **then** `@set`. With a single `seq` per commit and "a tombstone suppresses only a strictly lower `seq`", `@set` then `@kill` resolves the same way as `@kill` then `@set`; the `Set` wins in both directions. Building the Bε-tree's tombstone resolution on top of that premise would bake a MUMPS semantic violation into the new storage format, which is the one thing a format change must not do.
 
 **Resolution rule** in `Batch::build`, per `(name, killed_key)` with `WriteOp::KillSubtree` at tick `t`:
 
@@ -91,7 +91,7 @@ Decision 9 asserts the opposite premise: "the batch is built from the transactio
 
 Nested kills resolve the same way, the inner kill being a descendant write of the outer. The result is a batch whose entries and tombstones are already mutually consistent, so every message in the commit can carry one `lsn` and the "strictly higher `seq` suppresses" rule in the tree never has to adjudicate two messages from the same transaction.
 
-**Consequence**: `Transaction::get`, `data`, `order`, `query`, and `collect` resolve buffered reads by tick as well, so a transaction observes its own `KILL` the way MUMPS specifies. The `(Tick, WriteOp)` pair is what makes that possible; the fix is not expressible while the buffer stores a bare `WriteOp`.
+**Consequence**: `Transaction::get`, `data`, `order`, `query`, and `collect` resolve buffered reads by tick as well, so a transaction observes its own `@kill` the way MUMPS specifies. The `(Tick, WriteOp)` pair is what makes that possible; the fix is not expressible while the buffer stores a bare `WriteOp`.
 
 ### 2. WAL-only commit durability; background checkpointer
 
@@ -123,18 +123,18 @@ It is also what makes large Bε-tree nodes (Decision 5) affordable. Without this
 
 **Why**: `old` exists for undo on abort. Under COW with WAL-before-install, an aborted or crashed transaction never modified the shared tree, so undo is dead weight; and capturing `old` costs a **full root-to-leaf descent per write** in `set_with_txn`.
 
-`KillEntry` is worse: `kill_with_txn` collects the entire subtree via `collect_at` before the kill, then emits one WAL record per entry. A `KILL` of a `10^6`-entry subtree reads `10^6` entries and writes `10^6` records; the Bε-tree's `DeleteSubtree` message makes the tree operation `O(1)` while the WAL path stays `O(subtree)`, defeating the point entirely.
+`KillEntry` is worse: `kill_with_txn` collects the entire subtree via `collect_at` before the kill, then emits one WAL record per entry. A `@kill` of a `10^6`-entry subtree reads `10^6` entries and writes `10^6` records; the Bε-tree's `DeleteSubtree` message makes the tree operation `O(1)` while the WAL path stays `O(subtree)`, defeating the point entirely.
 
 `append` currently clones the record (a full `Name` + `Key` + `NodeData` clone) and does an mpsc send plus a oneshot round trip **per record**, so an `N`-write commit costs `N` task wakeups.
 
 **Alternatives considered**:
 - *Keep the undo fields for abort-time rollback*: unnecessary under COW, and the cost is paid on every write whether or not the transaction aborts.
 
-### 4. `$ORDER` and `$QUERY` on `Cursor`; `ArcSwap` roots; fingerprint conflict validation
+### 4. `order` and `query` on `Cursor`; `ArcSwap` roots; fingerprint conflict validation
 
 **Decision**: three independent hot-path fixes.
 
-**`$ORDER`/`$QUERY`**: `order_internal` and `query_internal` are reimplemented on `Cursor` (seek once, then advance) instead of `find_successor_with_prefix`, which performs a fresh root-to-leaf descent per step; `order_skip_same` loops doing more of them. The idiomatic MUMPS loop `S X=$O(^A(X))` is therefore `O(height)` per iteration today and should be `O(1)` amortized. These are the hottest MUMPS operations in real code.
+**`order`/`query`**: `order_internal` and `query_internal` are reimplemented on `Cursor` (seek once, then advance) instead of `find_successor_with_prefix`, which performs a fresh root-to-leaf descent per step; `order_skip_same` loops doing more of them. The idiomatic iteration pattern; repeatedly calling `db.order(&name, &prefix, Some(&last))` to walk successive subscripts; is therefore `O(height)` per step today and should be `O(1)` amortized. These are the hottest operations in real workloads.
 
 **`Database::roots`**: `Arc<RwLock<BTreeMap<Name, NodeId>>>` becomes `ArcSwap<Arc<BTreeMap<Name, NodeId>>>`. Every read operation currently takes `roots.read().await`, a cache-line bounce per read under concurrency. With `ArcSwap`, snapshotting the root map is a single atomic load with no lock and no clone, and installing new roots is a copy-on-write replace under a commit mutex. The map holds one entry per global, so the replace is cheap.
 
@@ -159,11 +159,11 @@ pub enum ConflictStrategy {
 
 **`Overwrite` skips validation but still records.** The fingerprint map is both the validation input and the record of who wrote what, so "skip validation" and "skip recording" are one line apart in an implementation and a plausible reading of the original "validation is skipped". They are not interchangeable: if an `Overwrite` transaction does not record its writes, a concurrent `Abort` transaction writing the same key sees no conflict and commits, and whichever applies second silently discards the other's update. The current implementation already records unconditionally; the spec has to say so, because the fingerprint rewrite is an opportunity to lose that.
 
-**Why `AbortOnKill`**: key-level fingerprint validation cannot see a conflict between a `KILL` and an insert into the killed range; the two touch different keys. The `snapshot-isolation` spec documents the resolution (the later LSN wins, so the outcome matches commit order) and under snapshot isolation that is admissible, since every outcome corresponds to some serial order and write skew is an accepted non-goal. But for a MUMPS workload it is the one blind spot users are likely to be surprised by:
+**Why `AbortOnKill`**: key-level fingerprint validation cannot see a conflict between a `@kill` and an insert into the killed range; the two touch different keys. The `snapshot-isolation` spec documents the resolution (the later LSN wins, so the outcome matches commit order) and under snapshot isolation that is admissible, since every outcome corresponds to some serial order and write skew is an accepted non-goal. But for a MUMPS workload it is the one blind spot users are likely to be surprised by:
 
 ```
-A: KILL ^ORDER(42)                 ; discharge the patient
-B: SET ^ORDER(42,"ITEM",7)="x"     ; add an item
+A: @kill ^ORDER{42}                 ; discharge the patient
+B: @set ^ORDER{42, "ITEM", 7} "x"     ; add an item
 ```
 
 Both commit. If `A` has the higher LSN the item vanishes; if `B` does, an item survives under a discharged order. Neither is corruption, and both are legal snapshot isolation, but a caller who wants to be told rather than guess currently has no way to ask.
@@ -219,7 +219,7 @@ The encoding must satisfy three properties, and they are the properties the rest
 2. **Prefix-free per subscript**: no encoded subscript is a byte-prefix of a different encoded subscript. Strings and JSON are therefore **self-terminating**, not raw bytes: escape `0x00` as `0x00 0xFF` and terminate with `0x00 0x00`. Without this, `enc(["AB"])` is a byte-prefix of `enc(["ABC"])`.
 3. **Prefix-closed over descendants**: `b` is a descendant of `a` **iff** `enc(a)` is a byte-prefix of `enc(b)`. This follows from `2` and is what makes a subtree a contiguous byte range.
 
-Property `3` is what the whole tombstone design rests on, and property `2` is what buys it. A `KILL` of key `a` becomes the half-open range `[enc(a), succ(enc(a)))`, where `succ` is `EncodedKey::prefix_successor`: the shortest byte string greater than every extension of `enc(a)`, formed by incrementing the last byte below `0xFF` and truncating. Because every encoding ends in the `0x00 0x00` terminator or a fixed-width tag payload, `succ` always exists and never needs an `0xFF` sentinel suffix. Without properties `2` and `3` stated and tested, `KILL ^A("AB")` silently deletes `^A("ABC")`, and no amount of correct tree code recovers from that.
+Property `3` is what the whole tombstone design rests on, and property `2` is what buys it. A `@kill` of key `a` becomes the half-open range `[enc(a), succ(enc(a)))`, where `succ` is `EncodedKey::prefix_successor`: the shortest byte string greater than every extension of `enc(a)`, formed by incrementing the last byte below `0xFF` and truncating. Because every encoding ends in the `0x00 0x00` terminator or a fixed-width tag payload, `succ` always exists and never needs an `0xFF` sentinel suffix. Without properties `2` and `3` stated and tested, `@kill ^A{"AB"}` silently deletes `^A{"ABC"}`, and no amount of correct tree code recovers from that.
 
 Per-variant encodings, fixing the cases that are otherwise ambiguous:
 
@@ -282,9 +282,9 @@ Event `4` is the pivot-level subtree drop (Decision 11), where the whole point i
 
 Because the write buffer is keyed by `(Name, Key)` and `Batch::build` has already resolved kill-versus-descendant order by tick (Decision 1b), there is at most one message per key per commit, so one `Lsn` per commit suffices; it is a field of `Batch`, not of each entry's construction site.
 
-**Consequence: apply order need not match LSN order.** Two commits can be stamped `5` and `6` and reach a global's apply lock in either order. This is correct and is the point of resolving by LSN rather than by arrival: a sorted merge is order-insensitive, "highest `seq` wins" is order-insensitive, and validation has already excluded two commits writing the same key. The one cross-transaction interaction that remains, a `KILL` in one commit against a descendant `SET` in another, resolves by LSN and therefore by **commit order**, identically at runtime and in recovery, whichever order the two commits happened to take the lock in. An implementation must not assume a node's buffer receives messages in ascending `seq`.
+**Consequence: apply order need not match LSN order.** Two commits can be stamped `5` and `6` and reach a global's apply lock in either order. This is correct and is the point of resolving by LSN rather than by arrival: a sorted merge is order-insensitive, "highest `seq` wins" is order-insensitive, and validation has already excluded two commits writing the same key. The one cross-transaction interaction that remains, a `@kill` in one commit against a descendant `@set` in another, resolves by LSN and therefore by **commit order**, identically at runtime and in recovery, whichever order the two commits happened to take the lock in. An implementation must not assume a node's buffer receives messages in ascending `seq`.
 
-**Consequence**: subtree-delete resolution is by `seq`, not absolute. A tombstone suppresses a descendant `Set` only when the tombstone's `seq` is strictly higher. `KILL ^A(1)` followed by `SET ^A(1,"x")=1` in the same transaction is legal MUMPS and the `SET` survives; the reverse order must lose the `SET`. Both directions are settled in `Batch::build` by tick, not in the tree by `seq` (Decision 1b).
+**Consequence**: subtree-delete resolution is by `seq`, not absolute. A tombstone suppresses a descendant `Set` only when the tombstone's `seq` is strictly higher. `@kill ^A{1}` followed by `@set ^A{1, "x"} 1` in the same transaction is legal MUMPS and the `@set` survives; the reverse order must lose the `@set`. Both directions are settled in `Batch::build` by tick, not in the tree by `seq` (Decision 1b).
 
 ### 10. Write path: batched buffer insertion plus flush cascade
 
@@ -313,7 +313,7 @@ Tombstones are handled separately, and before point messages:
 - A tombstone that **partially overlaps** children is copied into each overlapped child's tombstone list (it fans out, it does not pick one child)
 - A tombstone reaching a leaf removes the covered keys
 
-**Why**: selecting the largest partition is what gives the amortized bound, and measuring it in bytes rather than entries is what makes it correct once values vary in size. The pivot-level subtree drop is what makes a large `KILL` genuinely cheap rather than merely deferred: `KILL ^A` frees whole subtrees at the pivots it covers instead of pushing a tombstone into every descendant. Without the fan-out rule, a tombstone spanning `k` children would be delivered to one of them and silently lose the rest.
+**Why**: selecting the largest partition is what gives the amortized bound, and measuring it in bytes rather than entries is what makes it correct once values vary in size. The pivot-level subtree drop is what makes a large `@kill` genuinely cheap rather than merely deferred: `@kill ^A` frees whole subtrees at the pivots it covers instead of pushing a tombstone into every descendant. Without the fan-out rule, a tombstone spanning `k` children would be delivered to one of them and silently lose the rest.
 
 ### 12. Read path: buffer resolution plus tombstone check at each level
 
@@ -330,15 +330,15 @@ Tombstones are handled separately, and before point messages:
 
 **Decision**: `ensure_ancestors` and `update_ancestors_after_kill` are removed. When the commit path builds a batch, it emits, for each written key, a `Set(prefix, NodeData::with_descendants())` message for each proper prefix of that key, then deduplicates. No tree access is involved. Ancestor messages travel and resolve exactly like any other `Set`, merging `has_descendants` by `OR`.
 
-`has_descendants` is treated as **"may have descendants"**. A `Delete` or tombstone does not eagerly clear ancestors' flags; `$DATA` verifies by probing for descendants when the flag is set (Decision 14).
+`has_descendants` is treated as **"may have descendants"**. A `Delete` or tombstone does not eagerly clear ancestors' flags; `data` verifies by probing for descendants when the flag is set (Decision 14).
 
 **Why**: `ensure_ancestors` currently performs a full `get_internal` descent per ancestor per write, so writing `^A{1,2,3,4}` costs about four descents before the insert begins. Deriving the messages from the batch is free by comparison, and it deduplicates: a transaction writing `1000` keys under `^A{123}` contributes **one** ancestor message, not `1000`.
 
 The original plan instead injected ancestor messages **upward** into the parent's buffer during a downward leaf flush. That is structurally wrong under COW (the parent has already been cloned and returned by the time the leaf is reached, and an upward injection can re-trigger the cascade it is inside), and it still required a tree lookup at flush time to decide whether the ancestor existed.
 
-Clearing the flag exactly would require a range check on the write path, which is the cost this decision exists to avoid; making the flag conservative moves that cost to `$DATA`, which already has to consult buffers.
+Clearing the flag exactly would require a range check on the write path, which is the cost this decision exists to avoid; making the flag conservative moves that cost to `data`, which already has to consult buffers.
 
-### 14. `$DATA` resolution
+### 14. `data` resolution
 
 **Decision**: `data_internal` resolves the value component exactly as `get_at` does (Decision 12). For the descendants component:
 
@@ -346,9 +346,9 @@ Clearing the flag exactly would require a range check on the write path, which i
 - a resolved `Set` whose `has_descendants` is `true` is confirmed with a bounded prefix probe (a cursor seek to the first key strictly after `key` that is prefixed by `key`, which resolves buffers and tombstones like any scan) because the flag is conservative
 - a covering tombstone with the highest `seq` reports `0`
 
-**Why**: eager ancestor messages (Decision 13) make the positive case a point lookup, which is the common case. The probe is one seek, not a per-level prefix scan of every buffer on the path, which is what the original design required at every level of every `$DATA`.
+**Why**: eager ancestor messages (Decision 13) make the positive case a point lookup, which is the common case. The probe is one seek, not a per-level prefix scan of every buffer on the path, which is what the original design required at every level of every `data`.
 
-### 15. Range scans, `$ORDER`, and `$QUERY` merge buffers at every level
+### 15. Range scans, `order`, and `query` merge buffers at every level
 
 **Decision**: `Cursor` gains, per stack level, the buffer entries of that node within the scan range and the node's covering tombstones. Iteration merges buffer entries with child-subtree entries in sorted order; buffer entries win on key collisions by `seq`; `Delete` suppresses the matching key; a tombstone suppresses every key in its range with lower `seq`.
 
@@ -365,11 +365,11 @@ pub(crate) struct StackEntry {
 }
 ```
 
-`StackEntry` consequently loses `Copy`. A `&[BufferEntry]` is not storable here: the entries live inside an `Arc<Node>` owned by the `NodeCache`, which Phase B makes **evictable** (Decision 22), so a borrow into a cache entry has no lifetime to be held across the `await` points of an `$ORDER` loop. Holding the `Arc` pins the node against eviction for exactly the levels the cursor is standing on, and an index `Range` into it gives the same `O(1)` window a slice would. Carrying `tomb` down the stack rather than recomputing it is what keeps the covering check at once per level (Decision 12).
+`StackEntry` consequently loses `Copy`. A `&[BufferEntry]` is not storable here: the entries live inside an `Arc<Node>` owned by the `NodeCache`, which Phase B makes **evictable** (Decision 22), so a borrow into a cache entry has no lifetime to be held across the `await` points of an `order` loop. Holding the `Arc` pins the node against eviction for exactly the levels the cursor is standing on, and an index `Range` into it gives the same `O(1)` window a slice would. Carrying `tomb` down the stack rather than recomputing it is what keeps the covering check at once per level (Decision 12).
 
 `order_internal` and `query_internal` are built on this cursor (already true from Decision 4), so they inherit buffer resolution rather than needing their own.
 
-**Why**: `$ORDER` and `$QUERY` are the hottest MUMPS operations and were absent from the original design; implementing them on repeated descents would pay the per-level buffer and tombstone cost on every step of every loop.
+**Why**: `order` and `query` are the hottest MUMPS operations and were absent from the original design; implementing them on repeated descents would pay the per-level buffer and tombstone cost on every step of every loop.
 
 ### 16. Split and merge partition buffers and tombstones
 
@@ -467,10 +467,10 @@ Phase A does not land unless it meets these on a dataset **deliberately larger t
 
 - Random single-key write throughput: at least `3x`
 - Bulk commit throughput (`10^4` keys per transaction): at least `3x`
-- `KILL` of a `10^5`-entry subtree: at least `10x`
+- `@kill` of a `10^5`-entry subtree: at least `10x`
 - Point read: no worse than `10%` slower
-- `$ORDER` loop over `10^5` siblings: no worse than `5%` slower
-- `$DATA`: no worse than `10%` slower
+- `order` loop over `10^5` siblings: no worse than `5%` slower
+- `data`: no worse than `10%` slower
 - Range scan of `10^5` entries: no worse than `10%` slower
 
 Phase B does not land unless it meets these:
@@ -489,7 +489,7 @@ Behavioral specs cannot catch a performance inversion; without these gates Phase
 **[Large nodes increase per-commit COW cost]** a `64KB` node clone per commit is more bytes than a `4096`-byte one.
 *Mitigation*: Decision 2 keeps those bytes off the commit path entirely (they are written at checkpoint, amortized over many commits), and Decision 1 makes it one clone per global per commit rather than one per key.
 
-**[Conservative `has_descendants`]** Decision 13 makes `$DATA` pay a probe where the flag is set.
+**[Conservative `has_descendants`]** Decision 13 makes `data` pay a probe where the flag is set.
 *Mitigation*: the probe is a single cursor seek, and it replaces a per-level prefix scan. The alternative (exact maintenance) puts a range check on every write.
 
 **[Fingerprint collisions]** Decision 4 can abort a transaction that did not actually conflict.
@@ -504,10 +504,10 @@ Behavioral specs cannot catch a performance inversion; without these gates Phase
 **[Removal scope]** `set_at_node`, `insert_non_full`, `insert_non_full_with_data`, `kill_internal`, `remove_prefix_range`, `ensure_ancestors`, and `update_ancestors_after_kill` are all replaced.
 *Mitigation*: the existing test suite covers the behavioral invariants; the new code must pass it unchanged.
 
-**[Intra-transaction kill ordering changes observable behavior]** Decision 1b fixes a case the engine currently gets wrong, so a `SET` followed by a `KILL` of its ancestor stops being visible. Any existing test that encodes the current behavior will fail.
+**[Intra-transaction kill ordering changes observable behavior]** Decision 1b fixes a case the engine currently gets wrong, so a `@set` followed by a `@kill` of its ancestor stops being visible. Any existing test that encodes the current behavior will fail.
 *Mitigation*: that is the intended signal, not a regression; such a test asserts the bug. The fix lands in Phase 0 with its own scenarios, well before the storage format changes, so the semantic change and the format change can be bisected apart.
 
-**[`EncodedKey` correctness is load-bearing for `KILL`]** Decision 6's properties `2` and `3` are what make a subtree a contiguous byte range; if the encoding is not prefix-free, `KILL` silently over-deletes.
+**[`EncodedKey` correctness is load-bearing for `@kill`]** Decision 6's properties `2` and `3` are what make a subtree a contiguous byte range; if the encoding is not prefix-free, `@kill` silently over-deletes.
 *Mitigation*: land `EncodedKey` in A1 with the property tests stated before any tree code depends on it, including an exhaustive descendant/non-descendant pair test over mixed subscript types. This is the one place in the plan where a quiet bug is unrecoverable rather than merely wrong.
 
 **[Blob reclamation has one unsafe direction]** Decision 8 event `4` frees blobs when a killed subtree's nodes are reclaimed; doing the same for a superseded root destroys live values.

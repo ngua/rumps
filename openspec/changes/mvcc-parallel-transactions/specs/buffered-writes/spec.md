@@ -209,13 +209,13 @@ A tombstone suppresses a key within its range only when the tombstone's `seq` is
 
 #### Scenario: Kill then set within one transaction
 
-- **WHEN** a transaction performs `KILL ^A(1)` and then `SET ^A(1,"x")=1`
-- **THEN** after commit, `^A(1,"x")` has its value; `Batch::build` resolved the ordering by tick, so the `Set` reaches the tree and shares the tombstone's `seq`, and the "strictly higher" rule leaves it standing
+- **WHEN** a transaction performs `@kill ^A{1}` and then `@set ^A{1, "x"} 1`
+- **THEN** after commit, `^A{1, "x"}` has its value; `Batch::build` resolved the ordering by tick, so the `Set` reaches the tree and shares the tombstone's `seq`, and the "strictly higher" rule leaves it standing
 
 #### Scenario: Set then kill within one transaction
 
-- **WHEN** a transaction performs `SET ^A(1,"x")=1` and then `KILL ^A(1)`
-- **THEN** after commit, `^A(1,"x")` is absent; `Batch::build` dropped the `Set` from the batch, so the tree never has to adjudicate two messages of equal `seq`
+- **WHEN** a transaction performs `@set ^A{1, "x"} 1` and then `@kill ^A{1}`
+- **THEN** after commit, `^A{1, "x"}` is absent; `Batch::build` dropped the `Set` from the batch, so the tree never has to adjudicate two messages of equal `seq`
 
 #### Scenario: Later kill suppresses earlier set
 
@@ -373,7 +373,7 @@ Ancestor messages SHALL NOT be injected upward into a parent's buffer during a f
 - **WHEN** a `Set` message is applied to a leaf during a flush cascade
 - **THEN** no message is written into any ancestor node as part of that flush
 
-### Requirement: `$DATA` resolution
+### Requirement: `data` resolution
 
 `data_internal` SHALL resolve the value component as `get_at` does. For the descendants component:
 
@@ -383,27 +383,27 @@ Ancestor messages SHALL NOT be injected upward into a parent's buffer during a f
 
 `data_internal` SHALL NOT prefix-scan the buffer at every level of the path.
 
-#### Scenario: `$DATA` with buffered descendants
+#### Scenario: `data` with buffered descendants
 
 - **WHEN** the buffer holds `Set([1,"a"], "x")` and the ancestor message `Set([1], with_descendants())`
-- **THEN** `$DATA(^VAR, [1])` reports `has_descendants = true`
+- **THEN** `data(^VAR, [1])` reports `has_descendants = true`
 
-#### Scenario: `$DATA` after a conservative flag
+#### Scenario: `data` after a conservative flag
 
 - **WHEN** `[1]` carries `has_descendants = true` but every descendant has since been deleted
-- **THEN** the prefix probe finds no descendant and `$DATA` reports no descendants
+- **THEN** the prefix probe finds no descendant and `data` reports no descendants
 
-#### Scenario: `$DATA` under a tombstone
+#### Scenario: `data` under a tombstone
 
 - **WHEN** a tombstone covering `[1]` has the highest `seq` and the leaf still holds `[1]` and its descendants
-- **THEN** `$DATA(^VAR, [1])` returns `0`
+- **THEN** `data(^VAR, [1])` returns `0`
 
-#### Scenario: `$DATA` does not scan every buffer
+#### Scenario: `data` does not scan every buffer
 
-- **WHEN** `$DATA` resolves a key from a buffer at level `1` of a height-`5` tree
+- **WHEN** `data` resolves a key from a buffer at level `1` of a height-`5` tree
 - **THEN** at most one prefix probe is performed, not one buffer prefix scan per level
 
-### Requirement: Range scan, `$ORDER`, and `$QUERY` buffer merging
+### Requirement: Range scan, `order`, and `query` buffer merging
 
 `collect_at`, `order_internal`, and `query_internal` SHALL merge buffered messages and tombstones at every internal node on the scan path.
 
@@ -430,15 +430,15 @@ Because `order_internal` and `query_internal` are implemented on `Cursor`, they 
 - **WHEN** a scan covers `[1]` through `[5]`, the leaf holds `[2]`, `[2,"a"]`, `[2,"b"]`, `[3]`, and an ancestor holds a tombstone covering `[2]`
 - **THEN** the scan yields `[3]` and none of `[2]`, `[2,"a"]`, `[2,"b"]`
 
-#### Scenario: `$ORDER` sees buffered siblings
+#### Scenario: `order` sees buffered siblings
 
 - **WHEN** a sibling exists only as a buffered `Set` and has not reached a leaf
-- **THEN** `$ORDER` returns it
+- **THEN** `order` returns it
 
-#### Scenario: `$ORDER` skips tombstoned siblings
+#### Scenario: `order` skips tombstoned siblings
 
 - **WHEN** a sibling's subtree is covered by a higher-`seq` tombstone
-- **THEN** `$ORDER` skips it
+- **THEN** `order` skips it
 
 ### Requirement: Split and merge partitioning
 
