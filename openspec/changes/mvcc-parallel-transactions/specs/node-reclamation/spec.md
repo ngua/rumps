@@ -21,7 +21,7 @@ When a version is superseded, it SHALL receive the garbage retired by the commit
 
 ### Requirement: Release is constant time and reclamation runs in the background
 
-Dropping a version SHALL hand its garbage to a background reclaimer without walking any tree, and a run of versions released together SHALL be dropped iteratively rather than recursively. The reclaimer SHALL remove each `Garbage::Node` from the node cache and free its page, and SHALL walk each `Garbage::Subtree`, freeing every node in it. The same release SHALL update the oldest pinned timestamp.
+Dropping a version SHALL hand its garbage to a background reclaimer without walking any tree, and a run of versions released together SHALL be dropped iteratively rather than recursively. The reclaimer SHALL remove each `Garbage::Node` from the node cache and free its pages, including any overflow extent, and SHALL walk each `Garbage::Subtree`, freeing every node in it and loading evicted nodes from disk where the walk needs them. A node's pages SHALL be released only after its cache entry is removed and any spill of it has finished. The same release SHALL update the oldest pinned timestamp.
 
 #### Scenario: Long chain
 

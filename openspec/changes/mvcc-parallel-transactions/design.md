@@ -7,6 +7,8 @@ A commit today (`Transaction::commit`, `transaction.rs`) validates its write set
 - **Expensive commits**: each `set` does a `get_internal` descent only to log `old`; each `kill` collects its whole subtree to log one `KillEntry` per entry; each commit runs `flush_with_resolver`, which writes every dirty page, the whole bitmap and the registry chain, then fsyncs the data file.
 - **Unbounded recovery**: nothing calls `WalWriter::checkpoint`, so the WAL is never truncated and every open replays the full history.
 - **Torn images**: flushes overwrite node pages, the registry and the single superblock in place; a crash mid-flush can leave an image that logical WAL replay cannot repair.
+- **Unbounded memory**: `NodeCache` is a `DashMap` that never evicts. Every node created or loaded stays resident until the tree deletes it, and `max_memory_bytes` is stored in the metadata page and passed to `BTreeBuilder` but never enforced. One full `collect` over a large global loads all of it for good, so a database cannot be larger than RAM.
+- **Nodes that cannot be written**: a node is exactly one page, and `encode_node` fails with "node too large for page" when its encoding does not fit. Nothing limits key or value size on write, so a few large values in one node make it unwritable.
 - **Write buffer bug**: `kill` leaves buffered descendant writes in place, so `set ^A{1,"x"}` followed by `kill ^A{1}` keeps `^A{1,"x"}`, both inside the transaction and after commit.
 
 `collect` is the iteration primitive and already runs on `Cursor`. Long-lived `collect` streams are normal: the server forwards them as NDJSON at the client's pace.
@@ -20,16 +22,19 @@ A commit today (`Transaction::commit`, `transaction.rs`) validates its write set
 - Commits whose write sets do not conflict all succeed, whether they target the same global or different ones; their applies run in parallel across names and one at a time within a name, each overlapping the WAL fsync of the commits before it (Decision 10)
 - Commit cost of one WAL append per commit and one fsync per group of commits, with no data file writes on the commit path
 - An on-disk image that is never torn, and recovery that replays only the WAL written since the last checkpoint
-- The tree itself is unchanged: a pure B-tree with values in internal nodes, the same node format and the same collation
+- Node memory on a disk-backed database bounded by `max_memory_bytes`, whatever the size of the database and however long pins are held
+- Every node can be written to disk; key and value sizes are bounded when they are written, not discovered at a checkpoint
+- The tree itself is unchanged: a pure B-tree with values in internal nodes, the same in-memory node structure and the same collation; only the page format changes, so that a node can be larger than a page
 
 **Non-Goals:**
 
 - Serializable isolation; write skew remains possible
 - A write-optimized tree (B-epsilon tree); revisit only if measurements show node copying or reclamation dominates
-- Node cache eviction; `max_memory_bytes` stays unenforced
+- Byte-budgeted node capacity; overflow extents make every node fit (Decision 18), and the default `min_degree` is tuned by measurement instead (task `8.3`)
+- Out-of-line storage for large values (see Decision 18)
+- Per-session memory quotas for locals in the server; the server's limit covers all sessions together
 - Reclaiming pages leaked by a crash (see Follow-ups)
 - Faster `order` and `query`
-- Bounding value size (an existing limitation)
 
 ## Decisions
 
@@ -39,7 +44,7 @@ No operation modifies a node that a published version can reach. Write paths obt
 
 ```rust
 pub(crate) struct ApplyCtx {
-    owned: HashSet<NodeId>,
+    owned: HashMap<NodeId, Node>,
     retired: Vec<Garbage>,
     freed: Vec<NodeId>,
 }
@@ -51,6 +56,8 @@ pub(crate) enum Garbage {
 ```
 
 Descending for a write, each node on the path is shadowed: when the child is not owned, it is cloned to a fresh `NodeId`, the owned parent's child pointer is rewritten to the clone, and the original is retired. Owned nodes are then mutated in place, so the existing algorithms (`set_at_node`, `split_child`, the merge and rebalance helpers, `remove_prefix_range`) keep their structure and only change how they obtain a `&mut Node`. `ApplyCtx::modify` fails for a node that is not owned, which turns a missed conversion into a test failure instead of a data race. `NodeCache::modify` and `try_modify` are removed.
+
+Owned nodes live in the `ApplyCtx`, not in the node cache, while the apply runs; reads within the apply check `owned` before the cache. When the apply finishes, its owned nodes enter the cache as dirty nodes and are never mutated again. The cache therefore only ever holds immutable nodes, which is what lets eviction and spilling (Decision 19) run without coordinating with applies.
 
 **Why**: path copying is the standard way to get immutable versions from a B-tree, and shadowing on descent converts the existing code mechanically. Ownership lasts for the whole apply, so a commit copies each node it touches once: `1000` writes into one leaf copy that leaf and its ancestors once.
 
@@ -104,7 +111,7 @@ This needs no epochs, no watermark scan and no diff walk; the commit already kno
 - `Database::get`, `data`, `order` and `query` pin for the duration of the call.
 - `Database::collect`, `Transaction::collect` and `collect_prefix` streams capture the pin and hold it until the stream is dropped.
 
-**Long-lived streams pin for their whole lifetime.** This is the fastest option: each step is a plain cursor advance, with no version checks and no re-seeks. It is also the most correct: a stream is a consistent snapshot, so it never mixes two commits, never skips or repeats a key across a concurrent split, and never reads a freed node. The cost is memory: while a stream is open, every node retired after its version is kept. That is the usual MVCC trade-off; it is bounded by the stream's lifetime, and diagnostics (Decision 14) make a stuck stream visible.
+**Long-lived streams pin for their whole lifetime.** This is the fastest option: each step is a plain cursor advance, with no version checks and no re-seeks. It is also the most correct: a stream is a consistent snapshot, so it never mixes two commits, never skips or repeats a key across a concurrent split, and never reads a freed node. The cost is space: while a stream is open, every node retired after its version stays allocated. That is the usual MVCC trade-off; it is bounded by the stream's lifetime, and diagnostics (Decision 14) make a stuck stream visible. On a disk-backed database the retained nodes need not stay in memory: they are evicted or spilled like any other node and reloaded if the stream reaches them (Decision 19), so a long pin holds disk space, not memory.
 
 **Alternatives**:
 
@@ -154,7 +161,7 @@ Each name has a baton. Inside the sequencer, a commit swaps a fresh `oneshot` in
 
 Commits to different names apply concurrently. Commits to the same name apply in timestamp order, each on the result of the previous one, so the outcome is exactly what WAL replay produces. Applying on the latest root rather than the snapshot root is correct because validation has already excluded conflicting writes, and a batch is applied, not compared. An apply does not wait for the WAL fsync; it overlaps it. An applied root is invisible to readers until published.
 
-Within one name, then, the parallelism is in committing, not in applying: concurrent commits with disjoint write sets all succeed, and each apply overlaps the fsync of the commits before it, but the applies themselves run one at a time. That is acceptable because an apply is in-memory and copies each node it touches once (Decision 1), while the fsync it overlaps costs far more; task `7.2` measures it.
+Within one name, then, the parallelism is in committing, not in applying: concurrent commits with disjoint write sets all succeed, and each apply overlaps the fsync of the commits before it, but the applies themselves run one at a time. That is acceptable because an apply is in-memory and copies each node it touches once (Decision 1), while the fsync it overlaps costs far more; task `8.2` measures it.
 
 ### 11. Publication in timestamp order, after durability
 
@@ -184,7 +191,7 @@ An error caused by the caller's input never poisons. After the sequencer, the on
 
 ### 14. Diagnostics
 
-`DatabaseStats` gains the number of live versions, the oldest pinned timestamp and its lag behind the current one, and the number of retired nodes not yet reclaimed.
+`DatabaseStats` gains the number of live versions, the oldest pinned timestamp and its lag behind the current one, and the number of retired nodes not yet reclaimed. It also reports node memory (Decision 19): resident bytes and the budget, dirty bytes, and counts of evictions, spills and backpressure waits.
 
 ### 15. Redo-only WAL, one append per commit
 
@@ -206,9 +213,9 @@ Commits never write the data file. A checkpoint makes a version durable as a new
 `checkpoint()`, serialized by a checkpoint mutex:
 
 1. Pin the current version `V`.
-2. Walk from `V`'s global roots, descending only into dirty nodes, and write them. Under copy on write a clean node never has a dirty descendant, so the walk visits only nodes written since the last image.
-3. Compute `image' = written | new_meta | ((image - old_meta) & live)`. This covers every page reachable from `V`, and possibly garbage still pinned by older readers, which a later checkpoint drops.
-4. Write the registry (`V`'s globals only; locals are never written) and the bitmap to fresh pages, then fsync the data file.
+2. Walk from `V`'s global roots, descending only into nodes whose first page is not in `image`, and collect the pages of every node visited into `W`. Write each visited node that is not yet on disk; a node that was spilled (Decision 19) is already on disk and is not written again, and one whose spill is in flight is waited for. A node in `image` was reachable from the image's version and is immutable, so its whole subtree is in `image` too, and the walk visits only nodes created since the last image. A spilled internal node that has been evicted is read back so the walk can descend through it.
+3. Compute `image' = W | new_meta | ((image - old_meta) & live)`. This covers every page reachable from `V`, and possibly garbage still pinned by older readers, which a later checkpoint drops. Spilled pages that `V` does not reach, such as those of locals or of garbage, are not in `W` and stay out of the image.
+4. Write the registry (`V`'s globals only; locals are never written) and the bitmap to fresh pages, then fsync the data file. The fsync also covers every earlier spill write.
 5. Write the inactive superblock slot with the next generation and `V.seq`, then fsync.
 6. Set `image = image'`, free the old metadata pages and mark the written nodes clean.
 7. Call `WalWriter::checkpoint(V.seq)`, which rotates the WAL and deletes archived files at or before `V.seq`, then drop the pin on `V`.
@@ -218,10 +225,10 @@ Commits never write the data file. A checkpoint makes a version durable as a new
 | Trigger | Default | What it bounds |
 |---|---|---|
 | WAL written since the last checkpoint | `64 MiB` | Recovery time. Replay is logical (every record goes back through `BTree::apply`), so it costs more per byte than physical redo; `64 MiB` is on the order of a million small writes, a few seconds of replay. It also matches the default WAL file size, so about one WAL file is live. |
-| Dirty pages | `16384` (`64 MiB` of `4 KiB` pages) | File growth and checkpoint burst size. Each dirty node replaced a page of the image that cannot be reused until the next checkpoint, so the file can grow by about this much between checkpoints. |
+| Pages allocated since the last checkpoint | `16384` (`64 MiB` of `4 KiB` pages) | File growth and checkpoint burst size. Each new node replaced a page of the image that cannot be reused until the next checkpoint, so the file can grow by about this much between checkpoints. Spilled nodes count too: they are written, but are not part of an image yet. |
 | Interval | `60` seconds | Recovery time and garbage retention under a trickle of writes that reaches neither threshold. |
 
-The counters are updated on publish, and crossing a threshold wakes the checkpointer. Triggers that fire during a checkpoint cause at most one further checkpoint. The interval trigger does nothing when nothing has been published since the last checkpoint. These defaults are a starting point; task `7.3` measures them.
+The counters are updated on publish, and crossing a threshold wakes the checkpointer. Triggers that fire during a checkpoint cause at most one further checkpoint. The interval trigger does nothing when nothing has been published since the last checkpoint. These defaults are a starting point; task `8.3` measures them.
 
 `dump` checkpoints and holds the checkpoint mutex while it archives, so the archive is one image. Blocking file calls (`read_exact_at`, `write_all_at`, `sync_all`) move to `spawn_blocking`.
 
@@ -229,18 +236,59 @@ The counters are updated on publish, and crossing a threshold wakes the checkpoi
 
 ### 17. Recovery
 
-Open selects the newest valid superblock slot, loads its bitmap into both `live` and `image`, builds the initial version from its registry, and replays every committed transaction whose records follow the slot's WAL sequence, in log order, with one `BTree::apply` per name per transaction. The superblock, not the WAL's own `Checkpoint` record, decides where replay starts: a crash between the superblock switch and the WAL truncation must not replay commits the image already contains. Under `OnCommit`, recovery rebuilds exactly the published state, because publication follows the fsync and log order is commit order.
+Open selects the newest valid superblock slot, loads its bitmap into both `live` and `image`, builds the initial version from its registry, and replays every committed transaction whose records follow the slot's WAL sequence, in log order, with one `BTree::apply` per name per transaction. The superblock, not the WAL's own `Checkpoint` record, decides where replay starts: a crash between the superblock switch and the WAL truncation must not replay commits the image already contains. Under `OnCommit`, recovery rebuilds exactly the published state, because publication follows the fsync and log order is commit order. Replay is subject to the same memory budget as normal operation: the nodes it creates are dirty and are spilled under pressure (Decision 19). Pages spilled before a crash are not in the persisted bitmap, so they are free after reopening.
+
+### 18. Every node can be written to disk
+
+Eviction is only possible for a node that can be written, and under this design a node that cannot be written would also make every checkpoint fail, so the WAL could never be truncated. Today a node is exactly one page, and nothing stops it from outgrowing one. Two changes close this.
+
+**Overflow extents.** A node's `NodeId` still names one page, allocated when the node is created. When the node's encoding is larger than one page's payload, the rest goes to an overflow extent of contiguous pages, allocated the first time the node is written and recorded in its first page's header together with the encoded length. A node is written at most once, so its extent is allocated at most once. Freeing a node frees its first page and its overflow extent; when the extent is not known in memory, as after a reopen, the reclaimer reads it from the first page's header. Most nodes still occupy one page. Overflow pages are allocated, like any page, only where both `live` and `image` are clear, so they obey the shadow invariant (Decision 16).
+
+**Size limits at write time.** An encoded key may be at most `1 KiB`, and an encoded value at most `max_value_bytes`, a `DatabaseBuilder` option defaulting to `1 MiB`. `Database::set` and `Transaction::set` check them before anything is buffered or sequenced, and fail with `StorageError::KeyTooLarge` or `StorageError::ValueTooLarge`; these are caller errors and never poison. `increment` produces a number, which is always within the limit. A node holds at most `2 * min_degree - 1` entries, so its size is bounded: about `5 MiB` with the defaults. The builder rejects a configuration in which a node of maximal size exceeds a quarter of `max_memory_bytes`. Decoding bounds a node by the length stored in its header, not by the configured limits, so lowering `max_value_bytes` never makes existing data unreadable.
+
+**Why extents rather than out-of-line values**: storing large values apart from their node keeps nodes small, but a copied node shares its values with the original, so freeing a retired node must not free them while freeing a killed subtree must. That is a second kind of garbage with its own rules. With extents, "freeing a node frees its pages" stays true. The cost is that a large value makes its whole node large: each commit that copies the node copies the value, and each write of the node writes it. With at most `5` entries per node by default this is bounded, and it can be revisited if large values become common.
+
+### 19. Bounded node memory
+
+`max_memory_bytes` bounds the memory held by nodes. On a disk-backed database it defaults to `512 MiB` and cannot be unlimited. The default is `8` times the `64 MiB` page trigger (Decision 16), so in normal operation checkpoints clean dirty nodes long before eviction has to spill them.
+
+**Accounting.** Each node in the cache is charged an estimate of its heap size (keys, values and child pointers, plus a fixed overhead), computed when it enters the cache. One atomic counter holds the total resident bytes.
+
+**Node states.** Every node in the cache is immutable (Decision 1) and is in one of three states:
+
+- *clean*: an identical copy is on disk, because it was loaded from disk, written by a checkpoint, or spilled. Evicting it only drops the cache entry.
+- *dirty*: it exists only in memory. It must be spilled before it can be evicted.
+- *spilling*: a write of it is in flight.
+
+**Eviction.** The cache uses CLOCK. Each entry carries a referenced bit that every hit sets with one atomic store, so reads take no lock. When the resident total exceeds the budget, the task that pushed it over sweeps the clock: it evicts clean entries whose bit is clear, clears the bit of entries it passes, and queues dirty entries whose bit is clear for spilling. This involves no I/O, so a commit never writes a page.
+
+**Spilling.** A background spiller writes queued dirty nodes in batches through `spawn_blocking`, then marks them clean so the next sweep can evict them. Writing a dirty node is safe at any time, because its pages were allocated where `image` is clear and no checkpoint has written them, so no durable image references them. A spill writes nothing a checkpoint would not write: the checkpoint walk finds the node already on disk and includes its pages in `W` without writing them again (Decision 16). Locals on a disk-backed database are spilled like any other node; they are never part of an image, so their pages are free after a reopen.
+
+**Spills and frees.** A spill must never write pages that have been freed and reused. The reclaimer removes a node's cache entry before releasing its pages, and removing an entry in the spilling state waits for the write to finish.
+
+**Backpressure.** When the resident total is over the budget and a sweep finds nothing clean to evict, tasks that would add nodes to the cache (a load after a miss, or an apply finishing) wait until the spiller has made entries clean. A task never waits when no resident node is evictable or spillable, so a single apply larger than the budget still completes. The resident total can therefore exceed the budget only by the nodes owned by in-flight applies, the nodes readers hold outside the cache (one path per reader), and one spill batch.
+
+**Pins.** A pin keeps a version's nodes allocated, not resident. An evicted node that a pinned reader reaches again is reloaded from its pages, which cannot have been freed while the pin exists (Decision 5). This is what turns "a long pin retains memory" into "a long pin retains disk space".
+
+**In-memory databases** have no disk to spill to, so they can evict nothing. `max_memory_bytes` is unlimited for them by default. When it is set, a commit that sets or increments is rejected with `StorageError::MemoryLimitExceeded` before the sequencer while the resident total exceeds the budget; kills are always accepted, since they free memory. This is a caller error and never poisons. The limit is soft: the commits already past the check can exceed it by their own size. The server sets it on its shared `locals_db` from a new `session.locals_max_memory_bytes` option, defaulting to `256 MiB` for all sessions together.
+
+**Alternatives**: LRU (a shared list touched on every hit, so reads would take a lock); a cache crate such as `moka` or `quick_cache` (both bound memory, but dirty nodes must never be evicted, which would need pinning support or a second map, and the spill and free interlock would still be ours); triggering a checkpoint under memory pressure instead of spilling (a checkpoint only cleans nodes reachable from the current version, so dirty garbage held by a long pin and every local would stay resident).
 
 ## Risks / Trade-offs
 
 - [Kills now conflict with concurrent writes beneath them, and set followed by kill in one transaction now removes the set; both change observable behavior] Mitigation: Marked **BREAKING** in the proposal. Tests that assert the old behavior are updated, not worked around.
-- [A long pin retains memory: an open `collect` stream, including one feeding a slow NDJSON client, or a long-lived transaction keeps every node retired after its version] Mitigation: Bounded by the pin's lifetime; the server already reaps idle transactions; `DatabaseStats` exposes the oldest pin.
+- [A long pin retains space: an open `collect` stream, including one feeding a slow NDJSON client, or a long-lived transaction keeps every node retired after its version allocated] Mitigation: Bounded by the pin's lifetime; on a disk-backed database the retained nodes are evicted or spilled, so they cost disk space, not memory; the server already reaps idle transactions; `DatabaseStats` exposes the oldest pin. In an in-memory database they stay resident and count toward its limit.
 - [Prefix publication lets a large commit delay the visibility of later small commits on other names] Mitigation: Applies are in-memory; this is the cost of consistent snapshots across names.
 - [The sequencer is a global critical section] Mitigation: marks are hashed and WAL records built before it; inside it, one lookup and one insert per deduplicated mark plus one channel send; the log append is serial regardless.
-- [Applies to one global run one at a time] Mitigation: an apply is in-memory, copies each node once and overlaps the WAL fsync of the commits before it; task `7.2` measures concurrent commits to one global.
+- [Applies to one global run one at a time] Mitigation: an apply is in-memory, copies each node once and overlaps the WAL fsync of the commits before it; task `8.2` measures concurrent commits to one global.
 - [A crash leaks pages: the persisted bitmap may include garbage that was pinned during the last checkpoint] Mitigation: No data is affected, and the leak is bounded by garbage retained during one checkpoint. Reclaiming it is a possible follow-up, described under Follow-ups.
-- [The data file grows between checkpoints, since pages of the image are reused only after the next one] Mitigation: Bounded by the pages rewritten per checkpoint interval; the dirty page trigger caps it.
-- [Checkpoint errors, such as the existing "node too large for page" failure, now surface in the background] Mitigation: Retried, and reported by `flush`, `close` and `DatabaseStats`. Committed data stays durable in the WAL, which cannot be truncated until a checkpoint succeeds.
+- [The data file grows between checkpoints, since pages of the image are reused only after the next one] Mitigation: Bounded by the pages rewritten per checkpoint interval; the allocated page trigger caps it.
+- [Checkpoint errors now surface in the background] Mitigation: The "node too large for page" failure can no longer happen (Decision 18), so what remains is I/O errors. They are retried, and reported by `flush`, `close` and `DatabaseStats`. Committed data stays durable in the WAL, which cannot be truncated until a checkpoint succeeds.
+- [Once the working set exceeds `max_memory_bytes`, reads miss and go to disk, and heavy write bursts make applies wait for spills] Mitigation: This is what bounding memory means; the budget is a builder option, and `DatabaseStats` reports evictions, spills and backpressure waits so an undersized budget is visible.
+- [The default budget on disk-backed databases changes from unlimited to `512 MiB`] Mitigation: Marked **BREAKING** in the proposal; configurable through `DatabaseBuilder` and `DatabaseReconfigure`.
+- [Writes with a key over `1 KiB` or a value over `max_value_bytes` now fail] Mitigation: Marked **BREAKING** in the proposal. Today such writes succeed in memory and then fail when their node is flushed; failing at the call is strictly better.
+- [A large value makes its whole node large, so copying or writing the node costs the value's size] Mitigation: Bounded by `2 * min_degree - 1` entries per node; out-of-line values are the remedy if large values become common (Decision 18).
+- [An in-memory database with a limit rejects writes while it is full] Mitigation: Only when a limit is set; kills are always accepted; the error is a caller error and never poisons.
 - [Local writes outside transactions now pass through the commit pipeline, and in a `Database` that also holds globals they are published behind earlier global commits, including those commits' `OnCommit` fsyncs] Mitigation: Measured with the existing `increment_local` benchmark; the server keeps locals in a separate in-memory `Database`; documented for embedded users; see Follow-ups.
 - [An implicit `increment` that fails after the sequencer could poison a database shared by every session] Mitigation: it is evaluated before the apply and completes as an empty commit (Decision 13); only engine failures poison.
 - [A commit whose caller timed out may still have committed] Mitigation: Documented on `TransactionBuilder::timeout`.
@@ -269,7 +317,7 @@ None.
 
 **Problem**: after a crash, some pages stay allocated in the data file although no tree references them, and nothing ever frees them. No data is lost; the space is simply never reused, and `DatabaseStats.storage.allocated_pages` overstates usage by that amount.
 
-**How it happens**: step 3 of a checkpoint (Decision 16) computes `image' = written | new_meta | ((image - old_meta) & live)`. A page of the previous image that the checkpointed version `V` no longer reaches, but that is still set in `live`, stays in `image'`. Such a page was retired before `V` was published and has not been freed yet, either because a reader pinned a version older than `V`, or because the reclaimer had not reached it. In normal operation this is harmless: the reclaimer later frees the page (clearing `live`), and the next checkpoint drops it from the image. After a crash, however, open loads the persisted bitmap into both `live` and `image`, while the version chain and the reclaimer queue, the only record that the page was garbage, are gone. The page stays allocated forever.
+**How it happens**: step 3 of a checkpoint (Decision 16) computes `image' = W | new_meta | ((image - old_meta) & live)`. A page of the previous image that the checkpointed version `V` no longer reaches, but that is still set in `live`, stays in `image'`. Such a page was retired before `V` was published and has not been freed yet, either because a reader pinned a version older than `V`, or because the reclaimer had not reached it. In normal operation this is harmless: the reclaimer later frees the page (clearing `live`), and the next checkpoint drops it from the image. After a crash, however, open loads the persisted bitmap into both `live` and `image`, while the version chain and the reclaimer queue, the only record that the page was garbage, are gone. The page stays allocated forever.
 
 Nothing else leaks:
 

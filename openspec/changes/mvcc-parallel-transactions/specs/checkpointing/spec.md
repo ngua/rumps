@@ -2,7 +2,7 @@
 
 ### Requirement: Commit durability is the WAL alone
 
-The commit path SHALL NOT write the data file and SHALL NOT fsync it. Under `SyncMode::OnCommit`, a commit SHALL be durable once its WAL records are fsynced.
+The commit path SHALL NOT write the data file and SHALL NOT fsync it. Under `SyncMode::OnCommit`, a commit SHALL be durable once its WAL records are fsynced. Spills by the background spiller are not part of the commit path.
 
 #### Scenario: Commit writes no pages
 
@@ -35,17 +35,22 @@ The commit path SHALL NOT write the data file and SHALL NOT fsync it. Under `Syn
 
 ### Requirement: Checkpoints write shadow images
 
-A checkpoint SHALL make a pinned version durable as a new image without writing any page that the durable image references. It SHALL write the dirty nodes reachable from the version's global roots, the registry for its globals, and the allocation bitmap, each to pages outside the durable image, then fsync the data file. It SHALL then write the inactive one of two superblock slots with the next generation and the version's WAL sequence, and fsync again. Local trees SHALL NOT be written. The data file format version SHALL be `2`, and opening a version `1` data file SHALL fail with a format version error.
+A checkpoint SHALL make a pinned version durable as a new image without writing any page that the durable image references. It SHALL walk from the version's global roots, descending only into nodes whose first page is not in the durable image, and SHALL include every node it visits in the new image, writing those not already on disk; nodes already spilled SHALL NOT be written again. It SHALL write the registry for its globals and the allocation bitmap, each to pages outside the durable image, then fsync the data file. It SHALL then write the inactive one of two superblock slots with the next generation and the version's WAL sequence, and fsync again. A checkpoint SHALL NOT write local trees, and no page of a local tree SHALL be part of an image. The data file format version SHALL be `2`, and opening a version `1` data file SHALL fail with a format version error.
 
 #### Scenario: Crash during a checkpoint
 
 - **WHEN** the process is killed at any point during a checkpoint
 - **THEN** reopening the database uses the previous image plus the WAL and loses no committed transaction
 
-#### Scenario: Only dirty reachable nodes are written
+#### Scenario: Only new reachable nodes are written
 
-- **WHEN** a checkpoint runs after commits that modified `10` leaves of a large tree
+- **WHEN** a checkpoint runs after commits that modified `10` leaves of a large tree, and nothing was spilled
 - **THEN** it writes those leaves and their ancestors, and no other node
+
+#### Scenario: Spilled nodes join the image
+
+- **WHEN** a checkpoint runs after some of the modified leaves were spilled
+- **THEN** it writes only the ones not spilled, and the new image includes the pages of all of them
 
 #### Scenario: Superblock selection
 
@@ -55,7 +60,7 @@ A checkpoint SHALL make a pinned version durable as a new image without writing 
 #### Scenario: Locals are not persisted
 
 - **WHEN** a checkpoint runs on a database that has locals
-- **THEN** no node of a local tree is written, and the registry contains only globals
+- **THEN** the checkpoint writes no node of a local tree, the new image includes no page of one, and the registry contains only globals
 
 ### Requirement: The persisted bitmap covers the image
 
@@ -68,12 +73,12 @@ The bitmap written by a checkpoint SHALL mark every page reachable from the imag
 
 ### Requirement: Background checkpointing
 
-A background task SHALL checkpoint when the first of three thresholds is reached: the WAL written since the last checkpoint exceeds a size (default `64 MiB`), the number of dirty pages exceeds a count (default `16384`), or an interval elapses (default `60` seconds). Each threshold SHALL be a `DatabaseBuilder` option. The interval trigger SHALL do nothing when no commit has been published since the last checkpoint. Triggers that fire while a checkpoint is running SHALL cause at most one further checkpoint. `Database::close`, explicit flushes, and dropping the last `Database` handle SHALL also checkpoint. Checkpoints SHALL NOT run concurrently with one another.
+A background task SHALL checkpoint when the first of three thresholds is reached: the WAL written since the last checkpoint exceeds a size (default `64 MiB`), the number of pages allocated since the last checkpoint exceeds a count (default `16384`), or an interval elapses (default `60` seconds). Each threshold SHALL be a `DatabaseBuilder` option. The interval trigger SHALL do nothing when no commit has been published since the last checkpoint. Triggers that fire while a checkpoint is running SHALL cause at most one further checkpoint. `Database::close`, explicit flushes, and dropping the last `Database` handle SHALL also checkpoint. Checkpoints SHALL NOT run concurrently with one another.
 
 #### Scenario: Defaults
 
 - **WHEN** a database is opened without checkpoint options
-- **THEN** it checkpoints after `64 MiB` of WAL, after `16384` dirty pages, or after `60` seconds, whichever comes first
+- **THEN** it checkpoints after `64 MiB` of WAL, after `16384` allocated pages, or after `60` seconds, whichever comes first
 
 #### Scenario: Idle database
 
@@ -82,12 +87,12 @@ A background task SHALL checkpoint when the first of three thresholds is reached
 
 #### Scenario: Triggers during a checkpoint coalesce
 
-- **WHEN** the WAL and dirty page thresholds are both crossed several times while a checkpoint is running
+- **WHEN** the WAL and allocated page thresholds are both crossed several times while a checkpoint is running
 - **THEN** exactly one further checkpoint runs after it
 
 #### Scenario: Each node is written once per checkpoint
 
-- **WHEN** `100` transactions modify the same leaf between two checkpoints
+- **WHEN** `100` transactions modify the same leaf between two checkpoints, with memory below the budget
 - **THEN** only the leaf's latest version is written, once, by the second checkpoint
 
 ### Requirement: The WAL is truncated after a checkpoint

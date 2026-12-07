@@ -11,7 +11,12 @@ No operation SHALL modify a node that a published version can reach. After an ap
 
 ### Requirement: Writes shadow nodes on descent
 
-Write paths SHALL obtain mutable nodes only through an `ApplyCtx`. When a write descends into a node the apply does not own, that node SHALL be cloned to a fresh `NodeId`, its parent's child pointer SHALL be rewritten to the clone, and the original SHALL be retired. Mutating a node the apply does not own SHALL fail with an error. `NodeCache::modify` and `NodeCache::try_modify` SHALL be removed.
+Write paths SHALL obtain mutable nodes only through an `ApplyCtx`. When a write descends into a node the apply does not own, that node SHALL be cloned to a fresh `NodeId`, its parent's child pointer SHALL be rewritten to the clone, and the original SHALL be retired. Mutating a node the apply does not own SHALL fail with an error. `NodeCache::modify` and `NodeCache::try_modify` SHALL be removed. Owned nodes SHALL be held by the `ApplyCtx`, not the node cache, while the apply runs, and SHALL enter the cache as dirty nodes when it finishes; the cache SHALL never hold a node that can still be mutated.
+
+#### Scenario: Owned nodes stay out of the cache
+
+- **WHEN** an apply is in progress
+- **THEN** none of the nodes it owns is in the node cache, and when it finishes all of them are, as dirty nodes
 
 #### Scenario: Mutating an unowned node fails
 
