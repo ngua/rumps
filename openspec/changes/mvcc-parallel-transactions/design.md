@@ -14,6 +14,8 @@ A commit today (`Transaction::commit`, `transaction.rs`) validates its write set
 
 `collect` is the iteration primitive and already runs on `Cursor`. Long-lived `collect` streams are normal: the server forwards them as NDJSON at the client's pace.
 
+RUMPS is not in production, and no databases exist that must survive this change. It therefore breaks the current WAL and data file formats on purpose: both change in place, their format versions are not bumped, and files written before this change are neither detected nor migrated.
+
 ## Goals / Non-Goals
 
 **Goals:**
@@ -37,6 +39,7 @@ A commit today (`Transaction::commit`, `transaction.rs`) validates its write set
 - Per-session memory quotas for locals in the server; the server's limit covers all sessions together
 - Reclaiming pages leaked by a crash (see Follow-ups)
 - Faster `order` and `query`
+- Reading WAL or data files written before this change (see Context)
 
 ## Decisions
 
@@ -200,7 +203,6 @@ An error caused by the caller's input never poisons. After the sequencer, the on
 - `WalRecord::Set` drops `old`; recovery never used it, and capturing it costs a descent per write
 - `WalRecord::KillEntry` becomes `Kill { txn_id, name, key }`, replayed through `BTree::apply`
 - `WalWriter::append_batch(Vec<WalRecord>) -> Result<WalSequence>` sends one command per commit and returns the sequence of its last record; a commit's records are contiguous in the log
-- the WAL file format version goes from `1` to `2`; version `1` files are rejected
 
 ### 16. Checkpoints write shadow images
 
@@ -262,7 +264,7 @@ Eviction is only possible for a node that can be written, and under this design 
 - *dirty*: it exists only in memory. It must be spilled before it can be evicted.
 - *spilling*: a write of it is in flight.
 
-**Eviction.** The cache uses CLOCK. Each entry carries a referenced bit that every hit sets with one atomic store, so reads take no lock. When the resident total exceeds the budget, the task that pushed it over sweeps the clock: it evicts clean entries whose bit is clear, clears the bit of entries it passes, and queues dirty entries whose bit is clear for spilling. This involves no I/O, so a commit never writes a page.
+**Eviction.** The cache uses CLOCK. Each entry carries an atomic referenced bit. A hit loads the bit and stores it only when it is clear, so reads take no lock, and a hot entry such as a root, which nearly every read reaches, is written once per sweep rather than on every hit. An unconditional store would bounce that entry's cache line between cores on every read and cap read scaling. When the resident total exceeds the budget, the task that pushed it over sweeps the clock: it evicts clean entries whose bit is clear, clears the bit of entries it passes, and queues dirty entries whose bit is clear for spilling. This involves no I/O, so a commit never writes a page.
 
 **Spilling.** A background spiller writes queued dirty nodes in batches through `spawn_blocking`, then marks them clean so the next sweep can evict them. Writing a dirty node is safe at any time, because its pages were allocated where `image` is clear and no checkpoint has written them, so no durable image references them. A spill writes nothing a checkpoint would not write: the checkpoint walk finds the node already on disk and includes its pages in `W` without writing them again (Decision 16). Locals on a disk-backed database are spilled like any other node; they are never part of an image, so their pages are free after a reopen.
 
@@ -282,7 +284,7 @@ Today the tree stores an entry for every key that has a value **and** for every 
 
 This lands before the copy-on-write conversion (task group `3`), so the functions listed below are deleted, never converted to `ApplyCtx`.
 
-**What is stored.** A tree entry is a key and its `Value`, and a key has an entry if and only if it has a value. `NodeData` (`value: Option<Value>`, `has_descendants: bool`) and its encoding tag `NodeDataTag` (`Empty`, `Intermediate`, `Leaf`, `Both`) are removed. `Node::values` holds `Arc<Value>`, so cloning a node to shadow it still shares its values (Decision 1). A node's page encoding stores each value without the tag byte, as part of data file format version `2` (Decision 16). `WalRecord::Set` carries the `Value` it sets instead of a `NodeData`, and the write buffer's `WriteOp::Set` holds a `Value`.
+**What is stored.** A tree entry is a key and its `Value`, and a key has an entry if and only if it has a value. `NodeData` (`value: Option<Value>`, `has_descendants: bool`) and its encoding tag `NodeDataTag` (`Empty`, `Intermediate`, `Leaf`, `Both`) are removed. `Node::values` holds `Arc<Value>`, so cloning a node to shadow it still shares its values (Decision 1). A node's page encoding stores each value without the tag byte. `WalRecord::Set` carries the `Value` it sets instead of a `NodeData`, and the write buffer's `WriteOp::Set` holds a `Value`.
 
 **Why descendants can be computed.** `Key` compares lexicographically by subscript, so a key sorts before every one of its descendants, and the descendants of `k` are exactly the keys in `(k, k.prefix_upper_bound())`, with no other key between them. So `k` has descendants if and only if the smallest stored key greater than `k` has `k` as a proper prefix. That is one successor lookup (`find_successor_entry`), which usually ends in the same leaf as `k`. For example, with only `^A{1,2,3}` stored, the successor of `{1}` is `{1,2,3}`, so `data ^A{1}` is `HasDescendants`; with only `^A{1}` and `^A{2,5}` stored, the successor of `{1}` is `{2,5}`, so `data ^A{1}` is `HasValue`.
 
@@ -353,7 +355,7 @@ The NDJSON line keeps its shape, `{"key": [...], "value": ...}`; `"value"` is si
 
 ## Migration Plan
 
-Both the WAL format and the data file format change. Version `1` files are rejected with a format version error. There is no migration: RUMPS has no users with existing data. Task groups land in order, and each leaves the test suite passing.
+Both the WAL format and the data file format change in place; neither format version is bumped, and nothing checks for files in the old formats. There is no migration: RUMPS has no users with existing data. Task groups land in order, and each leaves the test suite passing.
 
 ## Open Questions
 

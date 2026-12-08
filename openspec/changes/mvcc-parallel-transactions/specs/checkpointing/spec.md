@@ -16,7 +16,7 @@ The commit path SHALL NOT write the data file and SHALL NOT fsync it. Under `Syn
 
 ### Requirement: The WAL is redo-only with one append per commit
 
-`WalRecord::Set` SHALL NOT carry an `old` value, and SHALL carry the `Value` it sets in place of `new: NodeData`. A kill SHALL be logged as one `WalRecord::Kill { txn_id, name, key }`, and `WalRecord::KillEntry` SHALL be removed. Producing either record SHALL NOT require reading the tree. A commit SHALL append all of its records with one `WalWriter::append_batch` call. The WAL file format version SHALL be `2`, and opening a version `1` WAL SHALL fail with a format version error.
+`WalRecord::Set` SHALL NOT carry an `old` value, and SHALL carry the `Value` it sets in place of `new: NodeData`. A kill SHALL be logged as one `WalRecord::Kill { txn_id, name, key }`, and `WalRecord::KillEntry` SHALL be removed. Producing either record SHALL NOT require reading the tree. A commit SHALL append all of its records with one `WalWriter::append_batch` call.
 
 #### Scenario: Large kill
 
@@ -28,14 +28,9 @@ The commit path SHALL NOT write the data file and SHALL NOT fsync it. Under `Syn
 - **WHEN** a transaction sets a key and commits
 - **THEN** the commit does not read the key's previous value
 
-#### Scenario: Version `1` WAL rejected
-
-- **WHEN** a database whose WAL files have format version `1` is opened
-- **THEN** opening fails with a format version error
-
 ### Requirement: Checkpoints write shadow images
 
-A checkpoint SHALL make a pinned version durable as a new image without writing any page that the durable image references. It SHALL walk from the version's global roots, descending only into nodes whose first page is not in the durable image, and SHALL include every node it visits in the new image, writing those not already on disk; nodes already spilled SHALL NOT be written again. It SHALL write the registry for its globals and the allocation bitmap, each to pages outside the durable image, then fsync the data file. It SHALL then write the inactive one of two superblock slots with the next generation and the version's WAL sequence, and fsync again. A checkpoint SHALL NOT write local trees, and no page of a local tree SHALL be part of an image. The data file format version SHALL be `2`, and opening a version `1` data file SHALL fail with a format version error.
+A checkpoint SHALL make a pinned version durable as a new image without writing any page that the durable image references. It SHALL walk from the version's global roots, descending only into nodes whose first page is not in the durable image, and SHALL include every node it visits in the new image, writing those not already on disk; nodes already spilled SHALL NOT be written again. It SHALL write the registry for its globals and the allocation bitmap, each to pages outside the durable image, then fsync the data file. It SHALL then write the inactive one of two superblock slots with the next generation and the version's WAL sequence, and fsync again. A checkpoint SHALL NOT write local trees, and no page of a local tree SHALL be part of an image.
 
 #### Scenario: Crash during a checkpoint
 

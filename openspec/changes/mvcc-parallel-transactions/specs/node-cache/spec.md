@@ -26,7 +26,7 @@ On a disk-backed database, the bytes charged to resident nodes SHALL NOT exceed 
 
 ### Requirement: Clean nodes are evicted without I/O
 
-The node cache SHALL hold only immutable nodes. A node SHALL be clean when an identical copy is on disk, and dirty otherwise. When the resident total exceeds the budget, the task that pushed it over SHALL evict clean nodes by CLOCK: a cache hit SHALL set the entry's referenced bit without taking a lock, and a sweep SHALL evict clean entries whose bit is clear and clear the bit of the others. Eviction SHALL perform no I/O. An evicted node SHALL be reloaded from its pages when it is next needed.
+The node cache SHALL hold only immutable nodes. A node SHALL be clean when an identical copy is on disk, and dirty otherwise. When the resident total exceeds the budget, the task that pushed it over SHALL evict clean nodes by CLOCK: a cache hit SHALL set the entry's referenced bit without taking a lock, and SHALL store the bit only when it is clear, and a sweep SHALL evict clean entries whose bit is clear and clear the bit of the others. Eviction SHALL perform no I/O. An evicted node SHALL be reloaded from its pages when it is next needed.
 
 #### Scenario: Evicted node is reloaded
 
