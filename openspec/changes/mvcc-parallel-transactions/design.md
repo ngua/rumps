@@ -9,6 +9,7 @@ A commit today (`Transaction::commit`, `transaction.rs`) validates its write set
 - **Torn images**: flushes overwrite node pages, the registry and the single superblock in place; a crash mid-flush can leave an image that logical WAL replay cannot repair.
 - **Unbounded memory**: `NodeCache` is a `DashMap` that never evicts. Every node created or loaded stays resident until the tree deletes it, and `max_memory_bytes` is stored in the metadata page and passed to `BTreeBuilder` but never enforced. One full `collect` over a large global loads all of it for good, so a database cannot be larger than RAM.
 - **Nodes that cannot be written**: a node is exactly one page, and `encode_node` fails with "node too large for page" when its encoding does not fit. Nothing limits key or value size on write, so a few large values in one node make it unwritable.
+- **Stored prefix entries**: the tree stores an entry not only for every key that has a value, but also for every proper prefix of such a key, so that `data` can read a stored `has_descendants` flag. Setting `^A{1,2,3}` calls `BTree::set_internal`, which first calls `ensure_ancestors`: for `{1}` and then `{1,2}`, it looks the prefix up and either inserts a value-less entry with `has_descendants = true` (`NodeData::with_descendants`) or sets the flag on the existing entry through `update_descendants_flag`. Every kill that removes something ends in `update_ancestors_after_kill`, which looks up every proper prefix of the killed key again, scans for remaining descendants with `has_any_descendants`, and then sets the flag, clears it, or deletes the entry. The flags are derived state that every write path must keep consistent, and the kill path already recomputes them by scanning. Under copy on write, each of these extra lookups and writes would also copy a path.
 - **Write buffer bug**: `kill` leaves buffered descendant writes in place, so `set ^A{1,"x"}` followed by `kill ^A{1}` keeps `^A{1,"x"}`, both inside the transaction and after commit.
 
 `collect` is the iteration primitive and already runs on `Cursor`. Long-lived `collect` streams are normal: the server forwards them as NDJSON at the client's pace.
@@ -24,13 +25,14 @@ A commit today (`Transaction::commit`, `transaction.rs`) validates its write set
 - An on-disk image that is never torn, and recovery that replays only the WAL written since the last checkpoint
 - Node memory on a disk-backed database bounded by `max_memory_bytes`, whatever the size of the database and however long pins are held
 - Every node can be written to disk; key and value sizes are bounded when they are written, not discovered at a checkpoint
-- The tree itself is unchanged: a pure B-tree with values in internal nodes, the same in-memory node structure and the same collation; only the page format changes, so that a node can be larger than a page
+- The tree stores only keys that have a value; prefix entries, the `has_descendants` flag and every function that maintains them are deleted, not converted to copy on write (Decision 20)
+- The tree's algorithms are otherwise unchanged: a pure B-tree with values in internal nodes, the same search, split, merge and rebalance code and the same collation. Besides Decision 20, only the page format changes, so that a node can be larger than a page (Decision 18)
 
 **Non-Goals:**
 
 - Serializable isolation; write skew remains possible
 - A write-optimized tree (B-epsilon tree); revisit only if measurements show node copying or reclamation dominates
-- Byte-budgeted node capacity; overflow extents make every node fit (Decision 18), and the default `min_degree` is tuned by measurement instead (task `8.3`)
+- Byte-budgeted node capacity; overflow extents make every node fit (Decision 18), and the default `min_degree` is tuned by measurement instead (task `9.3`)
 - Out-of-line storage for large values (see Decision 18)
 - Per-session memory quotas for locals in the server; the server's limit covers all sessions together
 - Reclaiming pages leaked by a crash (see Follow-ups)
@@ -65,7 +67,7 @@ Owned nodes live in the `ApplyCtx`, not in the node cache, while the apply runs;
 
 ### 2. One apply per name per commit
 
-`BTree::apply(root: Option<NodeId>, ops: &[(Key, Op)], ctx: &mut ApplyCtx) -> Result<Option<NodeId>>` applies one commit's operations for one name in key order and returns the new root, or `None` when the tree became empty. `Op` is `Set(Value)` or `Kill`. Neither can fail because of what it carries, so every error `apply` returns is an engine failure, which Decision 12 relies on; `increment` is evaluated before the apply, not inside it (Decision 13). Ancestors already ensured for an earlier key in the same batch are not looked up again.
+`BTree::apply(root: Option<NodeId>, ops: &[(Key, Op)], ctx: &mut ApplyCtx) -> Result<Option<NodeId>>` applies one commit's operations for one name in key order and returns the new root, or `None` when the tree became empty. `Op` is `Set(Value)` or `Kill`. Neither can fail because of what it carries, so every error `apply` returns is an engine failure, which Decision 12 relies on; `increment` is evaluated before the apply, not inside it (Decision 13). A `Set` writes only the entry at its own key, and a `Kill` removes only the entries under its own key; neither looks up or writes any other key (Decision 20), so there is no per-batch bookkeeping of prefixes.
 
 Key order is correct because the write buffer holds at most one operation per key and a kill has already removed every buffered write it supersedes (Decision 7): `kill ^A{1}` sorts before `set ^A{1,"x"}`, and that set is in the buffer only if it came after the kill.
 
@@ -161,7 +163,7 @@ Each name has a baton. Inside the sequencer, a commit swaps a fresh `oneshot` in
 
 Commits to different names apply concurrently. Commits to the same name apply in timestamp order, each on the result of the previous one, so the outcome is exactly what WAL replay produces. Applying on the latest root rather than the snapshot root is correct because validation has already excluded conflicting writes, and a batch is applied, not compared. An apply does not wait for the WAL fsync; it overlaps it. An applied root is invisible to readers until published.
 
-Within one name, then, the parallelism is in committing, not in applying: concurrent commits with disjoint write sets all succeed, and each apply overlaps the fsync of the commits before it, but the applies themselves run one at a time. That is acceptable because an apply is in-memory and copies each node it touches once (Decision 1), while the fsync it overlaps costs far more; task `8.2` measures it.
+Within one name, then, the parallelism is in committing, not in applying: concurrent commits with disjoint write sets all succeed, and each apply overlaps the fsync of the commits before it, but the applies themselves run one at a time. That is acceptable because an apply is in-memory and copies each node it touches once (Decision 1), while the fsync it overlaps costs far more; task `9.2` measures it.
 
 ### 11. Publication in timestamp order, after durability
 
@@ -228,7 +230,7 @@ Commits never write the data file. A checkpoint makes a version durable as a new
 | Pages allocated since the last checkpoint | `16384` (`64 MiB` of `4 KiB` pages) | File growth and checkpoint burst size. Each new node replaced a page of the image that cannot be reused until the next checkpoint, so the file can grow by about this much between checkpoints. Spilled nodes count too: they are written, but are not part of an image yet. |
 | Interval | `60` seconds | Recovery time and garbage retention under a trickle of writes that reaches neither threshold. |
 
-The counters are updated on publish, and crossing a threshold wakes the checkpointer. Triggers that fire during a checkpoint cause at most one further checkpoint. The interval trigger does nothing when nothing has been published since the last checkpoint. These defaults are a starting point; task `8.3` measures them.
+The counters are updated on publish, and crossing a threshold wakes the checkpointer. Triggers that fire during a checkpoint cause at most one further checkpoint. The interval trigger does nothing when nothing has been published since the last checkpoint. These defaults are a starting point; task `9.3` measures them.
 
 `dump` checkpoints and holds the checkpoint mutex while it archives, so the archive is one image. Blocking file calls (`read_exact_at`, `write_all_at`, `sync_all`) move to `spawn_blocking`.
 
@@ -274,13 +276,68 @@ Eviction is only possible for a node that can be written, and under this design 
 
 **Alternatives**: LRU (a shared list touched on every hit, so reads would take a lock); a cache crate such as `moka` or `quick_cache` (both bound memory, but dirty nodes must never be evicted, which would need pinning support or a second map, and the spill and free interlock would still be ours); triggering a checkpoint under memory pressure instead of spilling (a checkpoint only cleans nodes reachable from the current version, so dirty garbage held by a long pin and every local would stay resident).
 
+### 20. Only keys with a value are stored
+
+Today the tree stores an entry for every key that has a value **and** for every proper prefix of such a key, so that `data` can read a stored `has_descendants` flag (see Context). This change removes the prefix entries, the flag and all the code that maintains them. The logical model does not change: a key can still have a value, descendants or both, and `data` still reports all four `DataStatus` states. What changes is that "has descendants" is computed when `data` asks for it, instead of being stored and kept up to date by every write.
+
+This lands before the copy-on-write conversion (task group `3`), so the functions listed below are deleted, never converted to `ApplyCtx`.
+
+**What is stored.** A tree entry is a key and its `Value`, and a key has an entry if and only if it has a value. `NodeData` (`value: Option<Value>`, `has_descendants: bool`) and its encoding tag `NodeDataTag` (`Empty`, `Intermediate`, `Leaf`, `Both`) are removed. `Node::values` holds `Arc<Value>`, so cloning a node to shadow it still shares its values (Decision 1). A node's page encoding stores each value without the tag byte, as part of data file format version `2` (Decision 16). `WalRecord::Set` carries the `Value` it sets instead of a `NodeData`, and the write buffer's `WriteOp::Set` holds a `Value`.
+
+**Why descendants can be computed.** `Key` compares lexicographically by subscript, so a key sorts before every one of its descendants, and the descendants of `k` are exactly the keys in `(k, k.prefix_upper_bound())`, with no other key between them. So `k` has descendants if and only if the smallest stored key greater than `k` has `k` as a proper prefix. That is one successor lookup (`find_successor_entry`), which usually ends in the same leaf as `k`. For example, with only `^A{1,2,3}` stored, the successor of `{1}` is `{1,2,3}`, so `data ^A{1}` is `HasDescendants`; with only `^A{1}` and `^A{2,5}` stored, the successor of `{1}` is `{2,5}`, so `data ^A{1}` is `HasValue`.
+
+**Writes:**
+
+- `Set(k, v)` inserts the entry at `k`, or replaces its value if it exists. It does not look up, create, modify or remove any other entry.
+- `Kill(k)` removes the entries in `[k, k.prefix_upper_bound())`. It does not look up, modify or remove any entry outside that range. With no prefix entries, nothing outside the range can need updating.
+
+**Reads:**
+
+| Operation | Today | After |
+|---|---|---|
+| `get k` | the value of the entry at `k` | the same; `None` when `k` has no value, whether or not it has descendants |
+| `data k` | `value` and `has_descendants` of the entry at `k` | the value from the entry at `k` and descendants from the successor of `k`, both read from the same version; same result |
+| `query` | the successor, skipping entries without a value | the successor; same result |
+| `order` | the first key under `prefix ++ [after]`, then its subscript at the level | unchanged; the first key found may now be deeper (`{1,2,3}` instead of a prefix entry `{1}`), and its subscript at the level is the same |
+| `collect`, `collect_prefix` | every entry, including `(k, None)` for each key that has descendants but no value | only keys that have a value, as `(Key, Value)` items instead of `(Key, Option<Value>)`. A scan with nothing in range, or over a name that does not exist, yields an empty stream, as today |
+
+**`collect` yields `(Key, Value)`.** No public operation can give a key descendants without also giving one of its descendants a value, so the only items that ever carried `None` were prefix entries. Absence never needed the `Option`: a scan that reaches no key with a value yields an empty stream. With prefix entries gone, the item type narrows from `(Key, Option<Value>)` to `(Key, Value)` everywhere it appears:
+
+- `Database::collect`, `Database::collect_prefix` and `Transaction::collect`, including `MergeState` and `SnapshotState` in `transaction.rs`
+- `rumps-server`: the NDJSON encoder (`NdjsonSender::drive` and `CollectEntry`, whose `value` becomes a `Value`) and the client's `CollectStream`, returned by `Client::collect` and `RemoteTxn::collect`
+
+The NDJSON line keeps its shape, `{"key": [...], "value": ...}`; `"value"` is simply never `null`, and the client rejects a line without a value as malformed. `get` keeps `Option<Value>`, since a key it is asked about may have no value.
+
+**Removed from `btree.rs`**, with what each one did:
+
+- `ensure_ancestors`: called by `set_internal` before every set; for each proper prefix of the key, looked it up, then inserted a `NodeData::with_descendants()` entry or set the flag on the existing entry
+- `update_descendants_flag` and `update_flag_in_node`: rewrote one entry's `has_descendants` in place
+- `update_ancestors_after_kill`: called by `kill_internal` after every kill that removed something; for each proper prefix of the killed key, looked it up, scanned for remaining descendants, then set the flag, cleared it, or deleted the entry
+- `has_any_descendants` and `check_descendants_from_node`: a level-by-level scan for any descendant, used only by `update_ancestors_after_kill`; `data` uses the successor lookup instead
+- `query_with_value`: the loop in `query` that skipped entries without a value; `query` calls `query_internal` directly
+- `insert_non_full_with_data`: an insert that merged into an existing entry (`has_descendants` ORed, the old value kept when the new one was `None`) so that creating a prefix entry twice was harmless; `insert_non_full` replaces the value
+- `set_internal`: existed only to call `ensure_ancestors` before `set_at_node`; `set_at_node` is the one insert path
+
+**What does not change**: `DataStatus`, and the result of `get`, `data`, `order` and `query` for any logical contents; the write buffer, which never stored prefix entries (`Transaction::data` already computes buffered descendants by prefix); conflict marks, which are computed from a key's prefixes and never depended on what the tree stores (Decision 8); and the tree algorithms (search, split, merge, rebalance and `remove_prefix_range`).
+
+**Why**:
+
+- Under copy on write, every entry an operation writes costs a copied path. With prefix entries, a set of a key of depth `d` does `d` extra lookups and can write up to `d` extra entries, and a kill does `d` lookups plus a descendant scan each; whenever a prefix entry sits in a different leaf from the key, that is another copied path. `apply` would also need a per-batch record of prefixes already ensured. Without them, a set touches one root-to-leaf path and a kill touches its boundary paths.
+- The flags are derived state that every write path had to keep consistent, and the kill path already recomputed them by scanning.
+- It removes an inconsistency: today a transaction's `collect` yields `(k, None)` for prefixes of committed keys but not for prefixes of keys set in the same transaction, because the write buffer has no prefix entries. After this change both yield only keys with a value.
+- Prefix entries take space in every node they land in.
+
+**Cost**: `data` does one more lookup. `collect` no longer reports keys that have descendants but no value, and its item type changes, so every caller that matches on the `Option` must be updated; a caller that needs the subscripts at a level uses `order`, or reads them from the keys `collect` yields, as `rumps-explorer` already does.
+
+**Alternative**: keep the prefix entries and convert `ensure_ancestors`, `update_descendants_flag` and `update_ancestors_after_kill` to copy on write. That keeps the derived state, the extra lookups and copies on every write, and the per-batch record in `apply`.
+
 ## Risks / Trade-offs
 
 - [Kills now conflict with concurrent writes beneath them, and set followed by kill in one transaction now removes the set; both change observable behavior] Mitigation: Marked **BREAKING** in the proposal. Tests that assert the old behavior are updated, not worked around.
 - [A long pin retains space: an open `collect` stream, including one feeding a slow NDJSON client, or a long-lived transaction keeps every node retired after its version allocated] Mitigation: Bounded by the pin's lifetime; on a disk-backed database the retained nodes are evicted or spilled, so they cost disk space, not memory; the server already reaps idle transactions; `DatabaseStats` exposes the oldest pin. In an in-memory database they stay resident and count toward its limit.
 - [Prefix publication lets a large commit delay the visibility of later small commits on other names] Mitigation: Applies are in-memory; this is the cost of consistent snapshots across names.
 - [The sequencer is a global critical section] Mitigation: marks are hashed and WAL records built before it; inside it, one lookup and one insert per deduplicated mark plus one channel send; the log append is serial regardless.
-- [Applies to one global run one at a time] Mitigation: an apply is in-memory, copies each node once and overlaps the WAL fsync of the commits before it; task `8.2` measures concurrent commits to one global.
+- [Applies to one global run one at a time] Mitigation: an apply is in-memory, copies each node once and overlaps the WAL fsync of the commits before it; task `9.2` measures concurrent commits to one global.
 - [A crash leaks pages: the persisted bitmap may include garbage that was pinned during the last checkpoint] Mitigation: No data is affected, and the leak is bounded by garbage retained during one checkpoint. Reclaiming it is a possible follow-up, described under Follow-ups.
 - [The data file grows between checkpoints, since pages of the image are reused only after the next one] Mitigation: Bounded by the pages rewritten per checkpoint interval; the allocated page trigger caps it.
 - [Checkpoint errors now surface in the background] Mitigation: The "node too large for page" failure can no longer happen (Decision 18), so what remains is I/O errors. They are retried, and reported by `flush`, `close` and `DatabaseStats`. Committed data stays durable in the WAL, which cannot be truncated until a checkpoint succeeds.
@@ -291,6 +348,7 @@ Eviction is only possible for a node that can be written, and under this design 
 - [An in-memory database with a limit rejects writes while it is full] Mitigation: Only when a limit is set; kills are always accepted; the error is a caller error and never poisons.
 - [Local writes outside transactions now pass through the commit pipeline, and in a `Database` that also holds globals they are published behind earlier global commits, including those commits' `OnCommit` fsyncs] Mitigation: Measured with the existing `increment_local` benchmark; the server keeps locals in a separate in-memory `Database`; documented for embedded users; see Follow-ups.
 - [An implicit `increment` that fails after the sequencer could poison a database shared by every session] Mitigation: it is evaluated before the apply and completes as an empty commit (Decision 13); only engine failures poison.
+- [`collect` no longer yields keys that have descendants but no value, and its item type changes from `(Key, Option<Value>)` to `(Key, Value)` in `rumps-storage` and the `rumps-server` client] Mitigation: Marked **BREAKING** in the proposal. The NDJSON line format is unchanged apart from `"value"` never being `null`; `order` lists the subscripts at a level, and `data` still reports descendants. `rumps-query` must be updated to the new item type.
 - [A commit whose caller timed out may still have committed] Mitigation: Documented on `TransactionBuilder::timeout`.
 
 ## Migration Plan

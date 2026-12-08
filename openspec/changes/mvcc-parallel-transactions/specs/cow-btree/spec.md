@@ -1,5 +1,55 @@
 ## ADDED Requirements
 
+### Requirement: The tree stores only keys that have a value
+
+The B-tree SHALL store an entry for a key if and only if the key has a value. An entry SHALL consist of a key and a `Value`. `NodeData`, its `has_descendants` flag and its encoding tag `NodeDataTag` SHALL be removed, `Node::values` SHALL hold `Arc<Value>`, and a node's page encoding SHALL store each value without a tag byte.
+
+`Set(k, v)` SHALL insert the entry at `k` or replace its value, and SHALL NOT look up, create, modify or remove any other entry. `Kill(k)` SHALL remove the entries whose keys lie in `[k, k.prefix_upper_bound())`, and SHALL NOT look up, modify or remove any entry outside that range.
+
+`data(k)` SHALL report a value when the entry at `k` exists, and descendants when the smallest stored key greater than `k` has `k` as a proper prefix; both SHALL be read from the same version. `get`, `data`, `order` and `query` SHALL return the same results as before this change for the same logical contents. `Database::collect`, `Database::collect_prefix` and `Transaction::collect` SHALL yield only keys that have a value, and their item type SHALL be `(Key, Value)` instead of `(Key, Option<Value>)`. A scan that reaches no key with a value SHALL yield an empty stream.
+
+`BTree::ensure_ancestors`, `update_descendants_flag`, `update_flag_in_node`, `update_ancestors_after_kill`, `has_any_descendants`, `check_descendants_from_node`, `query_with_value`, `insert_non_full_with_data` and `set_internal` SHALL be removed, not converted to copy on write.
+
+#### Scenario: A set creates no prefix entries
+
+- **WHEN** `^A{1,2,3} = "x"` is set in an empty `^A`
+- **THEN** the tree holds exactly one entry, `{1,2,3}`, and `get ^A{1}` and `get ^A{1,2}` return `None`
+
+#### Scenario: Descendants are derived
+
+- **WHEN** `^A` holds only `{1,2,3}`
+- **THEN** `data ^A{1}` and `data ^A{1,2}` return `HasDescendants`, `data ^A{1,2,3}` returns `HasValue`, and `data ^A{2}` returns `NoData`
+
+#### Scenario: Value and descendants
+
+- **WHEN** `^A` holds `{1} = "a"` and `{1,2} = "b"`
+- **THEN** `data ^A{1}` returns `Both`
+
+#### Scenario: A successor that is not a descendant
+
+- **WHEN** `^A` holds only `{1} = "a"` and `{2,5} = "b"`
+- **THEN** `data ^A{1}` returns `HasValue`
+
+#### Scenario: A kill touches nothing outside its range
+
+- **WHEN** `^A` holds `{1,2,3}` and `{1,4}`, and `^A{1,2}` is killed
+- **THEN** `{1,4}` is still stored, no entry outside `[{1,2}, {1,2}.prefix_upper_bound())` was looked up or written, and `data ^A{1}` returns `HasDescendants`
+
+#### Scenario: Killing the last descendant
+
+- **WHEN** `^A` holds only `{1,4}`, and `^A{1,4}` is killed
+- **THEN** `^A` is empty and `data ^A{1}` returns `NoData`
+
+#### Scenario: `collect` yields only keys with a value
+
+- **WHEN** `^A` holds only `{1,2,3} = "x"`
+- **THEN** `collect` over `^A` yields exactly one item, `({1,2,3}, "x")`, both from `Database::collect` and from `Transaction::collect` in a transaction that set `{1,2,3}` itself without committing
+
+#### Scenario: Nothing in range
+
+- **WHEN** `collect` scans a range of `^A` that contains no stored key, or `^A` does not exist
+- **THEN** the stream is empty
+
 ### Requirement: Published nodes are immutable
 
 No operation SHALL modify a node that a published version can reach. After an apply, the root it started from SHALL still resolve to the contents it had before.
@@ -44,7 +94,7 @@ An apply SHALL copy each node it modifies at most once, however many operations 
 
 ### Requirement: One apply per name per commit
 
-`BTree::apply(root, ops, ctx)` SHALL apply one commit's operations for one name, in key order, and SHALL return the new root, or `None` when the tree became empty. Operations SHALL be `Set` and `Kill`. Neither SHALL fail because of the key or value it carries, so every error `apply` returns is an engine failure. Within one apply, ancestors already ensured for an earlier key SHALL NOT be looked up again.
+`BTree::apply(root, ops, ctx)` SHALL apply one commit's operations for one name, in key order, and SHALL return the new root, or `None` when the tree became empty. Operations SHALL be `Set` and `Kill`. Neither SHALL fail because of the key or value it carries, so every error `apply` returns is an engine failure. A `Set` SHALL write only the entry at its own key and a `Kill` SHALL remove only the entries under its own key, so `apply` SHALL keep no record of prefixes across operations.
 
 #### Scenario: Two globals
 
@@ -56,10 +106,10 @@ An apply SHALL copy each node it modifies at most once, however many operations 
 - **WHEN** an apply kills every key of `^A`
 - **THEN** it returns `None`, and the version that publishes it no longer contains `^A`
 
-#### Scenario: Shared ancestors
+#### Scenario: Keys under a shared prefix
 
-- **WHEN** a commit sets `1000` keys under `^A{123}`
-- **THEN** the ancestors `^A{}` and `^A{123}` are each ensured once
+- **WHEN** a commit sets `1000` keys under `^A{123}`, and `^A{123}` has no value
+- **THEN** the apply writes exactly those `1000` entries, and no entry is created for `^A{123}`
 
 ### Requirement: Removed nodes are retired, not freed
 
