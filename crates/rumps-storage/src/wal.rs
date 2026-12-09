@@ -12,26 +12,16 @@
 //! - [`WalReader`]: Reads records sequentially with checksum verification
 //! - [`SyncMode`]: When to sync writes to disk
 //!
-//! # Design: Incremental Kill Records
+//! # Design: Logical Kill Records
 //!
-//! When a KILL operation removes a subtree (e.g., `KILL ^PATIENT(123)` which
-//! has children `NAME`, `DOB`, `ADDR`), we emit one `KillEntry` record per
-//! deleted key rather than storing the entire subtree in a single record.
+//! A KILL of a subtree (e.g., `KILL ^PATIENT(123)` which has children `NAME`,
+//! `DOB`, `ADDR`) is logged as one `Kill` record naming the root of the
+//! subtree, never as one record per deleted key. Recovery replays it by
+//! killing the same subtree again.
 //!
-//! This keeps each WAL record bounded in size, at the cost of a longer WAL
-//! for large subtree deletions.
-//!
-//! ## Alternative approaches (not implemented):
-//!
-//! 1. **Inline subtree**: Store `Vec<(Key, NodeData)>` in a single record.
-//!    Simpler but unbounded record size for large subtrees.
-//!
-//! 2. **Reference-based undo**: Store references to data file locations
-//!    instead of actual data. Bounded size but complicates recovery (must
-//!    read both WAL and data file).
-//!
-//! 3. **Hybrid**: Small subtrees inline, large ones split or use references.
-//!    More complex, may be worth revisiting if performance requires it.
+//! The log is redo-only, so the deleted data is never needed; producing the
+//! record reads nothing from the tree, and its size does not depend on the
+//! size of the subtree.
 
 mod files;
 mod format;
@@ -51,7 +41,6 @@ use serde::{Deserialize, Serialize};
 pub(crate) use writer::WalWriter;
 pub use writer::{SyncMode, WalWriterConfig};
 
-use crate::node::NodeData;
 use crate::transaction::TransactionId;
 
 /// A WAL sequence number - monotonically increasing across all WAL files.
@@ -122,7 +111,7 @@ impl Display for WalSequence {
 /// A record in the Write-Ahead Log.
 ///
 /// Each record represents either a transaction lifecycle event (begin, commit,
-/// abort) or a single data modification operation (set, kill entry).
+/// abort) or a single data modification operation (set, kill).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum WalRecord {
     /// Transaction has started.
@@ -159,20 +148,17 @@ pub(crate) enum WalRecord {
         value: Value,
     },
 
-    /// A single entry deletion within a KILL operation.
+    /// A KILL operation within a transaction.
     ///
-    /// When killing a subtree, one `KillEntry` is emitted per deleted key.
-    /// This keeps each record bounded in size. To undo a KILL, replay all
-    /// `KillEntry` records for that transaction by re-inserting their data.
-    KillEntry {
+    /// Removes `key` and every key beneath it; one record covers the whole
+    /// subtree.
+    Kill {
         /// The transaction performing this operation.
         txn_id: TransactionId,
         /// The variable name (global only; locals aren't persisted).
         name: Name,
-        /// The key path of the deleted entry.
+        /// The key path of the root of the killed subtree.
         key: Key,
-        /// The deleted data (for undo on abort).
-        data: NodeData,
     },
 
     /// A checkpoint marker.
@@ -236,12 +222,11 @@ mod tests {
     }
 
     #[test]
-    fn kill_entry_roundtrip() {
-        let rec = WalRecord::KillEntry {
+    fn kill_roundtrip() {
+        let rec = WalRecord::Kill {
             txn_id: 3.into(),
             name: global!("PATIENT"),
             key: key![123, "NAME"],
-            data: NodeData::new(Some("John".into()), false),
         };
         let bytes = bincode::serialize(&rec).expect("serialize");
         let decoded: WalRecord =
@@ -297,11 +282,10 @@ mod tests {
             key: key![1],
             value: 1i64.into(),
         };
-        let kill_minimal = WalRecord::KillEntry {
+        let kill_minimal = WalRecord::Kill {
             txn_id: 1.into(),
             name: global!("X"),
             key: key![1],
-            data: NodeData::new(Some(1i64.into()), false),
         };
 
         let sizes = [
@@ -313,7 +297,7 @@ mod tests {
                 bincode::serialize(&set_minimal).unwrap().len(),
             ),
             (
-                "KillEntry (minimal)",
+                "Kill (minimal)",
                 bincode::serialize(&kill_minimal).unwrap().len(),
             ),
         ];
@@ -327,10 +311,10 @@ mod tests {
         assert!(sizes[0].1 <= 16, "TxnBegin too large: {}", sizes[0].1);
         assert!(sizes[1].1 <= 16, "TxnCommit too large: {}", sizes[1].1);
         assert!(sizes[2].1 <= 16, "Checkpoint too large: {}", sizes[2].1);
-        // `Set` and `KillEntry` have more fields, but minimal versions should
-        // be bounded; `Set` is `50` bytes and `KillEntry` `59` today
+        // `Set` and `Kill` have more fields, but minimal versions should be
+        // bounded; `Set` is `50` bytes and `Kill` `41` today
         assert!(sizes[3].1 <= 56, "Set too large: {}", sizes[3].1);
-        assert!(sizes[4].1 <= 64, "KillEntry too large: {}", sizes[4].1);
+        assert!(sizes[4].1 <= 48, "Kill too large: {}", sizes[4].1);
     }
 
     // WalSequence tests

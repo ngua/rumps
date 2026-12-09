@@ -129,7 +129,7 @@ use crate::engine::{
     StorageMetadata, Superblock,
 };
 use crate::error::StorageError;
-use crate::node::{NodeData, NodeId};
+use crate::node::NodeId;
 use crate::page::{self, DirtyPageStats};
 use crate::transaction::{
     Transaction, TransactionBuilder, TransactionContext, TransactionId,
@@ -1290,7 +1290,9 @@ impl Database {
 
     /// Kills a key/subtree with an explicit transaction ID.
     ///
-    /// This is the internal version used by `Transaction::commit()`.
+    /// This is the internal version used by `Transaction::commit()`. A kill of
+    /// a global is logged as one `WalRecord::Kill`, without reading the
+    /// subtree it removes.
     pub(crate) async fn kill_with_txn(
         &self,
         name: &Name,
@@ -1302,45 +1304,14 @@ impl Database {
         match opt_root {
             None => Ok(()),
             Some(root) => {
-                let to_delete = match (name, self.storage.as_ref()) {
-                    (Name::Global(_), Some(_)) => {
-                        let mut entries = Vec::new();
-
-                        if let Some(arc_data) =
-                            self.btree.get_internal(root, key).await?
-                        {
-                            entries.push((key.clone(), (*arc_data).clone()));
-                        }
-
-                        let descendants: Vec<(Key, NodeData)> = self
-                            .btree
-                            .collect_at(root, Scan::from(Some(key)), None)
-                            .try_filter(|(k, _)| {
-                                future::ready(k.starts_with(key))
-                            })
-                            .try_collect()
-                            .await?;
-
-                        entries.extend(descendants);
-                        Some(entries)
-                    }
-                    _ => None,
-                };
-
-                if let (Some(entries), Some(storage)) =
-                    (to_delete, self.storage.as_ref())
+                if let (Name::Global(_), Some(storage)) =
+                    (name, self.storage.as_ref())
                 {
-                    stream::iter(entries.iter().map(Ok))
-                        .try_for_each(|(k, data)| async move {
-                            storage
-                                .wal_append(&WalRecord::KillEntry {
-                                    txn_id,
-                                    name: name.clone(),
-                                    key: k.clone(),
-                                    data: data.clone(),
-                                })
-                                .await
-                                .map(|_| ())
+                    storage
+                        .wal_append(&WalRecord::Kill {
+                            txn_id,
+                            name: name.clone(),
+                            key: key.clone(),
                         })
                         .await?;
                 }
@@ -1482,7 +1453,7 @@ impl Database {
 
                         Ok(())
                     }
-                    WalOp::KillEntry { name, key, data: _ } => {
+                    WalOp::Kill { name, key } => {
                         let opt_root = self.get_root(name).await?;
                         match opt_root {
                             Some(root) => {

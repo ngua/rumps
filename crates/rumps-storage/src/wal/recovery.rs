@@ -4,7 +4,7 @@
 //!
 //! 1. Read all records from WAL sequentially
 //! 2. Track transaction states: `TxnBegin` → pending, `TxnCommit` → committed, `TxnAbort` → aborted
-//! 3. Collect `Set` and `KillEntry` operations grouped by transaction
+//! 3. Collect `Set` and `Kill` operations grouped by transaction
 //! 4. Return only operations from committed transactions (in sequence order)
 //! 5. Report uncommitted transactions (began but never committed/aborted)
 //!
@@ -40,7 +40,6 @@ use rumps_types::{Key, Name, Value};
 use super::WalSequence;
 use super::reader::WalReader;
 use crate::error::Result;
-use crate::node::NodeData;
 use crate::transaction::TransactionId;
 
 /// A single operation from a committed transaction.
@@ -67,14 +66,12 @@ pub(crate) enum WalOp {
         value: Value,
     },
 
-    /// A single KILL entry (one key from a subtree deletion).
-    KillEntry {
+    /// A KILL operation, removing `key` and every key beneath it.
+    Kill {
         /// Variable name.
         name: Name,
-        /// Key path that was deleted.
+        /// Key path of the root of the killed subtree.
         key: Key,
-        /// The deleted data (for undo).
-        data: NodeData,
     },
 }
 
@@ -648,7 +645,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn kill_entry_recovery() {
+    async fn kill_recovery() {
         let dir = TempDir::new().expect("temp dir");
 
         {
@@ -659,11 +656,10 @@ mod tests {
                 .await
                 .expect("append");
             writer
-                .append(&WalRecord::KillEntry {
+                .append(&WalRecord::Kill {
                     txn_id: 1.into(),
                     name: global!("TEST"),
                     key: key!["deleted"],
-                    data: NodeData::new(Some("old_value".into()), false),
                 })
                 .await
                 .expect("append");
@@ -681,7 +677,7 @@ mod tests {
         assert_eq!(result.committed_ops.len(), 1);
 
         let op = result.committed_ops.first().unwrap();
-        assert!(matches!(op.op, WalOp::KillEntry { .. }));
+        assert!(matches!(op.op, WalOp::Kill { .. }));
     }
 
     #[tokio::test]

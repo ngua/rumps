@@ -798,7 +798,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::node::NodeData;
     use crate::transaction::TransactionId;
     use crate::wal::WalReader;
 
@@ -974,11 +973,10 @@ mod tests {
                 key: key![1],
                 value: 42i64.into(),
             },
-            WalRecord::KillEntry {
+            WalRecord::Kill {
                 txn_id: TransactionId::from(1),
                 name: global!("X"),
                 key: key![2],
-                data: NodeData::new(Some("deleted".into()), true),
             },
             WalRecord::TxnCommit {
                 txn_id: TransactionId::from(1),

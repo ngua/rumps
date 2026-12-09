@@ -418,15 +418,10 @@ impl WalReader {
                     });
                 }
 
-                WalRecord::KillEntry {
-                    txn_id,
-                    name,
-                    key,
-                    data,
-                } => {
+                WalRecord::Kill { txn_id, name, key } => {
                     acc.txn_ops.entry(txn_id).or_default().push(BufferedOp {
                         seq: entry.seq,
-                        op: WalOp::KillEntry { name, key, data },
+                        op: WalOp::Kill { name, key },
                     });
                 }
 
@@ -542,7 +537,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::node::NodeData;
     use crate::transaction::TransactionId;
 
     /// Helper to create a reader and immediately convert to writer for setup.
@@ -728,11 +722,10 @@ mod tests {
                 key: key![1],
                 value: 42i64.into(),
             },
-            WalRecord::KillEntry {
+            WalRecord::Kill {
                 txn_id: TransactionId::from(1),
                 name: global!("X"),
                 key: key![2],
-                data: NodeData::new(Some("deleted".into()), true),
             },
             WalRecord::TxnCommit {
                 txn_id: TransactionId::from(1),

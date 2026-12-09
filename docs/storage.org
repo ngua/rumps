@@ -236,8 +236,8 @@ If we crash after step 2 but before step 4, recovery replays the WAL to reconstr
 │  SET { name, key, value }                                              │
 │    - Records the new value; the log is redo-only                       │
 │                                                                        │
-│  KILL_ENTRY { name, key, data }                                        │
-│    - Records deletion of a single key (subtree kills generate many)    │
+│  KILL { name, key }                                                    │
+│    - Records deletion of a key and its whole subtree in one record     │
 │                                                                        │
 │  TXN_BEGIN { txn_id }                                                  │
 │    - Marks transaction start (not written today)                       │
@@ -527,7 +527,7 @@ All writes to globals /must/ occur within transactions. This ensures:
 
 3a. Commit
    - Validate the write set for conflicts, then record it
-   - Apply the buffered writes, logging one SET or KILL_ENTRY per
+   - Apply the buffered writes, logging one SET or KILL per
      write (writes to one global are applied in order; globals are
      applied in parallel)
    - Log TXN_COMMIT
