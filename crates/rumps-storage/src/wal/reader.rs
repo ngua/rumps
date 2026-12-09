@@ -541,6 +541,8 @@ impl WalRecordStream {
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
     use futures::TryStreamExt;
     use rumps_types::{global, key};
     use tempfile::TempDir;
@@ -596,7 +598,7 @@ mod tests {
         let rec = WalRecord::TxnBegin {
             txn_id: TransactionId::from(42),
         };
-        write_records(&dir, &[rec.clone()]).await;
+        write_records(&dir, slice::from_ref(&rec)).await;
 
         let mut reader = WalReader::open(dir.path()).await.expect("open");
 
@@ -716,7 +718,7 @@ mod tests {
             reader.into_stream().try_collect().await.expect("collect");
 
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries.get(0).unwrap().seq, WalSequence::ZERO);
+        assert_eq!(entries.first().unwrap().seq, WalSequence::ZERO);
         assert_eq!(entries.get(1).unwrap().seq, WalSequence::from(1));
     }
 
@@ -840,7 +842,7 @@ mod tests {
         let rec = WalRecord::TxnBegin {
             txn_id: TransactionId::from(1),
         };
-        write_records(&dir, &[rec.clone()]).await;
+        write_records(&dir, slice::from_ref(&rec)).await;
 
         // Append partial record header (incomplete)
         let path = dir.path().join("wal.log");

@@ -42,3 +42,8 @@ pub(crate) const PAGE_SIZE: usize = {
         Err(_) => 4096,
     }
 };
+
+// `RUMPS_PAGE_SIZE` is set at compile time, so a value out of range is a
+// build error rather than a test failure
+const _: () = assert!(PAGE_SIZE >= 512, "page size too small");
+const _: () = assert!(PAGE_SIZE <= 65536, "page size too large");

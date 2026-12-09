@@ -635,21 +635,21 @@ mod tests {
     fn test_node_data_empty() {
         let node = NodeData::empty();
         assert_eq!(node.value, None);
-        assert_eq!(node.has_descendants, false);
+        assert!(!node.has_descendants);
     }
 
     #[test]
     fn test_node_data_with_value() {
         let node = NodeData::with_value(value!(42));
         assert_eq!(node.value, Some(value!(42)));
-        assert_eq!(node.has_descendants, false);
+        assert!(!node.has_descendants);
     }
 
     #[test]
     fn test_node_data_with_descendants() {
         let node = NodeData::with_descendants();
         assert_eq!(node.value, None);
-        assert_eq!(node.has_descendants, true);
+        assert!(node.has_descendants);
     }
 
     #[test]
@@ -657,22 +657,22 @@ mod tests {
         // Empty
         let empty = NodeData::new(None, false);
         assert_eq!(empty.value, None);
-        assert_eq!(empty.has_descendants, false);
+        assert!(!empty.has_descendants);
 
         // Intermediate
         let intermediate = NodeData::new(None, true);
         assert_eq!(intermediate.value, None);
-        assert_eq!(intermediate.has_descendants, true);
+        assert!(intermediate.has_descendants);
 
         // Leaf
         let leaf = NodeData::new(Some(value!("test")), false);
         assert_eq!(leaf.value, Some(value!("test")));
-        assert_eq!(leaf.has_descendants, false);
+        assert!(!leaf.has_descendants);
 
         // Both
         let both = NodeData::new(Some(value!(true)), true);
         assert_eq!(both.value, Some(value!(true)));
-        assert_eq!(both.has_descendants, true);
+        assert!(both.has_descendants);
     }
 
     // Accessor Tests

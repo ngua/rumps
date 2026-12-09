@@ -144,12 +144,6 @@ mod tests {
     }
 
     #[test]
-    fn page_size_reasonable() {
-        assert!(PAGE_SIZE >= 512, "page size too small");
-        assert!(PAGE_SIZE <= 65536, "page size too large");
-    }
-
-    #[test]
     fn page_id_from_page_num_overflow() {
         // Page number that would overflow when multiplied by PAGE_SIZE
         let huge = u64::MAX / PAGE_SIZE as u64 + 1;

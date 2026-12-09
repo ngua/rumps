@@ -1706,9 +1706,7 @@ mod tests {
         let name = format!("G{i:03}");
         let can_fit = {
             let chain = engine.registry_chain.read().await;
-            chain
-                .first()
-                .map_or(false, |(_, reg)| reg.can_insert(&name))
+            chain.first().is_some_and(|(_, reg)| reg.can_insert(&name))
         };
         if can_fit {
             engine
@@ -2070,7 +2068,7 @@ mod tests {
 
         let chain = engine.registry_chain.read().await;
         assert_eq!(chain.len(), 1);
-        assert!(chain.first().map_or(true, |(_, r)| r.entries.is_empty()));
+        assert!(chain.first().is_none_or(|(_, r)| r.entries.is_empty()));
     }
 
     #[test]

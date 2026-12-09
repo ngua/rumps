@@ -1,4 +1,5 @@
 #[cfg(test)]
+#[allow(clippy::module_inception, reason = "`btree::tests` is a test file")]
 mod tests {
     use std::sync::Arc;
 

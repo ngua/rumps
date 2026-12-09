@@ -32,8 +32,8 @@ enum Mode {
 impl fmt::Display for Mode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Mode::InMemory => write!(f, "InMemory"),
-            Mode::OnDisk => write!(f, "OnDisk"),
+            Self::InMemory => write!(f, "InMemory"),
+            Self::OnDisk => write!(f, "OnDisk"),
         }
     }
 }

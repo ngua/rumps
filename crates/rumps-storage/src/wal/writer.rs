@@ -524,10 +524,9 @@ impl WalTask {
 
             if let Some(info) =
                 WalFileInfo::from_archive_name(entry.path(), &name_str)
+                && info.last_seq.is_some_and(|seq| seq <= checkpoint_seq)
             {
-                if info.last_seq.is_some_and(|seq| seq <= checkpoint_seq) {
-                    to_delete.push(info.path);
-                }
+                to_delete.push(info.path);
             }
         }
 
@@ -966,7 +965,7 @@ mod tests {
     async fn all_record_types() {
         let (writer, _dir) = temp_writer(WalWriterConfig::default()).await;
 
-        let recs = vec![
+        let recs = [
             WalRecord::TxnBegin {
                 txn_id: TransactionId::from(1),
             },

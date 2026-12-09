@@ -3253,7 +3253,7 @@ mod tests {
 
             // Process N transactions writing to disjoint keys
             let mut results = Vec::with_capacity(n as usize);
-            (0..n).into_iter().for_each(|i| {
+            (0..n).for_each(|i| {
                 let db = Arc::clone(&db);
                 let name = name.clone();
                 let r = tokio::task::block_in_place(|| {
@@ -3283,7 +3283,7 @@ mod tests {
             });
 
             // Verify all values persisted
-            (0..n).into_iter().for_each(|i| {
+            (0..n).for_each(|i| {
                 let db = Arc::clone(&db);
                 let name = name.clone();
                 tokio::task::block_in_place(|| {
@@ -3306,7 +3306,7 @@ mod tests {
 
             // Start N transactions, all targeting the same key
             let mut txns = Vec::with_capacity(n as usize);
-            (0..n).into_iter().for_each(|i| {
+            (0..n).for_each(|i| {
                 let db = Arc::clone(&db);
                 let txn = tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current()
@@ -3373,7 +3373,7 @@ mod tests {
 
             // Process transactions writing to various keys
             let mut results = Vec::with_capacity(n_txns as usize);
-            (0..n_txns).into_iter().for_each(|i| {
+            (0..n_txns).for_each(|i| {
                 let key_idx = i % n_keys;
                 let db = Arc::clone(&db);
                 let name = name.clone();
@@ -3442,7 +3442,7 @@ mod tests {
             let mut both_succeeded = 0usize;
             let mut one_succeeded = 0usize;
 
-            (0..n_trials).into_iter().for_each(|trial| {
+            (0..n_trials).for_each(|trial| {
                 let db = Arc::clone(&db);
                 let name = name.clone();
                 let key = key.clone();
@@ -3540,7 +3540,7 @@ mod tests {
 
             // Each transaction writes to its own global
             let mut results = Vec::with_capacity(n as usize);
-            (0..n).into_iter().for_each(|i| {
+            (0..n).for_each(|i| {
                 let db = Arc::clone(&db);
                 let r = tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(async {
@@ -3575,7 +3575,7 @@ mod tests {
             });
 
             // Verify values
-            (0..n).into_iter().for_each(|i| {
+            (0..n).for_each(|i| {
                 let db = Arc::clone(&db);
                 tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(async {
