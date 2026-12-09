@@ -47,9 +47,11 @@ The database SHALL expose committed state only through published versions. A ver
 - **WHEN** `Database::data` runs on `^A{1}` while a commit that sets `^A{1}` and `^A{1,"x"}` is being published
 - **THEN** the result reflects exactly one version, either before or after that commit
 
-### Requirement: `collect` streams pin for their lifetime
+### Requirement: `collect` streams own their pin
 
-A stream returned by `Database::collect`, `Transaction::collect` or `Database::collect_prefix` SHALL read only from the version pinned when the stream was created, and SHALL hold that pin until the stream is dropped. No node reachable from the pinned version SHALL be freed while the stream exists.
+A stream returned by `Database::collect`, `Transaction::collect` or `Database::collect_prefix` SHALL read only from the version pinned when the stream was created. The stream SHALL own that pin, an `Arc<Version>` held in the stream's state, and SHALL release it when the stream ends or is dropped, whichever comes first. A `Transaction::collect` stream SHALL hold its own reference to the transaction's version, so releasing it SHALL NOT release the transaction's pin. No node reachable from the pinned version SHALL be freed while the stream holds its pin.
+
+Pinning SHALL NOT change the shape of the returned stream. `Database::collect` and `Database::collect_prefix` SHALL return `Result<impl Stream<Item = Result<(Key, Value)>> + Send + '_>`, and `Transaction::collect` SHALL keep its signature with the same item type. The returned streams SHALL be `Unpin`, so that callers can poll them with `StreamExt::next` and compose them with stream combinators without pinning them.
 
 #### Scenario: Concurrent commits do not affect an open stream
 
@@ -65,6 +67,21 @@ A stream returned by `Database::collect`, `Transaction::collect` or `Database::c
 
 - **WHEN** a stream is dropped before it is exhausted
 - **THEN** its pin is released, and nodes retired after its version become reclaimable once no other pin can reach them
+
+#### Scenario: An exhausted stream releases its pin
+
+- **WHEN** a stream has yielded its last item and returned `None`, but is not dropped
+- **THEN** its pin is released, and nodes retired after its version become reclaimable once no other pin can reach them
+
+#### Scenario: A transaction's stream does not release the transaction's pin
+
+- **WHEN** a `Transaction::collect` stream is exhausted or dropped while its transaction is still open
+- **THEN** the transaction still reads from the version it pinned at start
+
+#### Scenario: Streams compose without pinning
+
+- **WHEN** a caller polls a `collect` stream with `StreamExt::next`, and chains `map`, `try_filter` and `try_collect` on another, without `pin_mut!` or `Box::pin`
+- **THEN** both compile and yield the entries of the pinned version
 
 ### Requirement: Committed writes are visible to later reads
 

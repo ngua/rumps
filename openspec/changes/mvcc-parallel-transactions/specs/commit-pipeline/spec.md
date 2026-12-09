@@ -182,7 +182,7 @@ When a commit fails after receiving its timestamp through an engine failure, a W
 
 ### Requirement: Local writes outside transactions are implicit commits
 
-`Database::set`, `kill` and `increment` on a local SHALL be applied as commits that skip validation, record marks, write nothing to the WAL and do not wait for their own durability. They SHALL be published in timestamp order like every other commit, before the call returns.
+`Database::set`, `delete`, `kill` and `increment` on a local SHALL be applied as commits that skip validation, record marks, write nothing to the WAL and do not wait for their own durability. They SHALL be published in timestamp order like every other commit, before the call returns.
 
 `Database::increment` SHALL read the current value from the root delivered by its baton, after every earlier apply to the name, and SHALL apply the new value as a `Set`, so that concurrent increments of one key never lose updates. When computing the new value fails, the increment SHALL pass the delivered root on unchanged, SHALL complete as an empty commit, SHALL return the error to its caller, and SHALL NOT poison the database.
 

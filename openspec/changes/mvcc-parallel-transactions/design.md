@@ -11,6 +11,7 @@ A commit today (`Transaction::commit`, `transaction.rs`) validates its write set
 - **Nodes that cannot be written**: a node is exactly one page, and `encode_node` fails with "node too large for page" when its encoding does not fit. Nothing limits key or value size on write, so a few large values in one node make it unwritable.
 - **Stored prefix entries**: the tree stores an entry not only for every key that has a value, but also for every proper prefix of such a key, so that `data` can read a stored `has_descendants` flag. Setting `^A{1,2,3}` calls `BTree::set_internal`, which first calls `ensure_ancestors`: for `{1}` and then `{1,2}`, it looks the prefix up and either inserts a value-less entry with `has_descendants = true` (`NodeData::with_descendants`) or sets the flag on the existing entry through `update_descendants_flag`. Every kill that removes something ends in `update_ancestors_after_kill`, which looks up every proper prefix of the killed key again, scans for remaining descendants with `has_any_descendants`, and then sets the flag, clears it, or deletes the entry. The flags are derived state that every write path must keep consistent, and the kill path already recomputes them by scanning. Under copy on write, each of these extra lookups and writes would also copy a path.
 - **Write buffer bug**: `kill` leaves buffered descendant writes in place, so `set ^A{1,"x"}` followed by `kill ^A{1}` keeps `^A{1,"x"}`, both inside the transaction and after commit.
+- **No point delete**: there is no way to remove a key's value while keeping its descendants. `WriteOp::Delete` exists in the write buffer, but nothing constructs it, and every path that matches on it treats it as a kill.
 
 `collect` is the iteration primitive and already runs on `Cursor`. Long-lived `collect` streams are normal: the server forwards them as NDJSON at the client's pace.
 
@@ -28,13 +29,14 @@ RUMPS is not in production, and no databases exist that must survive this change
 - Node memory on a disk-backed database bounded by `max_memory_bytes`, whatever the size of the database and however long pins are held
 - Every node can be written to disk; key and value sizes are bounded when they are written, not discovered at a checkpoint
 - The tree stores only keys that have a value; prefix entries, the `has_descendants` flag and every function that maintains them are deleted, not converted to copy on write (Decision 20)
-- The tree's algorithms are otherwise unchanged: a pure B-tree with values in internal nodes, the same search, split, merge and rebalance code and the same collation. Besides Decision 20, only the page format changes, so that a node can be larger than a page (Decision 18)
+- `delete` removes the value at one key and leaves its descendants, in transactions, on locals, and through the server and client (Decision 21)
+- The tree's algorithms are otherwise unchanged: a pure B-tree with values in internal nodes, the same search, split, merge and rebalance code and the same collation. Besides Decision 20 and generalizing `remove_prefix_range` to a key range (Decision 21), only the page format changes, so that a node can be larger than a page (Decision 18)
 
 **Non-Goals:**
 
 - Serializable isolation; write skew remains possible
 - A write-optimized tree (B-epsilon tree); revisit only if measurements show node copying or reclamation dominates
-- Byte-budgeted node capacity; overflow extents make every node fit (Decision 18), and the default `min_degree` is tuned by measurement instead (task `9.3`)
+- Byte-budgeted node capacity; overflow extents make every node fit (Decision 18), and the default `min_degree` is tuned by measurement instead (task `10.3`)
 - Out-of-line storage for large values (see Decision 18)
 - Per-session memory quotas for locals in the server; the server's limit covers all sessions together
 - Reclaiming pages leaked by a crash (see Follow-ups)
@@ -70,7 +72,7 @@ Owned nodes live in the `ApplyCtx`, not in the node cache, while the apply runs;
 
 ### 2. One apply per name per commit
 
-`BTree::apply(root: Option<NodeId>, ops: &[(Key, Op)], ctx: &mut ApplyCtx) -> Result<Option<NodeId>>` applies one commit's operations for one name in key order and returns the new root, or `None` when the tree became empty. `Op` is `Set(Value)` or `Kill`. Neither can fail because of what it carries, so every error `apply` returns is an engine failure, which Decision 12 relies on; `increment` is evaluated before the apply, not inside it (Decision 13). A `Set` writes only the entry at its own key, and a `Kill` removes only the entries under its own key; neither looks up or writes any other key (Decision 20), so there is no per-batch bookkeeping of prefixes.
+`BTree::apply(root: Option<NodeId>, ops: &[(Key, Op)], ctx: &mut ApplyCtx) -> Result<Option<NodeId>>` applies one commit's operations for one name in key order and returns the new root, or `None` when the tree became empty. `Op` is `Set(Value)`, `Kill` or `Delete` (Decision 21). None can fail because of what it carries, so every error `apply` returns is an engine failure, which Decision 12 relies on; `increment` is evaluated before the apply, not inside it (Decision 13). A `Set` writes only the entry at its own key, a `Delete` removes only the entry at its own key, and a `Kill` removes only the entries under its own key; none looks up or writes any other key (Decision 20), so there is no per-batch bookkeeping of prefixes.
 
 Key order is correct because the write buffer holds at most one operation per key and a kill has already removed every buffered write it supersedes (Decision 7): `kill ^A{1}` sorts before `set ^A{1,"x"}`, and that set is in the buffer only if it came after the kill.
 
@@ -114,7 +116,11 @@ This needs no epochs, no watermark scan and no diff walk; the commit already kno
 
 - A transaction pins at `TransactionBuilder::start` and holds the pin until commit, rollback or drop. `get`, `data`, `order`, `query` and `collect` resolve against that version merged with its write buffer.
 - `Database::get`, `data`, `order` and `query` pin for the duration of the call.
-- `Database::collect`, `Transaction::collect` and `collect_prefix` streams capture the pin and hold it until the stream is dropped.
+- `Database::collect`, `Transaction::collect` and `collect_prefix` streams own a pin and hold it until the stream ends or is dropped.
+
+**A stream's pin is part of its state, not its type.** A pin is an `Arc<Version>` (Decision 5); it has nothing to do with `std::pin::Pin`. A stream moves its pin into its own state when it is created, so pinning does not change what `collect` returns: `Database::collect` and `collect_prefix` still return `Result<impl Stream<Item = Result<(Key, Value)>> + Send + '_>`, and `Transaction::collect` keeps its signature, with the same item type. The `'_` still borrows the `Database` to reach the node cache; the version is owned, not borrowed, so it adds no lifetime. Both functions already box the stream (`.boxed()`) before returning it, which keeps the returned type `Unpin`, so callers poll it with `StreamExt::next` and chain `map`, `try_filter`, `take` or `try_collect` on it without `pin_mut!` or `Box::pin`. A `Transaction::collect` stream holds its own reference to the transaction's version, so dropping or exhausting the stream never releases the transaction's pin.
+
+**A stream releases its pin when it ends.** The state a stream moves to once it has yielded its last item (`CollectState::Done` today) holds no `Arc`, so a finished stream that is still alive holds back no reclamation. A stream that has not ended holds its pin until it is dropped, even when nothing polls it, and so does any combinator that wraps it: `s.take(10)` stops pulling after `10` items but keeps the inner stream, and with it the pin, until the `Take` is dropped. That is ordinary ownership, not something to work around; the oldest pinned timestamp in `DatabaseStats` (Decision 14) makes a stream kept alive by mistake visible.
 
 **Long-lived streams pin for their whole lifetime.** This is the fastest option: each step is a plain cursor advance, with no version checks and no re-seeks. It is also the most correct: a stream is a consistent snapshot, so it never mixes two commits, never skips or repeats a key across a concurrent split, and never reads a freed node. The cost is space: while a stream is open, every node retired after its version stays allocated. That is the usual MVCC trade-off; it is bounded by the stream's lifetime, and diagnostics (Decision 14) make a stuck stream visible. On a disk-backed database the retained nodes need not stay in memory: they are evicted or spilled like any other node and reloaded if the stream reaches them (Decision 19), so a long pin holds disk space, not memory.
 
@@ -125,7 +131,7 @@ This needs no epochs, no watermark scan and no diff walk; the commit already kno
 
 ### 7. A kill removes the buffered writes it supersedes
 
-`Transaction::kill(name, key)` removes the buffered entries in `[key, key.prefix_upper_bound())` for that name, then inserts `KillSubtree` at `key`. A key's descendants form one contiguous range of the `BTreeMap<(Name, Key), WriteOp>`, so this is a range removal. A later `set` under the killed key is simply buffered after it. Reads in the transaction hide snapshot entries under a buffered kill of any prefix, and buffered writes are no longer visible unconditionally. The unused `WriteOp::Delete` is removed.
+`Transaction::kill(name, key)` removes the buffered entries in `[key, key.prefix_upper_bound())` for that name, then inserts `KillSubtree` at `key`. A key's descendants form one contiguous range of the `BTreeMap<(Name, Key), WriteOp>`, so this is a range removal. A later `set` under the killed key is simply buffered after it. Reads in the transaction hide snapshot entries under a buffered kill of any prefix, and buffered writes are no longer visible unconditionally. `WriteOp::Delete` is kept for `delete` (Decision 21): a buffered delete hides only the snapshot entry at its own key, never entries beneath it, and a kill removes it like any other buffered write in its range.
 
 **Why**: this fixes the ordering bug without recording an order. Nothing downstream needs to reason about kill versus descendant order within one commit.
 
@@ -136,6 +142,7 @@ First committer wins, as today, but kills now conflict with writes beneath them.
 | Operation | Checks | Records |
 |---|---|---|
 | `set k` | `Point(k)`; `Kill(p)` for each proper prefix `p` of `k` | `Point(k)`; `Desc(p)` for each proper prefix `p` |
+| `delete k` | `Point(k)`; `Kill(p)` for each proper prefix `p` | `Point(k)`; `Desc(p)` for each proper prefix `p` |
 | `kill k` | `Point(k)`; `Desc(k)`; `Kill(p)` for each proper prefix `p` | `Point(k)`; `Kill(k)`; `Desc(p)` for each proper prefix `p` |
 
 A check fails when the mark was recorded with a timestamp above the transaction's `start_timestamp`. Writes never check `Desc`, so two writes under the same parent never conflict; a kill conflicts with any concurrent write or kill beneath or above it. Marks are deduplicated per commit, so `1000` writes under `^A{123}` record one `Desc` mark per ancestor, and a write costs `O(depth)` hash operations.
@@ -166,7 +173,7 @@ Each name has a baton. Inside the sequencer, a commit swaps a fresh `oneshot` in
 
 Commits to different names apply concurrently. Commits to the same name apply in timestamp order, each on the result of the previous one, so the outcome is exactly what WAL replay produces. Applying on the latest root rather than the snapshot root is correct because validation has already excluded conflicting writes, and a batch is applied, not compared. An apply does not wait for the WAL fsync; it overlaps it. An applied root is invisible to readers until published.
 
-Within one name, then, the parallelism is in committing, not in applying: concurrent commits with disjoint write sets all succeed, and each apply overlaps the fsync of the commits before it, but the applies themselves run one at a time. That is acceptable because an apply is in-memory and copies each node it touches once (Decision 1), while the fsync it overlaps costs far more; task `9.2` measures it.
+Within one name, then, the parallelism is in committing, not in applying: concurrent commits with disjoint write sets all succeed, and each apply overlaps the fsync of the commits before it, but the applies themselves run one at a time. That is acceptable because an apply is in-memory and copies each node it touches once (Decision 1), while the fsync it overlaps costs far more; task `10.2` measures it.
 
 ### 11. Publication in timestamp order, after durability
 
@@ -182,11 +189,11 @@ Everything after the sequencer runs in a spawned task, and `commit` awaits it. D
 
 An engine failure after the timestamp is assigned (a WAL write or fsync error, or an error from `BTree::apply`) poisons the database: that commit and every later one fail with a new `StorageError::Poisoned`. Published versions remain readable, and the WAL is the source of truth on reopen. Continuing would let the in-memory trees diverge from what recovery rebuilds.
 
-An error caused by the caller's input never poisons. After the sequencer, the only such error is a failed implicit `increment` (Decision 13), which completes as an empty commit and returns its error to the caller alone. Every other input error is raised before the sequencer: `Transaction::increment` evaluates against the snapshot and buffers a `Set`, and `Set` and `Kill` cannot fail in the apply (Decision 2).
+An error caused by the caller's input never poisons. After the sequencer, the only such error is a failed implicit `increment` (Decision 13), which completes as an empty commit and returns its error to the caller alone. Every other input error is raised before the sequencer: `Transaction::increment` evaluates against the snapshot and buffers a `Set`, and no `Op` can fail in the apply (Decision 2).
 
 ### 13. Local writes outside transactions are implicit commits
 
-`Database::set`, `kill` and `increment` on locals go through the sequencer (no validation, marks recorded, no WAL), the baton and publication, without waiting for their own durability. This makes `collect` over a local a snapshot like any other.
+`Database::set`, `delete`, `kill` and `increment` on locals go through the sequencer (no validation, marks recorded, no WAL), the baton and publication, without waiting for their own durability. This makes `collect` over a local a snapshot like any other.
 
 **Increment is evaluated between the baton and the apply.** Once its baton delivers the latest root for the name, an implicit `increment` reads the current value from that root, computes the new value with `Value::increment`, and applies it as `Op::Set`. The baton orders every apply to the name, so concurrent increments never lose updates, and no lock is held across the read. This replaces the `roots` write lock that `increment` holds today.
 
@@ -202,6 +209,7 @@ An error caused by the caller's input never poisons. After the sequencer, the on
 
 - `WalRecord::Set` drops `old`; recovery never used it, and capturing it costs a descent per write
 - `WalRecord::KillEntry` becomes `Kill { txn_id, name, key }`, replayed through `BTree::apply`
+- `WalRecord::Delete { txn_id, name, key }` logs a `delete`, replayed through `BTree::apply` as `Op::Delete` (Decision 21)
 - `WalWriter::append_batch(Vec<WalRecord>) -> Result<WalSequence>` sends one command per commit and returns the sequence of its last record; a commit's records are contiguous in the log
 
 ### 16. Checkpoints write shadow images
@@ -232,7 +240,7 @@ Commits never write the data file. A checkpoint makes a version durable as a new
 | Pages allocated since the last checkpoint | `16384` (`64 MiB` of `4 KiB` pages) | File growth and checkpoint burst size. Each new node replaced a page of the image that cannot be reused until the next checkpoint, so the file can grow by about this much between checkpoints. Spilled nodes count too: they are written, but are not part of an image yet. |
 | Interval | `60` seconds | Recovery time and garbage retention under a trickle of writes that reaches neither threshold. |
 
-The counters are updated on publish, and crossing a threshold wakes the checkpointer. Triggers that fire during a checkpoint cause at most one further checkpoint. The interval trigger does nothing when nothing has been published since the last checkpoint. These defaults are a starting point; task `9.3` measures them.
+The counters are updated on publish, and crossing a threshold wakes the checkpointer. Triggers that fire during a checkpoint cause at most one further checkpoint. The interval trigger does nothing when nothing has been published since the last checkpoint. These defaults are a starting point; task `10.3` measures them.
 
 `dump` checkpoints and holds the checkpoint mutex while it archives, so the archive is one image. Blocking file calls (`read_exact_at`, `write_all_at`, `sync_all`) move to `spawn_blocking`.
 
@@ -274,7 +282,7 @@ Eviction is only possible for a node that can be written, and under this design 
 
 **Pins.** A pin keeps a version's nodes allocated, not resident. An evicted node that a pinned reader reaches again is reloaded from its pages, which cannot have been freed while the pin exists (Decision 5). This is what turns "a long pin retains memory" into "a long pin retains disk space".
 
-**In-memory databases** have no disk to spill to, so they can evict nothing. `max_memory_bytes` is unlimited for them by default. When it is set, a commit that sets or increments is rejected with `StorageError::MemoryLimitExceeded` before the sequencer while the resident total exceeds the budget; kills are always accepted, since they free memory. This is a caller error and never poisons. The limit is soft: the commits already past the check can exceed it by their own size. The server sets it on its shared `locals_db` from a new `session.locals_max_memory_bytes` option, defaulting to `256 MiB` for all sessions together.
+**In-memory databases** have no disk to spill to, so they can evict nothing. `max_memory_bytes` is unlimited for them by default. When it is set, a commit that sets or increments is rejected with `StorageError::MemoryLimitExceeded` before the sequencer while the resident total exceeds the budget; kills and deletes are always accepted, since they only free memory. This is a caller error and never poisons. The limit is soft: the commits already past the check can exceed it by their own size. The server sets it on its shared `locals_db` from a new `session.locals_max_memory_bytes` option, defaulting to `256 MiB` for all sessions together.
 
 **Alternatives**: LRU (a shared list touched on every hit, so reads would take a lock); a cache crate such as `moka` or `quick_cache` (both bound memory, but dirty nodes must never be evicted, which would need pinning support or a second map, and the spill and free interlock would still be ours); triggering a checkpoint under memory pressure instead of spilling (a checkpoint only cleans nodes reachable from the current version, so dirty garbage held by a long pin and every local would stay resident).
 
@@ -292,6 +300,7 @@ This lands before the copy-on-write conversion (task group `3`), so the function
 
 - `Set(k, v)` inserts the entry at `k`, or replaces its value if it exists. It does not look up, create, modify or remove any other entry.
 - `Kill(k)` removes the entries in `[k, k.prefix_upper_bound())`. It does not look up, modify or remove any entry outside that range. With no prefix entries, nothing outside the range can need updating.
+- `Delete(k)` removes the entry at `k`, if there is one (Decision 21). The entries of its descendants stay, and nothing else needs updating, since prefixes have no entries.
 
 **Reads:**
 
@@ -306,7 +315,7 @@ This lands before the copy-on-write conversion (task group `3`), so the function
 **`collect` yields `(Key, Value)`.** No public operation can give a key descendants without also giving one of its descendants a value, so the only items that ever carried `None` were prefix entries. Absence never needed the `Option`: a scan that reaches no key with a value yields an empty stream. With prefix entries gone, the item type narrows from `(Key, Option<Value>)` to `(Key, Value)` everywhere it appears:
 
 - `Database::collect`, `Database::collect_prefix` and `Transaction::collect`, including `MergeState` and `SnapshotState` in `transaction.rs`
-- `rumps-server`: the NDJSON encoder (`NdjsonSender::drive` and `CollectEntry`, whose `value` becomes a `Value`) and the client's `CollectStream`, returned by `Client::collect` and `RemoteTxn::collect`
+- `rumps-server`: the NDJSON encoder (`NdjsonSender::drive` and `CollectEntry`, whose `value` becomes a `Value`) and the client's `Entries` stream, returned by `Client::collect`, `Txn::collect` and `Locals::collect`
 
 The NDJSON line keeps its shape, `{"key": [...], "value": ...}`; `"value"` is simply never `null`, and the client rejects a line without a value as malformed. `get` keeps `Option<Value>`, since a key it is asked about may have no value.
 
@@ -333,13 +342,31 @@ The NDJSON line keeps its shape, `{"key": [...], "value": ...}`; `"value"` is si
 
 **Alternative**: keep the prefix entries and convert `ensure_ancestors`, `update_descendants_flag` and `update_ancestors_after_kill` to copy on write. That keeps the derived state, the extra lookups and copies on every write, and the per-batch record in `apply`.
 
+### 21. `delete` removes the value at one key
+
+`delete` removes a key's value and leaves its descendants; `kill` removes both. `WriteOp::Delete` already exists in the write buffer, but nothing constructs it, and every path that matches on it treats it as a kill. This change gives it point semantics end to end and exposes it.
+
+**Semantics.** `delete ^X{1,2,3}` removes the entry at `{1,2,3}` and nothing else. Since only keys with a value are stored (Decision 20), there is no path of prefix entries to clean up: `{1}` and `{1,2}` never had entries, and `data` derives their descendants from the next stored key. When `{1,2,3}` was the last key under `{1}`, `data ^X{1}` reports `NoData` with no further work. When `{1,2,3}` has descendants, they keep their entries, and `data ^X{1,2,3}` reports `HasDescendants`. Deleting a key that has no value removes nothing.
+
+**API.** `Transaction::delete(name, key) -> Result<()>` buffers a delete. `Database::delete(name, key) -> Result<()>` deletes a local as an implicit commit (Decision 13), and fails with `GlobalRequiresTransaction` for a global, like `set` and `kill`. The server adds `global.delete`, which requires `txn`, and `local.delete`, through a `delete` method on its `Context` trait; the client adds `Txn::delete` and `Locals::delete`, so a local is deleted with `client.locals().delete(name, key)`.
+
+**Write buffer.** `Transaction::delete` replaces whatever is buffered at its key, so the buffer still holds at most one operation per key (Decision 2). A buffered delete hides only the snapshot entry at its own key, never entries beneath it. A later `set` of the key replaces the delete, and a later `kill` of the key or of a prefix removes it like any other buffered write (Decision 7). A delete buffered after a kill of a prefix sorts after that kill, so it is applied after it and finds nothing to remove.
+
+**Conflicts.** A delete writes one key, so it checks and records the same marks as a `set` (Decision 8). It conflicts with a concurrent `set` or `delete` of the same key and with a concurrent `kill` of the key or a prefix, but not with writes beneath it.
+
+**WAL and apply.** A delete is logged as one `WalRecord::Delete { txn_id, name, key }` and applied as `Op::Delete`, which cannot fail because of what it carries. `remove_prefix_range` is generalized to remove the entries in a key range: `Kill(k)` removes `[k, k.prefix_upper_bound())`, and `Delete(k)` removes `[k, k]`. A one-entry range goes through the same boundary walk, merges and rebalancing as a kill, including when the entry sits in an internal node, so there is no second removal algorithm to convert to copy on write.
+
+**Memory limits.** Like a kill, a delete only frees memory, so an in-memory database over its limit always accepts it (Decision 19).
+
+**Why it lands last.** Task group `9` builds `delete` once, on the final `apply`, WAL and sequencer, instead of threading it through each of their rewrites. Until then nothing constructs `WriteOp::Delete`, so the commit path's arms for it are unreachable, and group `9` replaces them. Group `1` gives it point semantics in transaction reads already, because group `1` rewrites those reads.
+
 ## Risks / Trade-offs
 
 - [Kills now conflict with concurrent writes beneath them, and set followed by kill in one transaction now removes the set; both change observable behavior] Mitigation: Marked **BREAKING** in the proposal. Tests that assert the old behavior are updated, not worked around.
 - [A long pin retains space: an open `collect` stream, including one feeding a slow NDJSON client, or a long-lived transaction keeps every node retired after its version allocated] Mitigation: Bounded by the pin's lifetime; on a disk-backed database the retained nodes are evicted or spilled, so they cost disk space, not memory; the server already reaps idle transactions; `DatabaseStats` exposes the oldest pin. In an in-memory database they stay resident and count toward its limit.
 - [Prefix publication lets a large commit delay the visibility of later small commits on other names] Mitigation: Applies are in-memory; this is the cost of consistent snapshots across names.
 - [The sequencer is a global critical section] Mitigation: marks are hashed and WAL records built before it; inside it, one lookup and one insert per deduplicated mark plus one channel send; the log append is serial regardless.
-- [Applies to one global run one at a time] Mitigation: an apply is in-memory, copies each node once and overlaps the WAL fsync of the commits before it; task `9.2` measures concurrent commits to one global.
+- [Applies to one global run one at a time] Mitigation: an apply is in-memory, copies each node once and overlaps the WAL fsync of the commits before it; task `10.2` measures concurrent commits to one global.
 - [A crash leaks pages: the persisted bitmap may include garbage that was pinned during the last checkpoint] Mitigation: No data is affected, and the leak is bounded by garbage retained during one checkpoint. Reclaiming it is a possible follow-up, described under Follow-ups.
 - [The data file grows between checkpoints, since pages of the image are reused only after the next one] Mitigation: Bounded by the pages rewritten per checkpoint interval; the allocated page trigger caps it.
 - [Checkpoint errors now surface in the background] Mitigation: The "node too large for page" failure can no longer happen (Decision 18), so what remains is I/O errors. They are retried, and reported by `flush`, `close` and `DatabaseStats`. Committed data stays durable in the WAL, which cannot be truncated until a checkpoint succeeds.
@@ -347,7 +374,7 @@ The NDJSON line keeps its shape, `{"key": [...], "value": ...}`; `"value"` is si
 - [The default budget on disk-backed databases changes from unlimited to `512 MiB`] Mitigation: Marked **BREAKING** in the proposal; configurable through `DatabaseBuilder` and `DatabaseReconfigure`.
 - [Writes with a key over `1 KiB` or a value over `max_value_bytes` now fail] Mitigation: Marked **BREAKING** in the proposal. Today such writes succeed in memory and then fail when their node is flushed; failing at the call is strictly better.
 - [A large value makes its whole node large, so copying or writing the node costs the value's size] Mitigation: Bounded by `2 * min_degree - 1` entries per node; out-of-line values are the remedy if large values become common (Decision 18).
-- [An in-memory database with a limit rejects writes while it is full] Mitigation: Only when a limit is set; kills are always accepted; the error is a caller error and never poisons.
+- [An in-memory database with a limit rejects writes while it is full] Mitigation: Only when a limit is set; kills and deletes are always accepted; the error is a caller error and never poisons.
 - [Local writes outside transactions now pass through the commit pipeline, and in a `Database` that also holds globals they are published behind earlier global commits, including those commits' `OnCommit` fsyncs] Mitigation: Measured with the existing `increment_local` benchmark; the server keeps locals in a separate in-memory `Database`; documented for embedded users; see Follow-ups.
 - [An implicit `increment` that fails after the sequencer could poison a database shared by every session] Mitigation: it is evaluated before the apply and completes as an empty commit (Decision 13); only engine failures poison.
 - [`collect` no longer yields keys that have descendants but no value, and its item type changes from `(Key, Option<Value>)` to `(Key, Value)` in `rumps-storage` and the `rumps-server` client] Mitigation: Marked **BREAKING** in the proposal. The NDJSON line format is unchanged apart from `"value"` never being `null`; `order` lists the subscripts at a level, and `data` still reports descendants. `rumps-query` must be updated to the new item type.

@@ -125,7 +125,7 @@ A node whose encoding is larger than one page's payload SHALL continue in an ove
 
 ### Requirement: In-memory databases enforce a limit by rejecting writes
 
-An in-memory database SHALL NOT evict, and its `max_memory_bytes` SHALL be unlimited by default. When a limit is set, a commit that sets or increments SHALL fail with `StorageError::MemoryLimitExceeded` before the sequencer while the resident total exceeds the limit. Commits that only kill SHALL always be accepted. `MemoryLimitExceeded` SHALL NOT poison the database.
+An in-memory database SHALL NOT evict, and its `max_memory_bytes` SHALL be unlimited by default. When a limit is set, a commit that sets or increments SHALL fail with `StorageError::MemoryLimitExceeded` before the sequencer while the resident total exceeds the limit. Commits that only kill or delete SHALL always be accepted. `MemoryLimitExceeded` SHALL NOT poison the database.
 
 #### Scenario: Write over the limit
 

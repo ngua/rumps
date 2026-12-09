@@ -72,7 +72,7 @@ pub trait Provider: Send + Sync + 'static {
 - **THEN** a background task sends `session.end`; failure is silent (server reaper handles cleanup)
 
 ### Requirement: CPS-style transactions
-`Client::transaction()` SHALL accept an async closure receiving `&RemoteTxn`, mirroring `Database::transaction()`. The client sends `txn.start` before the closure, `txn.commit` on `Ok`, and `txn.rollback` on `Err`.
+`Client::transaction()` SHALL accept an async closure receiving `&Txn`, mirroring `Database::transaction()`. The client sends `txn.start` before the closure, `txn.commit` on `Ok`, and `txn.rollback` on `Err`.
 
 ```rust
 let val = client.transaction(|txn| async move {
@@ -95,12 +95,12 @@ let val = client.transaction(|txn| async move {
 - **THEN** the client sends `txn.rollback` before propagating the panic
 
 ### Requirement: Transaction builder
-`Client::build_transaction()` SHALL return a `TxnBuilder` supporting `.timeout(ms)` and `.isolation(level)`. `TxnBuilder` offers both CPS (`.begin(|txn| async { ... })`) and RAII (`.start().await`) entry points.
+`Client::build_txn()` SHALL return a `TxnBuilder` supporting `.timeout(ms)` and `.isolation(level)`. `TxnBuilder` offers both CPS (`.begin(|txn| async { ... })`) and RAII (`.start().await`) entry points.
 
 ```rust
-let val = client.build_transaction()
+let val = client.build_txn()
     .timeout(5000)
-    .isolation(IsolationLevel::Snapshot)
+    .isolation("snapshot")
     .begin(|txn| async move {
         txn.set("COUNTER", &key!["hits"], value!(1)).await?;
         Ok(())
@@ -112,32 +112,32 @@ let val = client.build_transaction()
 - **THEN** the `txn.start` request includes `"timeout-ms": 5000`
 
 #### Scenario: Builder with isolation
-- **WHEN** `.isolation(IsolationLevel::Snapshot)` is set
+- **WHEN** `.isolation("snapshot")` is set
 - **THEN** the `txn.start` request includes `"isolation": "snapshot"`
 
 ### Requirement: RAII-style transactions
-`Client::start_txn()` and `TxnBuilder::start()` SHALL return a `RemoteTxn` directly. The caller commits or rolls back explicitly. If the `RemoteTxn` is dropped without `.commit()` or `.rollback()`, the `Drop` impl SHALL spawn a background `txn.rollback`.
+`Client::txn()` and `TxnBuilder::start()` SHALL return a `Txn` directly. The caller commits or rolls back explicitly. If the `Txn` is dropped without `.commit()` or `.rollback()`, the `Drop` impl SHALL spawn a background `txn.rollback`.
 
 ```rust
-let txn = client.start_txn().await?;
+let txn = client.txn().await?;
 txn.set("PATIENT", &key![1, "NAME"], value!("Bob")).await?;
 txn.commit().await?;
 ```
 
 #### Scenario: Explicit commit
 - **WHEN** `txn.commit().await` is called
-- **THEN** the client sends `txn.commit` and consumes the `RemoteTxn` by move; no `Drop` cleanup runs
+- **THEN** the client sends `txn.commit` and consumes the `Txn` by move; no `Drop` cleanup runs
 
 #### Scenario: Explicit rollback
 - **WHEN** `txn.rollback().await` is called
-- **THEN** the client sends `txn.rollback` and consumes the `RemoteTxn` by move; no `Drop` cleanup runs
+- **THEN** the client sends `txn.rollback` and consumes the `Txn` by move; no `Drop` cleanup runs
 
 #### Scenario: Drop without commit or rollback
-- **WHEN** a `RemoteTxn` is dropped without `.commit()` or `.rollback()`
+- **WHEN** a `Txn` is dropped without `.commit()` or `.rollback()`
 - **THEN** a background task sends `txn.rollback`; failure is silent (server reaper handles cleanup)
 
-### Requirement: RemoteTxn operations
-`RemoteTxn` SHALL expose methods mirroring `Transaction` for all `global.*` ops. Each method sends the corresponding RPC with the stored transaction token.
+### Requirement: Txn operations
+`Txn` SHALL expose methods mirroring `Transaction` for all `global.*` ops. Each method sends the corresponding RPC with the stored transaction token.
 
 | Method                               | RPC Op               | Return Type                              |
 |--------------------------------------|----------------------|------------------------------------------|
@@ -148,7 +148,7 @@ txn.commit().await?;
 | `data(name, key)`                    | `global.data`        | `Result<DataStatus>`                     |
 | `order(name, prefix, after)`         | `global.order`       | `Result<Option<Subscript>>`              |
 | `query(name, after)`                 | `global.query`       | `Result<Option<Key>>`                    |
-| `collect(name, scan)`                | `global.collect`     | `Result<impl Stream<Item = Result<...>>>`|
+| `collect(name, scan, limit)`         | `global.collect`     | `Result<Entries>`                        |
 
 The `name` parameter SHALL be `&str` (the global name without `^` prefix; the client is always in the global namespace for transaction ops).
 
@@ -165,14 +165,14 @@ The `name` parameter SHALL be `&str` (the global name without `^` prefix; the cl
 - **THEN** the client sends the corresponding `global.set` RPC and returns `Ok(())`
 
 ### Requirement: Collect streaming
-`RemoteTxn::collect()` and `Client::collect()` SHALL return a `futures::Stream` of `Result<(Key, Option<Value>)>`. The stream parses the NDJSON response body line-by-line. Optional `Scan` parameters (bounds, direction, limit) SHALL be forwarded to the RPC.
+`Txn::collect()`, `Client::collect()` and `Locals::collect()` SHALL take a `scan: impl Into<Scan>` and a `limit: Option<u64>`, and SHALL return `Entries`, a boxed `futures::Stream` of `Result<(Key, Option<Value>)>`. The stream parses the NDJSON response body line-by-line. The scan's bounds and direction, and the limit when present, SHALL be forwarded to the RPC.
 
 #### Scenario: Stream all entries
-- **WHEN** `txn.collect("PATIENT", None).await?` is called
+- **WHEN** `txn.collect("PATIENT", Scan::default(), None).await?` is called
 - **THEN** the client sends `{"op": "global.collect", "txn": "<token>", "name": "PATIENT"}` and returns a stream yielding each NDJSON line as a parsed `(Key, Option<Value>)` tuple
 
 #### Scenario: Stream with scan bounds
-- **WHEN** `txn.collect("LOG", Some(scan)).await?` is called with a `Scan` specifying bounds and direction
+- **WHEN** `txn.collect("LOG", scan, Some(100)).await?` is called with a `Scan` specifying bounds and direction
 - **THEN** the RPC includes `start`, `end`, `dir`, and/or `limit` fields as appropriate
 
 #### Scenario: Partial consumption
@@ -188,7 +188,7 @@ The `name` parameter SHALL be `&str` (the global name without `^` prefix; the cl
 | `data(name, key)`                    | `global.data`        | `Result<DataStatus>`                     |
 | `order(name, prefix, after)`         | `global.order`       | `Result<Option<Subscript>>`              |
 | `query(name, after)`                 | `global.query`       | `Result<Option<Key>>`                    |
-| `collect(name, scan)`               | `global.collect`     | `Result<impl Stream<Item = Result<...>>>`|
+| `collect(name, scan, limit)`         | `global.collect`     | `Result<Entries>`                        |
 | `list_globals()`                     | `global.list`        | `Result<Vec<String>>`                    |
 
 #### Scenario: Convenience get
@@ -196,30 +196,30 @@ The `name` parameter SHALL be `&str` (the global name without `^` prefix; the cl
 - **THEN** the client sends `{"op": "global.get", "name": "PATIENT", "key": [123, "NAME"]}` (no `"txn"` field) and returns the value
 
 #### Scenario: Convenience collect
-- **WHEN** `client.collect("PATIENT", None).await?` is called
+- **WHEN** `client.collect("PATIENT", Scan::default(), None).await?` is called
 - **THEN** the client sends `{"op": "global.collect", "name": "PATIENT"}` (no `"txn"` field) and returns a stream of NDJSON-parsed entries
 
 #### Scenario: list_globals
 - **WHEN** `client.list_globals().await` is called
 - **THEN** the client sends `{"op": "global.list"}` and returns `Vec<String>`
 
-### Requirement: Local operations on Client
-`Client` SHALL expose local variable operations as `local_*` methods. These do not require a transaction and map to `local.*` RPC ops.
+### Requirement: Local operations
+`Client::locals()` SHALL return a `Locals` handle for the session's local variables. `Locals` SHALL expose the same operations as `Txn`, with the same method names, signatures and return types, and each method SHALL send the corresponding `local.*` RPC op without a `"txn"` field. Creating a `Locals` handle SHALL be cheap, so `client.locals()` can be called for every operation.
 
-| Method                                        | RPC Op               |
-|-----------------------------------------------|----------------------|
-| `local_get(name, key)`                        | `local.get`          |
-| `local_set(name, key, value)`                 | `local.set`          |
-| `local_increment(name, key, amount)`          | `local.increment`    |
-| `local_kill(name, key)`                       | `local.kill`         |
-| `local_data(name, key)`                       | `local.data`         |
-| `local_order(name, prefix, after)`            | `local.order`        |
-| `local_query(name, after)`                    | `local.query`        |
-| `local_collect(name, scan)`                   | `local.collect`      |
+| Method                               | RPC Op               | Return Type                              |
+|--------------------------------------|----------------------|------------------------------------------|
+| `get(name, key)`                     | `local.get`          | `Result<Option<Value>>`                  |
+| `set(name, key, value)`              | `local.set`          | `Result<()>`                             |
+| `increment(name, key, amount)`       | `local.increment`    | `Result<Value>`                          |
+| `kill(name, key)`                    | `local.kill`         | `Result<()>`                             |
+| `data(name, key)`                    | `local.data`         | `Result<DataStatus>`                     |
+| `order(name, prefix, after)`         | `local.order`        | `Result<Option<Subscript>>`              |
+| `query(name, after)`                 | `local.query`        | `Result<Option<Key>>`                    |
+| `collect(name, scan, limit)`         | `local.collect`      | `Result<Entries>`                        |
 
-#### Scenario: local_set and local_get round-trip
-- **WHEN** `client.local_set("TEMP", &key!["x"], value!(42)).await` followed by `client.local_get("TEMP", &key!["x"]).await`
-- **THEN** the get returns `Ok(Some(value!(42)))`
+#### Scenario: set and get round-trip
+- **WHEN** `client.locals().set("TEMP", &key!["x"], value!(42)).await` is followed by `client.locals().get("TEMP", &key!["x"]).await`
+- **THEN** the client sends `local.set` and then `local.get`, and the get returns `Ok(Some(value!(42)))`
 
 ### Requirement: Error types
 The client SHALL define an error type (`client::Error`) that covers: HTTP transport errors (from `reqwest`), server-returned error responses (the `{"error": "..."}` JSON body with HTTP status code), and deserialization failures. The error type SHALL be convertible from `reqwest::Error` and provide access to the HTTP status code and error message when the server returned a structured error.

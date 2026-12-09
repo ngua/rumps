@@ -94,7 +94,7 @@ An apply SHALL copy each node it modifies at most once, however many operations 
 
 ### Requirement: One apply per name per commit
 
-`BTree::apply(root, ops, ctx)` SHALL apply one commit's operations for one name, in key order, and SHALL return the new root, or `None` when the tree became empty. Operations SHALL be `Set` and `Kill`. Neither SHALL fail because of the key or value it carries, so every error `apply` returns is an engine failure. A `Set` SHALL write only the entry at its own key and a `Kill` SHALL remove only the entries under its own key, so `apply` SHALL keep no record of prefixes across operations.
+`BTree::apply(root, ops, ctx)` SHALL apply one commit's operations for one name, in key order, and SHALL return the new root, or `None` when the tree became empty. Operations SHALL be `Set`, `Kill` and `Delete`. None SHALL fail because of the key or value it carries, so every error `apply` returns is an engine failure. A `Set` SHALL write only the entry at its own key, a `Delete` SHALL remove only the entry at its own key, and a `Kill` SHALL remove only the entries under its own key, so `apply` SHALL keep no record of prefixes across operations.
 
 #### Scenario: Two globals
 

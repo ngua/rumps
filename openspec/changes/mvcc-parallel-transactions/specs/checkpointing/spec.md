@@ -16,7 +16,7 @@ The commit path SHALL NOT write the data file and SHALL NOT fsync it. Under `Syn
 
 ### Requirement: The WAL is redo-only with one append per commit
 
-`WalRecord::Set` SHALL NOT carry an `old` value, and SHALL carry the `Value` it sets in place of `new: NodeData`. A kill SHALL be logged as one `WalRecord::Kill { txn_id, name, key }`, and `WalRecord::KillEntry` SHALL be removed. Producing either record SHALL NOT require reading the tree. A commit SHALL append all of its records with one `WalWriter::append_batch` call.
+`WalRecord::Set` SHALL NOT carry an `old` value, and SHALL carry the `Value` it sets in place of `new: NodeData`. A kill SHALL be logged as one `WalRecord::Kill { txn_id, name, key }`, and `WalRecord::KillEntry` SHALL be removed. A delete SHALL be logged as one `WalRecord::Delete { txn_id, name, key }`. Producing any of these records SHALL NOT require reading the tree. A commit SHALL append all of its records with one `WalWriter::append_batch` call.
 
 #### Scenario: Large kill
 

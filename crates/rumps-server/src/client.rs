@@ -688,7 +688,7 @@ impl Drop for Txn {
 
 /// Builder for configuring and executing a remote transaction.
 ///
-/// Obtained via [`Client::build_transaction()`]. Supports both CPS-style
+/// Obtained via [`Client::build_txn()`]. Supports both CPS-style
 /// ([`begin`](Self::begin)) and RAII-style ([`start`](Self::start))
 /// transaction execution.
 pub struct TxnBuilder<'a> {
