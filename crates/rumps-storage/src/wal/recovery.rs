@@ -35,7 +35,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use rumps_types::{Key, Name};
+use rumps_types::{Key, Name, Value};
 
 use super::WalSequence;
 use super::reader::WalReader;
@@ -63,10 +63,8 @@ pub(crate) enum WalOp {
         name: Name,
         /// Key path.
         key: Key,
-        /// Previous value (for undo).
-        old: Option<NodeData>,
-        /// New value.
-        new: NodeData,
+        /// Value being set.
+        value: Value,
     },
 
     /// A single KILL entry (one key from a subtree deletion).
@@ -252,8 +250,7 @@ mod tests {
                     txn_id: 1.into(),
                     name: global!("TEST"),
                     key: key!["a"],
-                    old: None,
-                    new: NodeData::new(Some("value".into()), false),
+                    value: "value".into(),
                 })
                 .await
                 .expect("append");
@@ -291,8 +288,7 @@ mod tests {
                     txn_id: 1.into(),
                     name: global!("TEST"),
                     key: key!["a"],
-                    old: None,
-                    new: NodeData::new(Some("value".into()), false),
+                    value: "value".into(),
                 })
                 .await
                 .expect("append");
@@ -337,8 +333,7 @@ mod tests {
                     txn_id: 2.into(),
                     name: global!("TEST"),
                     key: key!["a"],
-                    old: None,
-                    new: NodeData::new(Some("value".into()), false),
+                    value: "value".into(),
                 })
                 .await
                 .expect("append");
@@ -371,8 +366,7 @@ mod tests {
                     txn_id: 1.into(),
                     name: global!("A"),
                     key: key![1],
-                    old: None,
-                    new: NodeData::new(Some(1i64.into()), false),
+                    value: 1i64.into(),
                 })
                 .await
                 .expect("append");
@@ -391,8 +385,7 @@ mod tests {
                     txn_id: 2.into(),
                     name: global!("B"),
                     key: key![2],
-                    old: None,
-                    new: NodeData::new(Some(2i64.into()), false),
+                    value: 2i64.into(),
                 })
                 .await
                 .expect("append");
@@ -438,8 +431,7 @@ mod tests {
                     txn_id: 1.into(),
                     name: global!("A"),
                     key: key![1],
-                    old: None,
-                    new: NodeData::new(Some(1i64.into()), false),
+                    value: 1i64.into(),
                 })
                 .await
                 .expect("append"); // seq 2
@@ -449,8 +441,7 @@ mod tests {
                     txn_id: 2.into(),
                     name: global!("B"),
                     key: key![2],
-                    old: None,
-                    new: NodeData::new(Some(2i64.into()), false),
+                    value: 2i64.into(),
                 })
                 .await
                 .expect("append"); // seq 3
@@ -460,8 +451,7 @@ mod tests {
                     txn_id: 1.into(),
                     name: global!("A"),
                     key: key![3],
-                    old: None,
-                    new: NodeData::new(Some(3i64.into()), false),
+                    value: 3i64.into(),
                 })
                 .await
                 .expect("append"); // seq 4
@@ -509,8 +499,7 @@ mod tests {
                     txn_id: 1.into(),
                     name: global!("OLD"),
                     key: key![1],
-                    old: None,
-                    new: NodeData::new(Some(1i64.into()), false),
+                    value: 1i64.into(),
                 })
                 .await
                 .expect("append"); // seq 1
@@ -537,8 +526,7 @@ mod tests {
                     txn_id: 2.into(),
                     name: global!("NEW"),
                     key: key![2],
-                    old: None,
-                    new: NodeData::new(Some(2i64.into()), false),
+                    value: 2i64.into(),
                 })
                 .await
                 .expect("append"); // seq 5
@@ -609,8 +597,7 @@ mod tests {
                     txn_id: 1.into(),
                     name: global!("OLD"),
                     key: key![1],
-                    old: None,
-                    new: NodeData::new(Some(1i64.into()), false),
+                    value: 1i64.into(),
                 })
                 .await
                 .expect("append"); // seq 1
@@ -637,8 +624,7 @@ mod tests {
                     txn_id: 2.into(),
                     name: global!("NEW"),
                     key: key![2],
-                    old: None,
-                    new: NodeData::new(Some(2i64.into()), false),
+                    value: 2i64.into(),
                 })
                 .await
                 .expect("append"); // seq 5
@@ -714,8 +700,7 @@ mod tests {
                     txn_id: 1.into(),
                     name: global!("TEST"),
                     key: key![1],
-                    old: None,
-                    new: NodeData::new(Some(1i64.into()), false),
+                    value: 1i64.into(),
                 })
                 .await
                 .expect("append");
@@ -799,8 +784,7 @@ mod tests {
                     txn_id: 1.into(),
                     name: global!("A"),
                     key: key![1],
-                    old: None,
-                    new: NodeData::new(Some(1i64.into()), false),
+                    value: 1i64.into(),
                 })
                 .await
                 .expect("append"); // 1
@@ -809,8 +793,7 @@ mod tests {
                     txn_id: 1.into(),
                     name: global!("B"),
                     key: key![2],
-                    old: None,
-                    new: NodeData::new(Some(2i64.into()), false),
+                    value: 2i64.into(),
                 })
                 .await
                 .expect("append"); // 2
@@ -819,8 +802,7 @@ mod tests {
                     txn_id: 1.into(),
                     name: global!("C"),
                     key: key![3],
-                    old: None,
-                    new: NodeData::new(Some(3i64.into()), false),
+                    value: 3i64.into(),
                 })
                 .await
                 .expect("append"); // 3

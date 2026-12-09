@@ -1266,11 +1266,6 @@ impl Database {
     ) -> crate::error::Result<()> {
         let root = self.ensure_root(name).await?;
 
-        let old_data = {
-            let opt_arc = self.btree.get_internal(root, key).await?;
-            opt_arc.map(|arc| (*arc).clone())
-        };
-
         if let (Name::Global(_), Some(storage)) = (name, self.storage.as_ref())
         {
             storage
@@ -1278,8 +1273,7 @@ impl Database {
                     txn_id,
                     name: name.clone(),
                     key: key.clone(),
-                    old: old_data,
-                    new: NodeData::with_value(val.clone()),
+                    value: val.clone(),
                 })
                 .await?;
         }
@@ -1465,12 +1459,7 @@ impl Database {
         stream::iter(recovery.committed_ops.iter().map(Ok))
             .try_for_each(|committed_op| async move {
                 match &committed_op.op {
-                    WalOp::Set {
-                        name,
-                        key,
-                        new,
-                        old: _,
-                    } => {
+                    WalOp::Set { name, key, value } => {
                         // Ensure root exists
                         let root = self.ensure_root(name).await?;
 
@@ -1480,14 +1469,11 @@ impl Database {
                             TransactionTimestamp::from(0),
                         );
 
-                        // Apply set operation (value from new NodeData)
-                        let new_val = new.value.clone().ok_or_else(|| {
-                            StorageError::InvalidConfiguration(
-                                "Set operation in WAL has no value".into(),
-                            )
-                        })?;
-                        let new_root =
-                            self.btree.set_at(root, key, new_val, &ctx).await?;
+                        // Apply set operation
+                        let new_root = self
+                            .btree
+                            .set_at(root, key, value.clone(), &ctx)
+                            .await?;
 
                         // Update root if changed
                         if new_root != root {

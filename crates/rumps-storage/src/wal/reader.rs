@@ -410,17 +410,11 @@ impl WalReader {
                     txn_id,
                     name,
                     key,
-                    old,
-                    new,
+                    value,
                 } => {
                     acc.txn_ops.entry(txn_id).or_default().push(BufferedOp {
                         seq: entry.seq,
-                        op: WalOp::Set {
-                            name,
-                            key,
-                            old,
-                            new,
-                        },
+                        op: WalOp::Set { name, key, value },
                     });
                 }
 
@@ -621,8 +615,7 @@ mod tests {
                 txn_id: TransactionId::from(1),
                 name: global!("TEST"),
                 key: key!["abc"],
-                old: None,
-                new: NodeData::new(Some("value".into()), false),
+                value: "value".into(),
             },
             WalRecord::TxnCommit {
                 txn_id: TransactionId::from(1),
@@ -733,8 +726,7 @@ mod tests {
                 txn_id: TransactionId::from(1),
                 name: global!("X"),
                 key: key![1],
-                old: None,
-                new: NodeData::new(Some(42i64.into()), false),
+                value: 42i64.into(),
             },
             WalRecord::KillEntry {
                 txn_id: TransactionId::from(1),
@@ -991,8 +983,7 @@ mod tests {
                     txn_id: TransactionId::from(1),
                     name: global!("OLD"),
                     key: key![1],
-                    old: None,
-                    new: NodeData::new(Some(1i64.into()), false),
+                    value: 1i64.into(),
                 })
                 .await
                 .expect("append"); // seq 1
@@ -1021,8 +1012,7 @@ mod tests {
                     txn_id: TransactionId::from(2),
                     name: global!("NEW"),
                     key: key![2],
-                    old: None,
-                    new: NodeData::new(Some(2i64.into()), false),
+                    value: 2i64.into(),
                 })
                 .await
                 .expect("append"); // seq 5

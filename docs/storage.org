@@ -233,22 +233,22 @@ If we crash after step 2 but before step 4, recovery replays the WAL to reconstr
 ┌────────────────────────────────────────────────────────────────────────┐
 │  WAL RECORD TYPES                                                      │
 ├────────────────────────────────────────────────────────────────────────┤
-│  SET { name, key, old_data, new_data }                                 │
-│    - Records a value change with undo information                      │
+│  SET { name, key, value }                                              │
+│    - Records the new value; the log is redo-only                       │
 │                                                                        │
 │  KILL_ENTRY { name, key, data }                                        │
 │    - Records deletion of a single key (subtree kills generate many)    │
 │                                                                        │
 │  TXN_BEGIN { txn_id }                                                  │
-│    - Marks transaction start                                           │
+│    - Marks transaction start (not written today)                       │
 │                                                                        │
 │  TXN_COMMIT { txn_id }                                                 │
 │    - Marks transaction commit (only committed ops are replayed)        │
 │                                                                        │
-│  TXN_ROLLBACK { txn_id }                                               │
+│  TXN_ABORT { txn_id }                                                  │
 │    - Marks transaction abort (these ops are skipped on recovery)       │
 │                                                                        │
-│  CHECKPOINT { wal_sequence, page_count }                               │
+│  CHECKPOINT { seq }                                                    │
 │    - Marks a consistent snapshot (allows WAL truncation)               │
 └────────────────────────────────────────────────────────────────────────┘
 #+end_example
@@ -516,23 +516,27 @@ All writes to globals /must/ occur within transactions. This ensures:
 ** Transaction Flow
 #+begin_example
 1. Begin transaction
-   - Allocate TransactionId
-   - Log TXN_BEGIN to WAL
+   - Allocate a TransactionId and take a snapshot
+   - Nothing is written to the WAL; a transaction is identified by
+     the txn_id its later records carry
 
 2. Execute operations
-   - Each SET/KILL logs to WAL (with undo info)
-   - Changes applied to in-memory page cache
-   - Pages marked dirty
+   - Each SET/KILL is buffered in memory, at most one op per key
+   - The WAL and the B-tree are untouched
+   - Reads merge the buffer over the snapshot
 
 3a. Commit
-   - Log TXN_COMMIT to WAL
+   - Validate the write set for conflicts, then record it
+   - Apply the buffered writes, logging one SET or KILL_ENTRY per
+     write (writes to one global are applied in order; globals are
+     applied in parallel)
+   - Log TXN_COMMIT
    - fsync WAL (durability point!)
-   - Flush dirty pages to data file (can happen later)
+   - Write the dirty pages to the data file and fsync it
 
 3b. Rollback
-   - Log TXN_ROLLBACK to WAL
-   - Undo changes using old_data from WAL records
-   - Clear dirty flags
+   - Discard the buffered writes
+   - Nothing was logged or applied, so there is nothing to undo
 #+end_example
 
 ** Sync Modes

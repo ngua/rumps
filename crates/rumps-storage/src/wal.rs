@@ -1,8 +1,9 @@
 //! Write-Ahead Log (WAL) for crash recovery and durability.
 //!
 //! The WAL ensures durability by logging all modifications before they are
-//! applied to the main data file. On crash recovery, uncommitted transactions
-//! can be rolled back and committed transactions can be replayed.
+//! applied to the main data file. The log is redo-only: recovery replays the
+//! operations of committed transactions, and the operations of a transaction
+//! that never committed are discarded rather than undone.
 //!
 //! # Components
 //!
@@ -45,7 +46,7 @@ pub(crate) use reader::WalReader;
 // Used by tests in submodules
 #[allow(unused_imports)]
 pub(crate) use recovery::{WalOp, recover_from_dir};
-use rumps_types::{Key, Name};
+use rumps_types::{Key, Name, Value};
 use serde::{Deserialize, Serialize};
 pub(crate) use writer::WalWriter;
 pub use writer::{SyncMode, WalWriterConfig};
@@ -154,10 +155,8 @@ pub(crate) enum WalRecord {
         name: Name,
         /// The key path.
         key: Key,
-        /// The previous value (for undo on abort).
-        old: Option<NodeData>,
-        /// The new value being set.
-        new: NodeData,
+        /// The value being set.
+        value: Value,
     },
 
     /// A single entry deletion within a KILL operation.
@@ -191,7 +190,7 @@ pub(crate) enum WalRecord {
 // below is a global (which is what will really be written)
 #[cfg(test)]
 mod tests {
-    use rumps_types::{Value, global, key};
+    use rumps_types::{global, key};
 
     use super::*;
 
@@ -228,23 +227,7 @@ mod tests {
             txn_id: 1.into(),
             name: global!("PATIENT"),
             key: key![123, "NAME"],
-            old: None,
-            new: NodeData::new(Some("John".into()), false),
-        };
-        let bytes = bincode::serialize(&rec).expect("serialize");
-        let decoded: WalRecord =
-            bincode::deserialize(&bytes).expect("deserialize");
-        assert_eq!(rec, decoded);
-    }
-
-    #[test]
-    fn set_with_old_value_roundtrip() {
-        let rec = WalRecord::Set {
-            txn_id: 2.into(),
-            name: global!("PATIENT"),
-            key: key![123, "NAME"],
-            old: Some(NodeData::new(Some("Jane".into()), false)),
-            new: NodeData::new(Some("John".into()), false),
+            value: "John".into(),
         };
         let bytes = bincode::serialize(&rec).expect("serialize");
         let decoded: WalRecord =
@@ -290,8 +273,7 @@ mod tests {
                     txn_id: (i as u64).into(),
                     name: global!("TEST"),
                     key: key![i as i64],
-                    old: None,
-                    new: NodeData::new(Some(val), false),
+                    value: val,
                 };
                 let bytes = bincode::serialize(&rec)?;
                 let decoded: WalRecord = bincode::deserialize(&bytes)?;
@@ -313,8 +295,7 @@ mod tests {
             txn_id: 1.into(),
             name: global!("X"),
             key: key![1],
-            old: None,
-            new: NodeData::new(Some(1i64.into()), false),
+            value: 1i64.into(),
         };
         let kill_minimal = WalRecord::KillEntry {
             txn_id: 1.into(),
@@ -346,8 +327,9 @@ mod tests {
         assert!(sizes[0].1 <= 16, "TxnBegin too large: {}", sizes[0].1);
         assert!(sizes[1].1 <= 16, "TxnCommit too large: {}", sizes[1].1);
         assert!(sizes[2].1 <= 16, "Checkpoint too large: {}", sizes[2].1);
-        // Set/KillEntry have more fields, but minimal versions should be bounded
-        assert!(sizes[3].1 <= 64, "Set too large: {}", sizes[3].1);
+        // `Set` and `KillEntry` have more fields, but minimal versions should
+        // be bounded; `Set` is `50` bytes and `KillEntry` `59` today
+        assert!(sizes[3].1 <= 56, "Set too large: {}", sizes[3].1);
         assert!(sizes[4].1 <= 64, "KillEntry too large: {}", sizes[4].1);
     }
 
