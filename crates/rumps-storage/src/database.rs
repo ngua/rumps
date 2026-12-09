@@ -110,9 +110,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{self, AtomicBool};
 
 use fs2::FileExt;
 use futures::future;
@@ -501,7 +502,7 @@ impl Database {
     /// ```
     pub async fn close(self) -> crate::error::Result<()> {
         // Mark as closed so Drop doesn't do redundant work.
-        self.closed.store(true, AtomicOrdering::Release);
+        self.closed.store(true, atomic::Ordering::Release);
 
         self.flush().await?;
 
@@ -1017,6 +1018,31 @@ impl Database {
             Some(root) => self
                 .btree
                 .collect_at(root, scan.into(), None)
+                .map(|r| r.map(|(k, data)| (k, data.value)).map_err(Into::into))
+                .boxed(),
+            None => stream::empty().boxed(),
+        };
+        Ok(s)
+    }
+
+    /// Creates a forward stream of the entries of `name` after `key` and
+    /// all of its descendants, up to `end`.
+    ///
+    /// No bound on a `Scan` can express this start when the last
+    /// subscript of `key` has no successor, so transaction reads use it to
+    /// step over a killed subtree without reading any of its entries.
+    pub(crate) async fn collect_past(
+        &self,
+        name: &Name,
+        key: Key,
+        end: Bound<Key>,
+    ) -> Result<impl Stream<Item = Result<(Key, Option<Value>)>> + Send + '_>
+    {
+        let opt_root = self.get_root(name).await?;
+        let s = match opt_root {
+            Some(root) => self
+                .btree
+                .collect_past_at(root, key, end)
                 .map(|r| r.map(|(k, data)| (k, data.value)).map_err(Into::into))
                 .boxed(),
             None => stream::empty().boxed(),
@@ -1669,7 +1695,7 @@ impl Database {
 impl Drop for Database {
     fn drop(&mut self) {
         // Skip if `Self::close` was already called
-        let already_closed = self.closed.load(AtomicOrdering::Acquire);
+        let already_closed = self.closed.load(atomic::Ordering::Acquire);
 
         if !already_closed {
             // Only flush if we're the last `Database` handle to this storage.

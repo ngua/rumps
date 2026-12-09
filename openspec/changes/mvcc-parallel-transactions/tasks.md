@@ -1,10 +1,12 @@
 ## 1. Write buffer kill ordering
 
-- [x] 1.1 In `Transaction::kill`, remove the buffered entries for `name` in `[key, key.prefix_upper_bound())` before inserting `WriteOp::KillSubtree` at `key`
+- [x] 1.1 In `Transaction::kill`, remove the buffered entries for `name` at `key` and every key that starts with `key`, a range ending at the last such key and never bounded by `key.prefix_upper_bound()` (design Decision 7), before inserting `WriteOp::KillSubtree` at `key`
 - [x] 1.2 In `Transaction::get`, `data`, `order`, `query` and `collect` (`MergeState`), hide snapshot entries under a buffered kill of any prefix, and stop treating buffered writes as unconditionally visible; make a buffered `WriteOp::Delete` hide only the snapshot entry at its own key, never entries beneath it (today every read treats it like `KillSubtree`); drop the "sets after kills" doc comments
 - [x] 1.3 Test set then kill, kill then set, nested kills, and kill then set then kill, each read inside the transaction (including `collect`) and after commit; update any test that asserts the old behavior
-- [ ] 1.4 Add `WriteOp::KillSet(Value)` (design Decision 7): `set` and `set_many` buffer it in place of a `KillSubtree` or `KillSet` at the key, and `Set` otherwise; reads treat it as a `Set` at its own key and as a kill of every key beneath it; `commit` applies it as `kill_with_txn` followed by `set_with_txn` at its key
-- [ ] 1.5 Test the "Kill then set of the same key" scenarios in the `commit-pipeline` spec, and kill, set, then kill again of the same key; each read inside the transaction (including `collect`) and after commit
+- [x] 1.4 Add `WriteOp::KillSet(Value)` (design Decision 7): `set` and `set_many` buffer it in place of a `KillSubtree` or `KillSet` at the key, and `Set` otherwise; reads treat it as a `Set` at its own key and as a kill of every key beneath it; `commit` applies it as `kill_with_txn` followed by `set_with_txn` at its key
+- [x] 1.5 Test the "Kill then set of the same key" scenarios in the `commit-pipeline` spec, and kill, set, then kill again of the same key; each read inside the transaction (including `collect`) and after commit
+- [x] 1.6 Make transaction reads skip killed subtrees (design Decision 7): add `Seek::{Edge, At, Past}` for `Cursor::seek` and `Cursor::seek_back`, `BTree::collect_past_at` and `Database::collect_past`; buffer writes per name with an index of the outermost kills; build `data`, `order`, `query` and `collect` on one merge that reopens the snapshot after a killed subtree; reimplement `BTree::order_internal` as one `Seek::Past` and seek the reverse `collect_prefix` with `Seek::Past`, deleting `order_skip_same`, `find_successor_with_prefix` and `find_first_with_prefix`
+- [ ] 1.7 Test the "Transaction reads do not read killed entries" requirement of the `commit-pipeline` spec by counting the entries the snapshot cursors yield, through a counter that is compiled only for tests or under the `debug` feature so the read path pays nothing for it
 
 ## 2. Redo-only, batched WAL
 
@@ -99,7 +101,7 @@ This group deletes the prefix entries and every function that maintains them, be
 
 This group adds `delete` on the final `apply`, WAL and sequencer (design Decision 21). Until it lands, nothing constructs `WriteOp::Delete`, so the commit path's arms for it are unreachable; task `9.2` replaces them.
 
-- [ ] 9.1 Generalize `remove_prefix_range` to remove the entries in a key range, with `Kill(k)` passing `[k, k.prefix_upper_bound())`; add `Op::Delete` to `BTree::apply`, removing `[k, k]` through the same boundary walk, merges and rebalancing, including when the entry is in an internal node
+- [ ] 9.1 Generalize `remove_prefix_range` to remove the entries in a key range, with `Kill(k)` removing `k` and every key that starts with `k`, its end found by `starts_with` as today and never by `k.prefix_upper_bound()`; add `Op::Delete` to `BTree::apply`, removing `[k, k]` through the same boundary walk, merges and rebalancing, including when the entry is in an internal node
 - [ ] 9.2 Add `WalRecord::Delete { txn_id, name, key }` and replay it in recovery through `apply` as `Op::Delete`; in the commit path, map `WriteOp::Delete` to that record and to `Op::Delete`, replacing the arms that treated it as a kill
 - [ ] 9.3 Add `Transaction::delete(name, key) -> Result<()>`, which replaces a buffered `Set` or `Delete` at the key with `WriteOp::Delete`, and a buffered `KillSubtree` or `KillSet` with `WriteOp::KillSubtree`; give a buffered delete the same check and record marks as a `set` of its key
 - [ ] 9.4 Add `Database::delete(name, key) -> Result<()>`: an implicit commit for a local, `StorageError::GlobalRequiresTransaction` for a global; an in-memory database over its limit accepts deletes, as it does kills

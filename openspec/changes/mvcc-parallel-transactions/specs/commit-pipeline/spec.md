@@ -34,6 +34,25 @@
 - **WHEN** a transaction sets `^A{1,"x"}`, kills `^A{1}`, and then calls `collect` over `^A`
 - **THEN** the stream yields no key under `^A{1}`
 
+#### Scenario: Kill of a key whose last subscript has no successor
+
+- **WHEN** `^A` holds `{1,true,"a"}`, `{1,5}` and `{1,"s"}`, and a transaction sets `^A{1,true,"b"}` and `^A{1,7}`, and then kills `^A{1,true}`
+- **THEN** `^A{1,5}`, `^A{1,7}` and `^A{1,"s"}` are visible and nothing under `^A{1,true}` is, in every read inside the transaction and after commit
+
+#### Scenario: Kill of a key's only descendant
+
+- **WHEN** `^A` holds only `{1,"y"}` and `{2}`, and a transaction kills `^A{1,"y"}`
+- **THEN** inside the transaction `data ^A{1}` returns `NoData`, and `order` over `^A` returns `2` and then nothing
+
+### Requirement: Transaction reads do not read killed entries
+
+`Transaction::data`, `order`, `query` and `collect` SHALL read a bounded number of the snapshot entries a buffered kill hides, whatever the size of the killed subtree: the first entry each scan reaches under the kill, and, in reverse, the killed key itself when the snapshot holds an entry for it, since the scan reopens just below that key. A snapshot entry that no buffered kill hides SHALL cost no allocation and no more than one lookup among the buffered kills of its name. A read SHALL NOT visit a buffered write outside its own key range, other than the writes under a key it was asked to start after, as `order` is.
+
+#### Scenario: A large killed subtree
+
+- **WHEN** `^A{1}` has `10^5` descendants and a transaction kills `^A{1}` and then reads `^A` with `data`, `order`, `query` and `collect` in both directions
+- **THEN** each read reads at most two entries under `^A{1}`
+
 ### Requirement: Write-write conflicts abort the later committer
 
 Under `ConflictStrategy::Abort`, a commit SHALL fail with `WriteConflict` when a transaction that committed with a timestamp above its start timestamp wrote a key it writes. Commits with disjoint write sets SHALL both succeed, whether or not they write the same global.

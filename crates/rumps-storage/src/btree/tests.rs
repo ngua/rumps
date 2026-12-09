@@ -1656,7 +1656,7 @@ mod tests {
 
     #[cfg(test)]
     mod cursor_tests {
-        use rumps_types::Key;
+        use rumps_types::{Dir, Key, Subscript};
 
         use super::*;
 
@@ -1695,7 +1695,7 @@ mod tests {
             let bt = BTreeBuilder::default().build().unwrap();
             let root = bt.create_tree().await.unwrap();
 
-            let mut c = Cursor::seek(&bt, root, None).await.unwrap();
+            let mut c = Cursor::seek(&bt, root, Seek::Edge).await.unwrap();
             assert!(c.advance().await.unwrap().is_none());
         }
 
@@ -1704,7 +1704,7 @@ mod tests {
             let bt = BTreeBuilder::default().build().unwrap();
             let root = bt.create_tree().await.unwrap();
 
-            let mut c = Cursor::seek_back(&bt, root, None).await.unwrap();
+            let mut c = Cursor::seek_back(&bt, root, Seek::Edge).await.unwrap();
             assert!(c.advance_back().await.unwrap().is_none());
         }
 
@@ -1715,7 +1715,7 @@ mod tests {
             let bt = BTreeBuilder::default().build().unwrap();
             let root = build(&bt, &[3, 1, 2]).await;
 
-            let mut c = Cursor::seek(&bt, root, None).await.unwrap();
+            let mut c = Cursor::seek(&bt, root, Seek::Edge).await.unwrap();
             let keys = collect_fwd(&mut c).await;
             assert_eq!(keys, vec![key![1], key![2], key![3]]);
         }
@@ -1725,7 +1725,7 @@ mod tests {
             let bt = BTreeBuilder::default().build().unwrap();
             let root = build(&bt, &[3, 1, 2]).await;
 
-            let mut c = Cursor::seek_back(&bt, root, None).await.unwrap();
+            let mut c = Cursor::seek_back(&bt, root, Seek::Edge).await.unwrap();
             let keys = collect_bwd(&mut c).await;
             assert_eq!(keys, vec![key![3], key![2], key![1]]);
         }
@@ -1738,7 +1738,7 @@ mod tests {
             let vals: Vec<i64> = (1..=20).collect();
             let root = build(&bt, &vals).await;
 
-            let mut c = Cursor::seek(&bt, root, None).await.unwrap();
+            let mut c = Cursor::seek(&bt, root, Seek::Edge).await.unwrap();
             let keys = collect_fwd(&mut c).await;
             let expected: Vec<Key> = (1..=20).map(|i: i64| key![i]).collect();
             assert_eq!(keys, expected);
@@ -1750,7 +1750,7 @@ mod tests {
             let vals: Vec<i64> = (1..=20).collect();
             let root = build(&bt, &vals).await;
 
-            let mut c = Cursor::seek_back(&bt, root, None).await.unwrap();
+            let mut c = Cursor::seek_back(&bt, root, Seek::Edge).await.unwrap();
             let keys = collect_bwd(&mut c).await;
             let expected: Vec<Key> =
                 (1..=20).rev().map(|i: i64| key![i]).collect();
@@ -1766,7 +1766,7 @@ mod tests {
             let root = build(&bt, &vals).await;
 
             let tgt = key![10];
-            let mut c = Cursor::seek(&bt, root, Some(&tgt)).await.unwrap();
+            let mut c = Cursor::seek(&bt, root, Seek::At(&tgt)).await.unwrap();
             let (k, _) = c.advance().await.unwrap().unwrap();
             assert_eq!(k, key![10]);
         }
@@ -1778,7 +1778,8 @@ mod tests {
             let root = build(&bt, &vals).await;
 
             let tgt = key![10];
-            let mut c = Cursor::seek_back(&bt, root, Some(&tgt)).await.unwrap();
+            let mut c =
+                Cursor::seek_back(&bt, root, Seek::At(&tgt)).await.unwrap();
             let (k, _) = c.advance_back().await.unwrap().unwrap();
             assert_eq!(k, key![10]);
         }
@@ -1792,7 +1793,7 @@ mod tests {
             let root = build(&bt, &vals).await;
 
             let tgt = key![7];
-            let mut c = Cursor::seek(&bt, root, Some(&tgt)).await.unwrap();
+            let mut c = Cursor::seek(&bt, root, Seek::At(&tgt)).await.unwrap();
             let (k, _) = c.advance().await.unwrap().unwrap();
             assert_eq!(k, key![8]);
         }
@@ -1804,7 +1805,8 @@ mod tests {
             let root = build(&bt, &vals).await;
 
             let tgt = key![7];
-            let mut c = Cursor::seek_back(&bt, root, Some(&tgt)).await.unwrap();
+            let mut c =
+                Cursor::seek_back(&bt, root, Seek::At(&tgt)).await.unwrap();
             let (k, _) = c.advance_back().await.unwrap().unwrap();
             assert_eq!(k, key![6]);
         }
@@ -1815,7 +1817,7 @@ mod tests {
             let root = build(&bt, &[1, 2, 3]).await;
 
             let tgt = key![99];
-            let mut c = Cursor::seek(&bt, root, Some(&tgt)).await.unwrap();
+            let mut c = Cursor::seek(&bt, root, Seek::At(&tgt)).await.unwrap();
             assert!(c.advance().await.unwrap().is_none());
         }
 
@@ -1825,7 +1827,8 @@ mod tests {
             let root = build(&bt, &[10, 20, 30]).await;
 
             let tgt = key![5];
-            let mut c = Cursor::seek_back(&bt, root, Some(&tgt)).await.unwrap();
+            let mut c =
+                Cursor::seek_back(&bt, root, Seek::At(&tgt)).await.unwrap();
             assert!(c.advance_back().await.unwrap().is_none());
         }
 
@@ -1838,7 +1841,7 @@ mod tests {
             let root = build(&bt, &vals).await;
 
             let tgt = key![10];
-            let mut c = Cursor::seek(&bt, root, Some(&tgt)).await.unwrap();
+            let mut c = Cursor::seek(&bt, root, Seek::At(&tgt)).await.unwrap();
             let keys = collect_fwd(&mut c).await;
             let expected: Vec<Key> = (10..=20).map(|i: i64| key![i]).collect();
             assert_eq!(keys, expected);
@@ -1851,7 +1854,8 @@ mod tests {
             let root = build(&bt, &vals).await;
 
             let tgt = key![10];
-            let mut c = Cursor::seek_back(&bt, root, Some(&tgt)).await.unwrap();
+            let mut c =
+                Cursor::seek_back(&bt, root, Seek::At(&tgt)).await.unwrap();
             let keys = collect_bwd(&mut c).await;
             let expected: Vec<Key> =
                 (1..=10).rev().map(|i: i64| key![i]).collect();
@@ -1866,10 +1870,11 @@ mod tests {
             let vals: Vec<i64> = (1..=30).collect();
             let root = build(&bt, &vals).await;
 
-            let mut fwd = Cursor::seek(&bt, root, None).await.unwrap();
+            let mut fwd = Cursor::seek(&bt, root, Seek::Edge).await.unwrap();
             let fwd_keys = collect_fwd(&mut fwd).await;
 
-            let mut bwd = Cursor::seek_back(&bt, root, None).await.unwrap();
+            let mut bwd =
+                Cursor::seek_back(&bt, root, Seek::Edge).await.unwrap();
             let mut bwd_keys = collect_bwd(&mut bwd).await;
             bwd_keys.reverse();
 
@@ -1883,10 +1888,100 @@ mod tests {
             let bt = BTreeBuilder::default().min_degree(2).build().unwrap();
             let root = build(&bt, &[5, 10, 15]).await;
 
-            let mut c = Cursor::seek(&bt, root, Some(&key![10])).await.unwrap();
+            let mut c =
+                Cursor::seek(&bt, root, Seek::At(&key![10])).await.unwrap();
             let (k, data) = c.advance().await.unwrap().unwrap();
             assert_eq!(k, key![10]);
             assert_eq!(data.value, Some(value!(10)));
+        }
+
+        /// `Seek::Past` lands on the first key after a subtree, across
+        /// node boundaries, including when the last subscript has no
+        /// successor and `prefix_upper_bound` would skip siblings.
+        #[tokio::test]
+        async fn seek_past_skips_exactly_one_subtree() {
+            let bt = BTreeBuilder::default().min_degree(2).build().unwrap();
+            let j = |i: i64| serde_json::json!({ "k": i });
+            let keys: Vec<Key> = (0..30_i64)
+                .flat_map(|i| {
+                    [
+                        key![i],
+                        key![i, true],
+                        key![i, true, "a"],
+                        key![i, 5],
+                        key![i, "s"],
+                        key![i, j(i)],
+                        key![i, j(i), 1],
+                    ]
+                })
+                .collect();
+            let mut r = bt.create_tree().await.unwrap();
+            let mut it = keys.iter();
+            while let Some(k) = it.next() {
+                r = bt
+                    .set_internal(r, k, NodeData::with_value(value!(1)))
+                    .await
+                    .unwrap();
+            }
+
+            let first_past = async |k: Key| {
+                let mut c = Cursor::seek(&bt, r, Seek::Past(&k)).await.unwrap();
+                c.advance().await.unwrap().map(|(k, _)| k)
+            };
+
+            assert_eq!(first_past(key![7, true]).await, Some(key![7, 5]));
+            assert_eq!(first_past(key![7, 5]).await, Some(key![7, "s"]));
+            assert_eq!(first_past(key![7, j(7)]).await, Some(key![8]));
+            assert_eq!(first_past(key![7]).await, Some(key![8]));
+            assert_eq!(first_past(key![7, 4]).await, Some(key![7, 5]));
+            assert_eq!(first_past(key![29]).await, None);
+            assert_eq!(first_past(key![]).await, None);
+
+            let last_through = async |k: Key| {
+                let mut c =
+                    Cursor::seek_back(&bt, r, Seek::Past(&k)).await.unwrap();
+                c.advance_back().await.unwrap().map(|(k, _)| k)
+            };
+
+            assert_eq!(
+                last_through(key![7, true]).await,
+                Some(key![7, true, "a"])
+            );
+            assert_eq!(last_through(key![7, 5]).await, Some(key![7, 5]));
+            assert_eq!(last_through(key![7]).await, Some(key![7, j(7), 1]));
+            assert_eq!(
+                last_through(key![7, 4]).await,
+                Some(key![7, true, "a"])
+            );
+            assert_eq!(last_through(key![]).await, Some(key![29, j(29), 1]));
+
+            // `order` steps over a whole subtree with one seek, and the
+            // reverse prefix scan starts at the last key under the prefix
+            let order = async |p: Key, after: Option<Subscript>| {
+                bt.order_at(r, &p, after.as_ref(), None).await.unwrap()
+            };
+            assert_eq!(
+                order(key![7], Some(Subscript::from(true))).await,
+                Some(Subscript::from(5))
+            );
+            assert_eq!(
+                order(key![7], Some(Subscript::from("s"))).await,
+                Some(Subscript::Json(j(7)))
+            );
+            assert_eq!(order(key![7], Some(Subscript::Json(j(7)))).await, None);
+            assert_eq!(
+                order(key![], Some(Subscript::from(7))).await,
+                Some(Subscript::from(8))
+            );
+            assert_eq!(order(key![], None).await, Some(Subscript::from(0)));
+
+            let rev: Vec<Key> = bt
+                .collect_prefix_at(r, &key![7, true], Dir::Reverse)
+                .map_ok(|(k, _)| k)
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(rev, vec![key![7, true, "a"], key![7, true]]);
         }
 
         // post-exhaustion idempotency
@@ -1896,11 +1991,12 @@ mod tests {
             let bt = BTreeBuilder::default().build().unwrap();
             let root = bt.create_tree().await.unwrap();
 
-            let mut fwd = Cursor::seek(&bt, root, None).await.unwrap();
+            let mut fwd = Cursor::seek(&bt, root, Seek::Edge).await.unwrap();
             assert!(fwd.advance().await.unwrap().is_none());
             assert!(fwd.advance().await.unwrap().is_none());
 
-            let mut bwd = Cursor::seek_back(&bt, root, None).await.unwrap();
+            let mut bwd =
+                Cursor::seek_back(&bt, root, Seek::Edge).await.unwrap();
             assert!(bwd.advance_back().await.unwrap().is_none());
             assert!(bwd.advance_back().await.unwrap().is_none());
         }

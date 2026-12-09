@@ -583,7 +583,25 @@ impl BTree {
         scan: Scan,
         _: Option<&crate::TransactionContext>,
     ) -> impl Stream<Item = Result<(Key, NodeData)>> + Send + '_ {
-        self.collect_internal(root, scan)
+        self.collect_internal(root, scan, None)
+    }
+
+    /// Creates a forward stream of the entries after `key` and all of its
+    /// descendants, up to `end`.
+    ///
+    /// The cursor seeks past the subtree of `key` in one descent, so a
+    /// caller that skips a subtree reads none of its entries.
+    pub(crate) fn collect_past_at(
+        &self,
+        root: NodeId,
+        key: Key,
+        end: Bound<Key>,
+    ) -> impl Stream<Item = Result<(Key, NodeData)>> + Send + '_ {
+        self.collect_internal(
+            root,
+            Scan::forward((Bound::Unbounded, end)),
+            Some(key),
+        )
     }
 
     /// Creates a stream of entries matching a key prefix.
@@ -837,6 +855,49 @@ pub(crate) struct StackEntry {
     pub(crate) len: usize,
 }
 
+/// Where `Cursor::seek` and `Cursor::seek_back` position a new cursor.
+#[derive(Clone, Copy)]
+pub(crate) enum Seek<'k> {
+    /// At the first key in the cursor's direction: the leftmost for
+    /// `seek`, the rightmost for `seek_back`.
+    Edge,
+    /// For `seek`, at the first key `>= k`; for `seek_back`, at the last
+    /// key `<= k`.
+    At(&'k Key),
+    /// For `seek`, at the first key after `k` and all of its descendants;
+    /// for `seek_back`, at the last key that is `<= k` or a descendant of
+    /// `k`.
+    ///
+    /// The descendants of `k` sort directly after `k`, so the keys that
+    /// are `<= k` or start with `k` form a prefix of the key order, and
+    /// each node is partitioned on that predicate. Unlike seeking to
+    /// `k.prefix_upper_bound()`, this is exact when the last subscript of
+    /// `k` has no successor, as for `true` or a JSON subscript.
+    Past(&'k Key),
+}
+
+impl Seek<'_> {
+    /// Locates the target in the sorted `keys` of one node, as
+    /// `binary_search` does: `(i, true)` for the key `i` equal to it,
+    /// otherwise `(i, false)` with `i` the number of keys before it.
+    /// `Edge` is before every key going forward and after every key going
+    /// back.
+    fn locate(self, keys: &[Key], dir: Dir) -> (usize, bool) {
+        match (self, dir) {
+            (Self::Edge, Dir::Forward) => (0, false),
+            (Self::Edge, Dir::Reverse) => (keys.len(), false),
+            (Self::At(key), _) => match keys.binary_search(key) {
+                Ok(i) => (i, true),
+                Err(i) => (i, false),
+            },
+            (Self::Past(key), _) => (
+                keys.partition_point(|k| k <= key || k.starts_with(key)),
+                false,
+            ),
+        }
+    }
+}
+
 /// A cursor for in-order traversal of a B-tree.
 ///
 /// Holds a stack of `StackEntry` frames from root to the current
@@ -849,30 +910,22 @@ pub(crate) struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
-    /// Positions the cursor at the first key `>= target`, or the
-    /// leftmost key when `target` is `None`.
+    /// Positions the cursor at the key `to` names.
     pub(crate) async fn seek(
         tree: &'a BTree,
         root: NodeId,
-        target: Option<&Key>,
+        to: Seek<'_>,
     ) -> Result<Cursor<'a>> {
         let mut stack: SmallVec<[StackEntry; 8]> = SmallVec::new();
 
-        // Both `None` (leftmost) and `Some(key)` (first `>=`) follow the
-        // same descent pattern: load node, compute position, push, maybe
-        // descend into a child. The only difference is how `pos` and the
-        // "keep descending" condition are determined.
+        // Every target follows the same descent pattern: load node,
+        // compute position, push, maybe descend into a child. Only an
+        // exact `At` match stops the descent above a leaf.
         let mut cur = Some(root);
         while let Some(id) = cur.take() {
             let node = tree.load_node(id).await?;
-            let (pos, descend) = match target {
-                None => (0, !node.is_leaf),
-                Some(key) => {
-                    let res = node.keys.binary_search(key);
-                    let pos = res.unwrap_or_else(|p| p);
-                    (pos, res.is_err() && !node.is_leaf)
-                }
-            };
+            let (pos, exact) = to.locate(&node.keys, Dir::Forward);
+            let descend = !exact && !node.is_leaf;
             stack.push(StackEntry {
                 node: id,
                 idx: pos,
@@ -902,93 +955,56 @@ impl<'a> Cursor<'a> {
         })
     }
 
-    /// Positions the cursor at the last key `<= target`, or the
-    /// rightmost key when `target` is `None`.
+    /// Positions the cursor at the key `to` names, for iterating backward.
     ///
     /// Unlike `seek`, the stack may be sparse: levels where no key
-    /// `<= target` exists are omitted. This is correct because
+    /// before the target exists are omitted. This is correct because
     /// `advance_back` only descends into children of nodes already
     /// on the stack; skipped levels simply mean the cursor pops
     /// further on underflow.
     pub(crate) async fn seek_back(
         tree: &'a BTree,
         root: NodeId,
-        target: Option<&Key>,
+        to: Seek<'_>,
     ) -> Result<Cursor<'a>> {
         let mut stack: SmallVec<[StackEntry; 8]> = SmallVec::new();
 
         let mut cur = Some(root);
-        match target {
-            None => {
-                while let Some(id) = cur.take() {
-                    let node = tree.load_node(id).await?;
-                    let len = node.keys.len();
-                    cur = match len.checked_sub(1) {
-                        None => None,
-                        Some(last) => {
-                            stack.push(StackEntry {
-                                node: id,
-                                idx: last,
-                                len,
-                            });
-                            if node.is_leaf {
-                                None
-                            } else {
-                                Some(node.children.last().copied().ok_or_else(
-                                    || {
-                                        StorageError::InvalidOperation(
-                                            "Internal node has no children"
-                                                .into(),
-                                        )
-                                    },
-                                )?)
-                            }
-                        }
-                    };
+        while let Some(id) = cur.take() {
+            let node = tree.load_node(id).await?;
+            let len = node.keys.len();
+            cur = match to.locate(&node.keys, Dir::Reverse) {
+                (pos, true) => {
+                    stack.push(StackEntry {
+                        node: id,
+                        idx: pos,
+                        len,
+                    });
+                    None
                 }
-            }
-            Some(key) => {
-                while let Some(id) = cur.take() {
-                    let node = tree.load_node(id).await?;
-                    let len = node.keys.len();
-                    let res = node.keys.binary_search(key);
-                    cur = match res {
-                        Ok(pos) => {
-                            stack.push(StackEntry {
-                                node: id,
-                                idx: pos,
-                                len,
-                            });
-                            None
-                        }
-                        Err(pos) => {
-                            if let Some(prev) = pos.checked_sub(1) {
-                                stack.push(StackEntry {
-                                    node: id,
-                                    idx: prev,
-                                    len,
-                                });
-                            }
-                            if node.is_leaf {
-                                None
-                            } else {
-                                Some(
-                                    node.children
-                                        .get(pos)
-                                        .copied()
-                                        .ok_or_else(|| {
-                                            StorageError::InvalidOperation(
-                                                "Child index out of bounds \
-                                                 during seek_back"
-                                                    .into(),
-                                            )
-                                        })?,
+                (pos, false) => {
+                    if let Some(prev) = pos.checked_sub(1) {
+                        stack.push(StackEntry {
+                            node: id,
+                            idx: prev,
+                            len,
+                        });
+                    }
+                    if node.is_leaf {
+                        None
+                    } else {
+                        Some(node.children.get(pos).copied().ok_or_else(
+                            || {
+                                StorageError::InvalidOperation(
+                                    "Child index out of bounds during \
+                                     seek_back"
+                                        .into(),
                                 )
-                            }
-                        }
-                    };
+                            },
+                        )?)
+                    }
                 }
-            }
+            };
         }
 
         let exhausted = stack.is_empty();
@@ -1851,72 +1867,35 @@ impl BTree {
 
     /// Internal ORDER operation returning the next subscript at a level.
     ///
-    /// # Algorithm
-    ///
-    /// 1. Find candidate key starting from `prefix ++ [after]` (or `prefix` if `None`)
-    /// 2. Extract subscript at `prefix.len()`
-    /// 3. If subscript equals `after`, skip to next key (recursively)
-    /// 4. Return first subscript that's actually greater than `after`
+    /// The next subscript is the one at `prefix.len()` of the first key
+    /// under `prefix` after `prefix` itself, or after `prefix + [after]`
+    /// and all of its descendants. One seek finds it, so the cost does
+    /// not depend on how many keys lie under `prefix + [after]`.
     async fn order_internal(
         &self,
         root: NodeId,
         prefix: &Key,
         after: Option<&Subscript>,
     ) -> Result<Option<Subscript>> {
-        let candidate = match after {
-            None => self.find_first_with_prefix(root, prefix).await?,
-            Some(sub) => {
-                let mut search_key = prefix.clone();
-                search_key.push(sub.clone());
-                self.find_successor_with_prefix(root, &search_key, prefix)
-                    .await?
-            }
+        let skip = after.map(|s| {
+            let mut k = prefix.clone();
+            k.push(s.clone());
+            k
+        });
+        let to = match &skip {
+            Some(k) => Seek::Past(k),
+            None => Seek::At(prefix),
         };
 
-        match (candidate, after) {
-            (None, _) => Ok(None),
-            (Some(k), None) => Ok(k.get(prefix.len()).cloned()),
-            (Some(k), Some(after_sub)) => {
-                // Check if found subscript is actually > after
-                match k.get(prefix.len()) {
-                    None => Ok(None),
-                    Some(sub) if sub > after_sub => Ok(Some(sub.clone())),
-                    Some(_) => {
-                        // Found key is a descendant of prefix++[after]; skip it
-                        self.order_skip_same(root, prefix, &k, after_sub).await
-                    }
-                }
-            }
-        }
-    }
+        let mut cur = Cursor::seek(self, root, to).await?;
+        let next = match cur.advance().await? {
+            Some((k, _)) if k == *prefix => cur.advance().await?,
+            other => other,
+        };
 
-    /// Skip past keys with same subscript at `prefix.len()` as `skip_sub`.
-    async fn order_skip_same(
-        &self,
-        root: NodeId,
-        prefix: &Key,
-        after_key: &Key,
-        skip_sub: &Subscript,
-    ) -> Result<Option<Subscript>> {
-        let mut cur = after_key.clone();
-        let mut out = None;
-        let mut again = Some(());
-
-        while again.take().is_some() {
-            match self.find_successor_with_prefix(root, &cur, prefix).await? {
-                None => out = None,
-                Some(k) => match k.get(prefix.len()) {
-                    None => out = None,
-                    Some(sub) if sub > skip_sub => out = Some(sub.clone()),
-                    Some(_) => {
-                        cur = k;
-                        again = Some(());
-                    }
-                },
-            }
-        }
-
-        Ok(out)
+        Ok(next
+            .filter(|(k, _)| k.starts_with(prefix))
+            .and_then(|(k, _)| k.get(prefix.len()).cloned()))
     }
 
     /// Returns `true` when `key` has gone past the far bound of the
@@ -1976,79 +1955,66 @@ impl BTree {
         prefix: &Key,
         dir: Dir,
     ) -> Option<Result<(Key, NodeData)>> {
-        let mut found = None;
-        let mut again = Some(());
-
-        while let Some(()) = again.take() {
-            let entry = match dir {
-                Dir::Forward => cursor.advance().await,
-                Dir::Reverse => cursor.advance_back().await,
-            };
-            match entry {
-                Err(e) => found = Some(Err(e)),
-                Ok(None) => {}
-                Ok(Some((key, data))) if key.starts_with(prefix) => {
-                    found = Some(Ok((key, NodeData::clone(&data))));
-                }
-                Ok(Some((key, _)))
-                    if matches!(dir, Dir::Reverse) && key > *prefix =>
-                {
-                    again = Some(());
-                }
-                Ok(Some(_)) => {}
+        let entry = match dir {
+            Dir::Forward => cursor.advance().await,
+            Dir::Reverse => cursor.advance_back().await,
+        };
+        // Both directions start inside the prefix range, so the first key
+        // outside it ends the scan
+        match entry {
+            Err(e) => Some(Err(e)),
+            Ok(Some((key, data))) if key.starts_with(prefix) => {
+                Some(Ok((key, NodeData::clone(&data))))
             }
+            Ok(_) => None,
         }
-
-        found
     }
 
     /// Internal COLLECT operation returning a stream of key-value pairs.
     ///
     /// Uses a `Cursor` for `O(1)` amortized iteration instead of per-entry
     /// root-to-leaf descent. The `Scan` controls direction, range bounds,
-    /// and the initial seek target.
+    /// and the initial seek target. A forward scan with `past` set starts
+    /// after `past` and all of its descendants instead of at its start
+    /// bound.
     fn collect_internal(
         &self,
         root: NodeId,
         scan: Scan,
+        past: Option<Key>,
     ) -> impl Stream<Item = Result<(Key, NodeData)>> + Send + '_ {
-        let scan = Arc::new(scan);
+        let args = Arc::new((scan, past));
 
         futures::stream::unfold(CollectState::NeedSeek, move |state| {
-            let scan = Arc::clone(&scan);
+            let args = Arc::clone(&args);
 
             async move {
+                let (scan, past) = &*args;
                 match state {
                     CollectState::Done => None,
                     CollectState::NeedSeek => {
-                        let target = match scan.dir() {
-                            Dir::Forward => match scan.bounds().start() {
-                                Bound::Unbounded => None,
-                                Bound::Included(k) | Bound::Excluded(k) => {
-                                    Some(k.clone())
-                                }
-                            },
-                            Dir::Reverse => match scan.bounds().end() {
-                                Bound::Unbounded => None,
-                                Bound::Included(k) | Bound::Excluded(k) => {
-                                    Some(k.clone())
-                                }
-                            },
+                        let near = match scan.dir() {
+                            Dir::Forward => scan.bounds().start(),
+                            Dir::Reverse => scan.bounds().end(),
+                        };
+                        let to = match (near, past) {
+                            (_, Some(p)) => Seek::Past(p),
+                            (Bound::Unbounded, None) => Seek::Edge,
+                            (Bound::Included(k) | Bound::Excluded(k), None) => {
+                                Seek::At(k)
+                            }
                         };
 
                         let res = match scan.dir() {
-                            Dir::Forward => {
-                                Cursor::seek(self, root, target.as_ref()).await
-                            }
+                            Dir::Forward => Cursor::seek(self, root, to).await,
                             Dir::Reverse => {
-                                Cursor::seek_back(self, root, target.as_ref())
-                                    .await
+                                Cursor::seek_back(self, root, to).await
                             }
                         };
 
                         match res {
                             Err(e) => Some((Err(e), CollectState::Done)),
-                            Ok(mut cur) => Self::scan_advance(&mut cur, &scan)
+                            Ok(mut cur) => Self::scan_advance(&mut cur, scan)
                                 .await
                                 .map(|item| match item {
                                     Ok(v) => (
@@ -2060,7 +2026,7 @@ impl BTree {
                         }
                     }
                     CollectState::Scanning(mut cur) => {
-                        Self::scan_advance(&mut cur, &scan).await.map(|item| {
+                        Self::scan_advance(&mut cur, scan).await.map(|item| {
                             match item {
                                 Ok(v) => (Ok(v), CollectState::Scanning(cur)),
                                 Err(e) => (Err(e), CollectState::Done),
@@ -2076,8 +2042,8 @@ impl BTree {
     /// termination. Uses a `Cursor` for `O(1)` amortized iteration.
     ///
     /// For `Dir::Forward`: seeks to `prefix`, advances forward, stops
-    /// when `!key.starts_with(prefix)`. For `Dir::Reverse`: computes
-    /// `prefix.prefix_upper_bound()` as the seek target and advances
+    /// when `!key.starts_with(prefix)`. For `Dir::Reverse`: seeks back to
+    /// the last key under `prefix` with `Seek::Past`, and advances
     /// backward with the same termination check.
     fn collect_prefix_internal<'a>(
         &'a self,
@@ -2091,17 +2057,17 @@ impl BTree {
                 match state {
                     CollectState::Done => None,
                     CollectState::NeedSeek => {
-                        let target = match dir {
-                            Dir::Forward => Some(prefix.clone()),
-                            Dir::Reverse => prefix.prefix_upper_bound(),
-                        };
                         let res = match dir {
                             Dir::Forward => {
-                                Cursor::seek(self, root, target.as_ref()).await
+                                Cursor::seek(self, root, Seek::At(prefix)).await
                             }
                             Dir::Reverse => {
-                                Cursor::seek_back(self, root, target.as_ref())
-                                    .await
+                                Cursor::seek_back(
+                                    self,
+                                    root,
+                                    Seek::Past(prefix),
+                                )
+                                .await
                             }
                         };
                         match res {
@@ -2295,46 +2261,6 @@ impl BTree {
         }
 
         Ok(out.or(fb))
-    }
-
-    /// Finds the first key > `after` that starts with `prefix` and is longer.
-    ///
-    /// Used by `$ORDER` to find the next subscript at a specific level.
-    /// Returns `None` if no such key exists (either no successor, or successor
-    /// doesn't share the prefix).
-    ///
-    /// Note: The key must be strictly longer than `prefix` (have at least one
-    /// more subscript) since we're looking for descendants, not the prefix key itself.
-    async fn find_successor_with_prefix(
-        &self,
-        root: NodeId,
-        after: &Key,
-        prefix: &Key,
-    ) -> Result<Option<Key>> {
-        self.find_successor_key(root, after).await.map(|opt| {
-            opt.filter(|k| k.starts_with(prefix) && k.len() > prefix.len())
-        })
-    }
-
-    /// Finds the first key that starts with `prefix` and is longer.
-    ///
-    /// For `$ORDER`, we need keys that are proper descendants of the prefix,
-    /// not the prefix key itself. Returns `None` if no such key exists.
-    async fn find_first_with_prefix(
-        &self,
-        root: NodeId,
-        prefix: &Key,
-    ) -> Result<Option<Key>> {
-        // If prefix is empty, just return the leftmost key
-        if prefix.is_empty() {
-            self.find_leftmost_key(root).await
-        } else {
-            // Find the first key > prefix that starts with prefix
-            // We use find_successor_key to skip past the prefix itself
-            self.find_successor_key(root, prefix)
-                .await
-                .map(|opt| opt.filter(|k| k.starts_with(prefix)))
-        }
     }
 
     /// Finds and returns a node by its ID from the in-memory cache.

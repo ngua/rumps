@@ -94,7 +94,7 @@ A delete of key `k` SHALL check and record the same conflict marks as a `set` of
 
 ### Requirement: A delete is one WAL record and one apply operation
 
-A delete SHALL be logged as one `WalRecord::Delete { txn_id, name, key }`, and producing it SHALL NOT require reading the tree. `BTree::apply` SHALL apply it as `Op::Delete`, which SHALL NOT fail because of the key it carries. `Op::Delete(k)` and `Op::Kill(k)` SHALL share one range removal: `Kill(k)` SHALL remove `[k, k.prefix_upper_bound())` and `Delete(k)` SHALL remove `[k, k]`, with the same merging and rebalancing. Recovery SHALL replay `Delete` records through `apply`. An in-memory database over its memory limit SHALL accept commits that only delete or kill.
+A delete SHALL be logged as one `WalRecord::Delete { txn_id, name, key }`, and producing it SHALL NOT require reading the tree. `BTree::apply` SHALL apply it as `Op::Delete`, which SHALL NOT fail because of the key it carries. `Op::Delete(k)` and `Op::Kill(k)` SHALL share one range removal: `Kill(k)` SHALL remove `k` and every key that starts with `k`, never bounded by `k.prefix_upper_bound()`, and `Delete(k)` SHALL remove `[k, k]`, with the same merging and rebalancing. Recovery SHALL replay `Delete` records through `apply`. An in-memory database over its memory limit SHALL accept commits that only delete or kill.
 
 #### Scenario: Recovery replays a delete
 

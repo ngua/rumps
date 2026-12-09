@@ -43,17 +43,17 @@
 //! ```
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::{Bound, ControlFlow, Deref};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
+use std::ops::{Bound, Deref};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{self, AtomicU64};
 use std::time::{Duration, Instant};
-use std::{fmt, future};
+use std::{fmt, future, mem};
 
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use rumps_types::{
-    Bounds, DataStatus, Dir, Increment, Key, Name, Result, Scan, Subscript,
-    Value,
+    Bounds, DataStatus, Dir, Error, Increment, Key, Name, Result, Scan,
+    Subscript, Value,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
@@ -62,16 +62,52 @@ use crate::database::Database;
 use crate::error::StorageError;
 use crate::node::{NodeData, NodeId};
 
-/// Lazy wrapper around the snapshot `BoxStream`, tracking the next
-/// peeked entry, stream exhaustion, and any error encountered.
+/// One stream of snapshot entries, with the next entry peeked.
 struct SnapshotState<'a> {
-    stream: BoxStream<'a, crate::error::Result<(Key, Option<Value>)>>,
+    stream: BoxStream<'a, Result<(Key, Option<Value>)>>,
     next: Option<(Key, Option<Value>)>,
-    error: Option<StorageError>,
+    error: Option<Error>,
     done: bool,
 }
 
-impl SnapshotState<'_> {
+impl<'a> SnapshotState<'a> {
+    /// Opens the snapshot of `name` for a scan in `dir` over `bounds`.
+    ///
+    /// A forward scan with `past` set starts after `past` and all of its
+    /// descendants instead of at the start of `bounds`.
+    async fn open(
+        db: &'a Database,
+        name: &'a Name,
+        dir: Dir,
+        bounds: Bounds,
+        past: Option<Key>,
+    ) -> Self {
+        let res = match (dir, past) {
+            (Dir::Forward, Some(p)) => db
+                .collect_past(name, p, bounds.end().clone())
+                .await
+                .map(StreamExt::boxed),
+            (Dir::Forward | Dir::Reverse, _) => db
+                .collect(name, Scan::new(bounds, dir))
+                .await
+                .map(StreamExt::boxed),
+        };
+        match res {
+            Ok(stream) => Self {
+                stream,
+                next: None,
+                error: None,
+                done: false,
+            },
+            Err(e) => Self {
+                stream: stream::empty().boxed(),
+                next: None,
+                error: Some(e),
+                done: true,
+            },
+        }
+    }
+
     async fn advance(&mut self) {
         if self.next.is_none() && !self.done {
             match self.stream.next().await {
@@ -89,139 +125,143 @@ impl SnapshotState<'_> {
     }
 }
 
-/// State for lazily merging buffered entries with a snapshot stream.
+/// Lazily merges the writes a transaction buffered for one name with its
+/// snapshot, in scan order.
 ///
-/// Uses O(n + m) merge iteration where n = snapshot entries, m = buffered writes.
-/// Both sources are in sorted key order; we advance through both simultaneously
-/// without per-entry lookups.
-///
-/// Buffered entries take precedence over snapshot entries with the same key.
+/// A buffered write at a key replaces the snapshot entry there. A buffered
+/// kill hides the snapshot entries under its key: when the snapshot reaches
+/// the first of them, it is reopened after the killed subtree, so none of
+/// the entries a kill hides is read. Each snapshot entry costs one lookup
+/// among the outer kills buffered for the name, and nothing when there are
+/// none; each buffered write is visited once.
 struct MergeState<'a> {
-    /// Owned guard for the writes BTreeMap; O(1) memory.
-    writes_guard: OwnedRwLockReadGuard<BTreeMap<(Name, Key), WriteOp>>,
-    /// Target name for filtering buffered entries.
-    name: Name,
-    /// Last buffered key visited (for range iteration). `None` = start.
-    last_buffered_key: Option<Key>,
-    /// Next buffered entry: `Some((key, Some(val)))` = yieldable Set,
-    /// `Some((key, None))` = non-yieldable (Delete/Kill).
-    next_buffered: Option<(Key, Option<(Key, Option<Value>)>)>,
-    /// Scan bounds for filtering buffered entries.
+    db: &'a Database,
+    name: &'a Name,
+    /// The writes buffered for `name`, if any.
+    writes: Option<OwnedRwLockReadGuard<BTreeMap<Name, Writes>, Writes>>,
     bounds: Bounds,
-    /// Iteration direction.
     dir: Dir,
-    /// Snapshot stream state.
+    /// Forward only: the scan starts after this key and its descendants.
+    past: Option<Key>,
+    /// The last buffered key taken; `None` before the first.
+    last: Option<Key>,
+    /// The next buffered write in scan order, with the value it leaves at
+    /// its key; `None` for a `Delete` or a `KillSubtree`.
+    buffered: Option<(Key, Option<Value>)>,
     snapshot: SnapshotState<'a>,
 }
 
 impl MergeState<'_> {
-    /// Advances to the next buffered entry using O(log n) range lookup.
+    /// Advances to the next buffered write within the scan.
     ///
-    /// Includes ALL write ops (Set, Delete, KillSubtree) so the merge logic
-    /// can properly hide snapshot entries. Buffered Sets are always visible,
-    /// even under killed subtrees (sets after kills take precedence).
+    /// Each lookup is a range lookup that starts at the last key taken and
+    /// stops at the far bound, so the writes outside the scan are never
+    /// visited.
     fn advance_buffered(&mut self) {
-        let name_key = |k: &Key| (self.name.clone(), k.clone());
-        let name_min = || (self.name.clone(), Key::default());
-
-        let map_entry = |((n, k), op): (&(Name, Key), &WriteOp)| {
-            if n != &self.name || !self.bounds.contains(k) {
-                None
-            } else {
-                match op {
-                    WriteOp::Set(data) => {
-                        Some((k.clone(), Some((k.clone(), data.value.clone()))))
-                    }
-                    WriteOp::Delete | WriteOp::KillSubtree => {
-                        Some((k.clone(), None))
-                    }
-                }
-            }
-        };
-
-        self.next_buffered = match self.dir {
+        let next = self.writes.as_deref().and_then(|w| match self.dir {
             Dir::Forward => {
-                let lo = match &self.last_buffered_key {
-                    None => Bound::Included(name_min()),
-                    Some(k) => Bound::Excluded(name_key(k)),
+                let lo = match (&self.last, &self.past) {
+                    (Some(k), _) | (None, Some(k)) => Bound::Excluded(k),
+                    (None, None) => self.bounds.start().as_ref(),
                 };
-                self.writes_guard
-                    .range((lo, Bound::Unbounded))
-                    .filter_map(map_entry)
+                w.ops
+                    .range::<Key, _>((lo, Bound::Unbounded))
+                    .skip_while(|(k, _)| {
+                        self.past.as_ref().is_some_and(|p| k.starts_with(p))
+                    })
+                    .take_while(|(k, _)| self.bounds.contains(k))
                     .next()
             }
             Dir::Reverse => {
-                let hi = match &self.last_buffered_key {
-                    None => Bound::Unbounded,
-                    Some(k) => Bound::Excluded(name_key(k)),
+                let hi = match &self.last {
+                    Some(k) => Bound::Excluded(k),
+                    None => self.bounds.end().as_ref(),
                 };
-                self.writes_guard
-                    .range((Bound::Included(name_min()), hi))
-                    .filter_map(map_entry)
-                    .next_back()
+                w.ops
+                    .range::<Key, _>((Bound::Unbounded, hi))
+                    .rev()
+                    .take_while(|(k, _)| self.bounds.contains(k))
+                    .next()
             }
-        };
-
-        if let Some((k, _)) = &self.next_buffered {
-            self.last_buffered_key = Some(k.clone());
+        });
+        self.buffered = next.map(|(k, op)| (k.clone(), op.value()));
+        if let Some((k, _)) = &self.buffered {
+            self.last = Some(k.clone());
         }
     }
 
-    /// Core merge logic with O(n + m) complexity.
-    async fn next(
-        &mut self,
-    ) -> Option<crate::error::Result<(Key, Option<Value>)>> {
+    /// Yields the next merged entry.
+    async fn next(&mut self) -> Option<Result<(Key, Option<Value>)>> {
         let mut out = None;
         let mut again = Some(());
         while again.take().is_some() {
+            self.snapshot.advance().await;
             out = match self.snapshot.error.take() {
                 Some(e) => Some(Err(e)),
                 None => {
-                    if self.next_buffered.is_none()
-                        && self.last_buffered_key.is_none()
-                    {
-                        self.advance_buffered();
-                    }
+                    let kill = self
+                        .snapshot
+                        .next
+                        .as_ref()
+                        .and_then(|(k, _)| {
+                            self.writes.as_deref().and_then(|w| w.covering(k))
+                        })
+                        .cloned();
 
-                    self.snapshot.advance().await;
-
-                    let buf_key =
-                        self.next_buffered.as_ref().map(|(k, _)| k.clone());
-                    let snap_key =
-                        self.snapshot.next.as_ref().map(|(k, _)| k.clone());
-
-                    let step = match (buf_key, snap_key) {
-                        (None, None) => ControlFlow::Break(None),
-                        (Some(_), None) => ControlFlow::Continue(false),
-                        (None, Some(_)) => ControlFlow::Break(
-                            self.snapshot.next.take().map(Ok),
-                        ),
-                        (Some(bk), Some(sk)) => {
-                            let cmp = match self.dir {
-                                Dir::Forward => bk.cmp(&sk),
-                                Dir::Reverse => sk.cmp(&bk),
-                            };
-                            match cmp {
-                                Ordering::Less => ControlFlow::Continue(false),
-                                Ordering::Equal => ControlFlow::Continue(true),
-                                Ordering::Greater => ControlFlow::Break(
-                                    self.snapshot.next.take().map(Ok),
+                    match kill {
+                        // The rest of the killed subtree is hidden, so the
+                        // snapshot resumes after it
+                        Some(c) => {
+                            let (bounds, past) = match self.dir {
+                                Dir::Forward => (self.bounds.clone(), Some(c)),
+                                Dir::Reverse => (
+                                    Bounds::new(
+                                        self.bounds.start().clone(),
+                                        Bound::Excluded(c),
+                                    ),
+                                    None,
                                 ),
-                            }
+                            };
+                            self.snapshot = SnapshotState::open(
+                                self.db, self.name, self.dir, bounds, past,
+                            )
+                            .await;
+                            again = Some(());
+                            None
                         }
-                    };
+                        None => {
+                            let step =
+                                match (&self.buffered, &self.snapshot.next) {
+                                    (None, None) => None,
+                                    (Some(_), None) => Some(Ordering::Less),
+                                    (None, Some(_)) => Some(Ordering::Greater),
+                                    (Some((b, _)), Some((s, _))) => {
+                                        Some(match self.dir {
+                                            Dir::Forward => b.cmp(s),
+                                            Dir::Reverse => s.cmp(b),
+                                        })
+                                    }
+                                };
 
-                    match step {
-                        ControlFlow::Break(o) => o,
-                        ControlFlow::Continue(skip) => {
-                            let opt_val =
-                                self.next_buffered.take().and_then(|(_, v)| v);
-                            if skip {
-                                self.snapshot.next = None;
+                            match step {
+                                None => None,
+                                Some(Ordering::Greater) => {
+                                    self.snapshot.next.take().map(Ok)
+                                }
+                                Some(o) => {
+                                    // A buffered write replaces the snapshot
+                                    // entry at its key
+                                    if o == Ordering::Equal {
+                                        self.snapshot.next = None;
+                                    }
+                                    let item = self.buffered.take().and_then(
+                                        |(k, v)| v.map(|v| (k, Some(v))),
+                                    );
+                                    self.advance_buffered();
+                                    again = item.is_none().then_some(());
+                                    item.map(Ok)
+                                }
                             }
-                            self.advance_buffered();
-                            again = opt_val.is_none().then_some(());
-                            opt_val.map(Ok)
                         }
                     }
                 }
@@ -725,14 +765,14 @@ impl TransactionManager {
     /// Allocates a new unique transaction ID (lock-free).
     pub(crate) fn allocate_txn_id(&self) -> TransactionId {
         TransactionId::from(
-            self.next_txn_id.fetch_add(1, AtomicOrdering::Relaxed),
+            self.next_txn_id.fetch_add(1, atomic::Ordering::Relaxed),
         )
     }
 
     /// Gets a new timestamp for snapshot isolation (lock-free).
     pub(crate) fn current_timestamp(&self) -> TransactionTimestamp {
         TransactionTimestamp::from(
-            self.next_timestamp.fetch_add(1, AtomicOrdering::Relaxed),
+            self.next_timestamp.fetch_add(1, atomic::Ordering::Relaxed),
         )
     }
 
@@ -1045,6 +1085,105 @@ pub(crate) enum WriteOp {
     Delete,
     /// KILL entire subtree.
     KillSubtree,
+    /// KILL of the subtree at the key, followed by a SET of the key itself.
+    KillSet(Value),
+}
+
+impl WriteOp {
+    /// Returns the value this write leaves at its own key.
+    fn value(&self) -> Option<Value> {
+        match self {
+            Self::Set(d) => d.value.clone(),
+            Self::KillSet(v) => Some(v.clone()),
+            Self::Delete | Self::KillSubtree => None,
+        }
+    }
+}
+
+/// The writes a transaction has buffered for one name.
+///
+/// A kill removes every write it supersedes, so a write still buffered
+/// was made after every kill that covers it, and the buffer holds at most
+/// one operation per key.
+#[derive(Debug, Default)]
+struct Writes {
+    /// The buffered operations, in key order.
+    ops: BTreeMap<Key, WriteOp>,
+    /// The keys of the buffered kills, `KillSubtree` and `KillSet`, that no
+    /// other buffered kill covers.
+    ///
+    /// These kills are disjoint, so the kill covering a key, if any, is the
+    /// greatest one at or below it. A kill buffered under another one hides
+    /// nothing more, so it is kept in `ops` but not here.
+    kills: BTreeSet<Key>,
+}
+
+impl Writes {
+    /// Returns the buffered kill that covers `key`: a kill of `key` itself
+    /// or of one of its prefixes.
+    fn covering(&self, key: &Key) -> Option<&Key> {
+        self.kills
+            .range::<Key, _>((Bound::Unbounded, Bound::Included(key)))
+            .next_back()
+            .filter(|c| key.starts_with(c))
+    }
+
+    /// Buffers a set of `key`. A set of a killed key keeps the kill, as a
+    /// `KillSet`, so the subtree the kill hid stays hidden.
+    fn set(&mut self, key: &Key, val: Value) {
+        match self.ops.entry(key.clone()) {
+            btree_map::Entry::Occupied(mut e) => {
+                let op = match e.get() {
+                    WriteOp::KillSubtree | WriteOp::KillSet(_) => {
+                        WriteOp::KillSet(val)
+                    }
+                    WriteOp::Set(_) | WriteOp::Delete => {
+                        WriteOp::Set(NodeData::with_value(val))
+                    }
+                };
+                e.insert(op);
+            }
+            btree_map::Entry::Vacant(e) => {
+                e.insert(WriteOp::Set(NodeData::with_value(val)));
+            }
+        }
+    }
+
+    /// Buffers a kill of `key`, removing every write it supersedes.
+    ///
+    /// The writes at `key` and beneath it form one contiguous range of
+    /// `ops`, ending at the last key that starts with `key`, so the removal
+    /// is a range removal. `key.prefix_upper_bound()` does not bound that
+    /// range: when the last subscript of `key` has no successor, keys that
+    /// are not descendants of `key` sort below it.
+    fn kill(&mut self, key: &Key) {
+        let outer = self.covering(key).is_none_or(|c| c == key);
+
+        let last = self
+            .ops
+            .range::<Key, _>(key..)
+            .take_while(|(k, _)| k.starts_with(key))
+            .last()
+            .map(|(k, _)| k.clone());
+        if let Some(l) = last {
+            self.ops.extract_if(key..=&l, |_, _| true).for_each(drop);
+        }
+
+        let last = self
+            .kills
+            .range::<Key, _>(key..)
+            .take_while(|k| k.starts_with(key))
+            .last()
+            .cloned();
+        if let Some(l) = last {
+            self.kills.extract_if(key..=&l, |_| true).for_each(drop);
+        }
+
+        if outer {
+            self.kills.insert(key.clone());
+        }
+        self.ops.insert(key.clone(), WriteOp::KillSubtree);
+    }
 }
 
 /// Snapshot represents a consistent view of the database at a point in time.
@@ -1145,7 +1284,7 @@ impl TransactionBuilder {
                     .commit_with_retry(retries)
                     .await
                     .map(|()| result)
-                    .map_err(rumps_types::Error::from),
+                    .map_err(Error::from),
                 Err(e) => {
                     let _ = t.rollback().await;
                     Err(e)
@@ -1198,7 +1337,6 @@ impl TransactionBuilder {
             timeout,
             retry_count: self.retry_count,
             writes: Arc::new(RwLock::new(BTreeMap::new())),
-            deleted_subtrees: Arc::new(RwLock::new(HashSet::new())),
             snapshot,
             start_time: Instant::now(),
             owner: true,
@@ -1253,9 +1391,8 @@ pub struct Transaction {
     timeout: Option<Instant>,
     retry_count: u32,
 
-    // Write Buffering (BTreeMap for sorted iteration in `collect`)
-    writes: Arc<RwLock<BTreeMap<(Name, Key), WriteOp>>>,
-    deleted_subtrees: Arc<RwLock<HashSet<(Name, Key)>>>,
+    // Write Buffering, per name
+    writes: Arc<RwLock<BTreeMap<Name, Writes>>>,
 
     // Snapshot Data
     snapshot: Arc<Snapshot>,
@@ -1281,7 +1418,6 @@ impl Clone for Transaction {
             timeout: self.timeout,
             retry_count: self.retry_count,
             writes: Arc::clone(&self.writes),
-            deleted_subtrees: Arc::clone(&self.deleted_subtrees),
             snapshot: Arc::clone(&self.snapshot),
             start_time: self.start_time,
             owner: false,
@@ -1330,54 +1466,36 @@ impl Transaction {
     ///
     /// # Transaction Semantics
     ///
-    /// - Buffered writes always take precedence (sets after kills are visible)
-    /// - Keys under killed subtrees return `None` only if not in write buffer
+    /// - A buffered write at `key` answers the read: a `Set` or `KillSet`
+    ///   with its value, a `Delete` or `KillSubtree` with `None`
+    /// - Otherwise the snapshot entry is hidden when a kill of `key` or of
+    ///   one of its prefixes is buffered
     pub async fn get(&self, name: &Name, key: &Key) -> Result<Option<Value>> {
-        let lookup_key = (name.clone(), key.clone());
+        let buffered = self.writes.read().await.get(name).and_then(|w| {
+            w.ops
+                .get(key)
+                .map(WriteOp::value)
+                .or_else(|| w.covering(key).map(|_| None))
+        });
 
-        // Check write buffer first; buffered writes always take precedence
-        let writes = self.writes.read().await;
-        match writes.get(&lookup_key) {
-            Some(WriteOp::Set(data)) => data
-                .value
-                .clone()
-                .map(Some)
-                .ok_or_else(|| {
-                    StorageError::InvalidConfiguration(
-                        "Buffered set has no value".into(),
-                    )
-                })
-                .map_err(Into::into),
-            Some(WriteOp::Delete | WriteOp::KillSubtree) => Ok(None),
-            None => {
-                drop(writes);
-                // Check if key is under a killed subtree
-                let deleted = self.deleted_subtrees.read().await;
-                let is_killed = deleted
-                    .iter()
-                    .any(|(n, del)| n == name && key.starts_with(del));
-
-                if is_killed {
-                    Ok(None)
-                } else {
-                    drop(deleted);
-                    self.db.get(name, key).await
-                }
-            }
+        match buffered {
+            Some(v) => Ok(v),
+            None => self.db.get(name, key).await,
         }
     }
 
     /// Sets a value in the transaction's write buffer.
     ///
-    /// The change is not visible to other transactions until commit.
+    /// A set of a key killed in this transaction keeps the kill, so the
+    /// descendants it removed stay removed. The change is not visible to
+    /// other transactions until commit.
     pub async fn set(&self, name: &Name, key: &Key, val: Value) -> Result<()> {
-        // Buffer the write
-        let mut writes = self.writes.write().await;
-        writes.insert(
-            (name.clone(), key.clone()),
-            WriteOp::Set(NodeData::with_value(val)),
-        );
-
+        self.writes
+            .write()
+            .await
+            .entry(name.clone())
+            .or_default()
+            .set(key, val);
         Ok(())
     }
 
@@ -1409,90 +1527,47 @@ impl Transaction {
         pairs: &[(Key, Value)],
     ) -> Result<()> {
         let mut writes = self.writes.write().await;
-        pairs.iter().for_each(|(k, v)| {
-            writes.insert(
-                (name.clone(), k.clone()),
-                WriteOp::Set(NodeData::with_value(v.clone())),
-            );
-        });
+        let w = writes.entry(name.clone()).or_default();
+        pairs.iter().for_each(|(k, v)| w.set(k, v.clone()));
         Ok(())
     }
 
     /// Kills a key and all its descendants in the transaction's write buffer.
     ///
+    /// Every write this kill supersedes, buffered at `key` or beneath it, is
+    /// removed first, so the buffer only ever holds writes that were made
+    /// after the kills covering them.
+    ///
     /// The deletion is not visible to other transactions until commit.
     pub async fn kill(&self, name: &Name, key: &Key) -> Result<()> {
-        // Buffer the kill
-        let mut writes = self.writes.write().await;
-        writes.insert((name.clone(), key.clone()), WriteOp::KillSubtree);
-
-        // Track in deleted subtrees
-        let mut deleted = self.deleted_subtrees.write().await;
-        deleted.insert((name.clone(), key.clone()));
-
+        self.writes
+            .write()
+            .await
+            .entry(name.clone())
+            .or_default()
+            .kill(key);
         Ok(())
     }
 
     /// Checks the data status of a node within this transaction's context.
     ///
-    /// Combines buffered writes with the database snapshot to determine
-    /// if a node has a value and/or descendants.
-    ///
-    /// # Semantics
-    ///
-    /// - Buffered `Set` operations always contribute (sets after kills visible)
-    /// - Buffered `Kill`/`Delete` operations mask snapshot data
-    /// - Killed subtrees only affect snapshot reads, not buffered writes
-    /// - Final status combines buffered state with snapshot state
+    /// The status is read from the first two entries with a value at or
+    /// beneath `key` in the merged view of `collect`, so it agrees with
+    /// every other read: a buffered kill hides the snapshot entries under
+    /// it, a buffered `Delete` hides only the snapshot value at its own key,
+    /// and a buffered `Set` or `KillSet` contributes its key.
     pub async fn data(&self, name: &Name, key: &Key) -> Result<DataStatus> {
-        let writes = self.writes.read().await;
-        let deleted = self.deleted_subtrees.read().await;
-        let lookup_key = (name.clone(), key.clone());
+        let found: Vec<Key> = self
+            .merged(name, Scan::forward(key.clone()..), None)
+            .await
+            .try_take_while(|(k, _)| future::ready(Ok(k.starts_with(key))))
+            .try_filter_map(|(k, v)| future::ready(Ok(v.map(|_| k))))
+            .take(2)
+            .try_collect()
+            .await?;
 
-        // Check buffered state for this exact key
-        let buffered_has_val = matches!(
-            writes.get(&lookup_key),
-            Some(WriteOp::Set(d)) if d.value.is_some()
-        );
-
-        let explicitly_deleted = matches!(
-            writes.get(&lookup_key),
-            Some(WriteOp::Delete | WriteOp::KillSubtree)
-        );
-
-        // Check for buffered descendants: Sets that are strict descendants.
-        // Buffered Sets are always visible, even under killed subtrees.
-        let has_buffered_desc = writes.iter().any(|((n, k), op)| {
-            n == name
-                && k.starts_with(key)
-                && k.len() > key.len()
-                && matches!(op, WriteOp::Set(_))
-        });
-
-        // A key is "killed" if it (or an ancestor) was killed in this txn.
-        // Killed subtrees only mask snapshot data, not buffered writes.
-        let is_killed = deleted
-            .iter()
-            .any(|(n, del)| n == name && key.starts_with(del));
-
-        // Determine snapshot contribution (masked by kills and explicit deletes)
-        let (snap_has_val, snap_has_desc) = if explicitly_deleted || is_killed {
-            (false, false)
-        } else {
-            drop(writes);
-            drop(deleted);
-            let db_status = self.db.data(name, key).await?;
-            (
-                matches!(db_status, DataStatus::HasValue | DataStatus::Both),
-                matches!(
-                    db_status,
-                    DataStatus::HasDescendants | DataStatus::Both
-                ),
-            )
-        };
-
-        let has_val = buffered_has_val || snap_has_val;
-        let has_desc = has_buffered_desc || snap_has_desc;
+        let has_val = found.first().is_some_and(|k| k == key);
+        let has_desc = found.iter().any(|k| k != key);
 
         Ok(match (has_val, has_desc) {
             (true, true) => DataStatus::Both,
@@ -1507,14 +1582,20 @@ impl Transaction {
     /// Unlike `$ORDER` which returns the next subscript at a specific level,
     /// `$QUERY` returns the complete path to the next node with a value.
     ///
-    /// Merges snapshot iteration with buffered writes; buffered sets may
-    /// insert new keys, buffered kills may remove keys.
+    /// This is the first entry with a value after `after` in the merged
+    /// view of `collect`.
     pub async fn query(
         &self,
         name: &Name,
         after: Option<&Key>,
     ) -> Result<Option<Key>> {
-        self.query_impl(name, after).await
+        let start =
+            after.map_or(Bound::Unbounded, |a| Bound::Excluded(a.clone()));
+        self.merged(name, Scan::forward((start, Bound::Unbounded)), None)
+            .await
+            .try_filter_map(|(k, v)| future::ready(Ok(v.map(|_| k))))
+            .try_next()
+            .await
     }
 
     /// Returns the next subscript at a specific level (MUMPS `$ORDER`).
@@ -1522,27 +1603,51 @@ impl Transaction {
     /// Unlike `$QUERY` which returns the full key path, `$ORDER` returns just
     /// the next subscript value at the level defined by `prefix`.
     ///
-    /// Merges snapshot iteration with buffered writes; buffered sets may
-    /// insert new subscripts, buffered kills may remove them.
+    /// This is the subscript of the first entry with a value under `prefix`
+    /// in the merged view of `collect`, after `prefix + [after]` and all of
+    /// its descendants.
     pub async fn order(
         &self,
         name: &Name,
         prefix: &Key,
         after: Option<&Subscript>,
     ) -> Result<Option<Subscript>> {
-        self.order_impl(name, prefix, after).await
+        let (scan, past) = match after {
+            None => (
+                Scan::forward((
+                    Bound::Excluded(prefix.clone()),
+                    Bound::Unbounded,
+                )),
+                None,
+            ),
+            Some(s) => {
+                let mut k = prefix.clone();
+                k.push(s.clone());
+                (Scan::forward(..), Some(k))
+            }
+        };
+
+        Ok(self
+            .merged(name, scan, past)
+            .await
+            .try_take_while(|(k, _)| future::ready(Ok(k.starts_with(prefix))))
+            .try_filter_map(|(k, v)| future::ready(Ok(v.map(|_| k))))
+            .try_next()
+            .await?
+            .and_then(|k| k.get(prefix.len()).cloned()))
     }
 
     /// Creates a stream of `(Key, Option<Value>)` entries within this
     /// transaction's context.
     ///
-    /// The stream reflects buffered writes combined with the snapshot.
-    /// Buffered sets may add entries, buffered kills may remove them.
+    /// The stream merges the writes buffered for `name` with the snapshot.
+    /// A buffered write at a key replaces the snapshot entry there, and a
+    /// buffered kill hides the snapshot entries under its key without
+    /// reading them: the snapshot is reopened after the killed subtree.
     ///
-    /// This implementation uses O(1) additional memory by:
-    /// - Holding an owned lock guard (not collecting the write buffer)
-    /// - Using key-based range iteration (O(log n) per access)
-    /// - Checking buffered membership via BTreeMap lookup
+    /// While any write is buffered for `name`, the stream holds a read
+    /// guard of the write buffer until it is dropped, so buffering a write
+    /// in the same transaction blocks until then.
     pub async fn collect<'a>(
         &'a self,
         name: &'a Name,
@@ -1552,58 +1657,7 @@ impl Transaction {
         + Send
         + 'a,
     > {
-        let scan = scan.into();
-
-        let writes_guard = Arc::clone(&self.writes).read_owned().await;
-
-        let deleted = self.deleted_subtrees.read().await;
-        let deleted_list: Vec<Key> = deleted
-            .iter()
-            .filter_map(|(n, k)| if n == name { Some(k.clone()) } else { None })
-            .collect();
-        drop(deleted);
-
-        let dir = scan.dir();
-        let bounds = scan.bounds().clone();
-
-        // Excludes killed keys from the snapshot; buffered writes are NOT
-        // filtered here (handled in `MergeState`).
-        let snapshot_stream = self
-            .db
-            .collect(name, scan)
-            .await?
-            .try_filter(move |(k, _)| {
-                let skip = deleted_list.iter().any(|del| k.starts_with(del));
-                future::ready(!skip)
-            })
-            .map(|r| {
-                r.map_err(|e| {
-                    let rumps_types::Error::Storage(se) = e;
-                    se
-                })
-            });
-
-        let state = MergeState {
-            writes_guard,
-            name: name.clone(),
-            last_buffered_key: None,
-            next_buffered: None,
-            bounds,
-            dir,
-            snapshot: SnapshotState {
-                stream: snapshot_stream.boxed(),
-                next: None,
-                error: None,
-                done: false,
-            },
-        };
-
-        let merged = stream::unfold(state, |mut state| async move {
-            state.next().await.map(|item| (item, state))
-        })
-        .map(|r| r.map_err(Into::into));
-
-        Ok(merged)
+        Ok(self.merged(name, scan.into(), None).await)
     }
 }
 
@@ -1644,7 +1698,10 @@ impl Transaction {
         // Build write set for conflict detection
         let write_set: HashSet<(Name, Key)> = {
             let writes = self.writes.read().await;
-            writes.keys().cloned().collect()
+            writes
+                .iter()
+                .flat_map(|(n, w)| w.ops.keys().map(|k| (n.clone(), k.clone())))
+                .collect()
         };
 
         // Atomically validate and record (brief serialization point).
@@ -1666,15 +1723,12 @@ impl Transaction {
         //
         // Drain the write buffer to take ownership without cloning. This is safe
         // because commit is terminal; the buffer is never accessed after commit.
-        let by_name: BTreeMap<Name, Vec<(Key, WriteOp)>> = {
+        let by_name: BTreeMap<Name, BTreeMap<Key, WriteOp>> = {
             let mut writes = self.writes.write().await;
-            let mut map: BTreeMap<Name, Vec<(Key, WriteOp)>> = BTreeMap::new();
-            std::mem::take(&mut *writes).into_iter().for_each(
-                |((name, key), op)| {
-                    map.entry(name).or_default().push((key, op));
-                },
-            );
-            map
+            mem::take(&mut *writes)
+                .into_iter()
+                .map(|(n, w)| (n, w.ops))
+                .collect()
         };
 
         let db = self.db.clone();
@@ -1705,6 +1759,14 @@ impl Transaction {
                                     }
                                     WriteOp::KillSubtree | WriteOp::Delete => {
                                         db.kill_with_txn(&name, &key, txn_id, start_ts).await
+                                    }
+                                    // The kill first, then the value it
+                                    // leaves at its own key
+                                    WriteOp::KillSet(val) => {
+                                        db.kill_with_txn(&name, &key, txn_id, start_ts)
+                                            .await?;
+                                        db.set_with_txn(&name, &key, val, txn_id, start_ts)
+                                            .await
                                     }
                                 }
                             }
@@ -1786,10 +1848,6 @@ impl Transaction {
             let mut writes = self.writes.write().await;
             writes.clear();
         }
-        {
-            let mut deleted = self.deleted_subtrees.write().await;
-            deleted.clear();
-        }
 
         // Unregister transaction from manager
         self.db.txn_manager.abort(self.id).await?;
@@ -1856,153 +1914,47 @@ impl Transaction {
         Err(StorageError::InvalidConfiguration(msg.into()))
     }
 
-    /// Internal implementation of `query()`.
-    async fn query_impl(
-        &self,
-        name: &Name,
-        after: Option<&Key>,
-    ) -> Result<Option<Key>> {
-        let mut cur = after.cloned();
-        let mut out = None;
-        let mut again = Some(());
-        while again.take().is_some() {
-            let after = cur.as_ref();
-            let snapshot_candidate = self.db.query(name, after).await?;
-
-            let writes = self.writes.read().await;
-            let deleted = self.deleted_subtrees.read().await;
-
-            let buffered_candidate = writes
-                .keys()
-                .filter(|(n, _)| n == name)
-                .map(|(_, k)| k)
-                .filter(|k| match after {
-                    Some(a) => *k > a,
-                    None => true,
-                })
-                .filter(|k| {
-                    let not_explicitly_deleted = !matches!(
-                        writes.get(&(name.clone(), (*k).clone())),
-                        Some(WriteOp::Delete | WriteOp::KillSubtree)
-                    );
-                    let not_in_deleted_subtree =
-                        !deleted.iter().any(|(del_name, del_key)| {
-                            del_name == name && k.starts_with(del_key)
-                        });
-                    not_explicitly_deleted && not_in_deleted_subtree
-                })
-                .min()
-                .cloned();
-
-            let next = match (
-                snapshot_candidate.as_ref(),
-                buffered_candidate.as_ref(),
-            ) {
-                (Some(snap), Some(buf)) => Some(snap.min(buf).clone()),
-                (Some(snap), None) => Some(snap.clone()),
-                (None, Some(buf)) => Some(buf.clone()),
-                (None, None) => None,
-            };
-
-            match next {
-                None => out = None,
-                Some(k) => {
-                    let is_deleted =
-                        matches!(
-                            writes.get(&(name.clone(), k.clone())),
-                            Some(WriteOp::Delete | WriteOp::KillSubtree)
-                        ) || deleted.iter().any(|(del_name, del_key)| {
-                            del_name == name && k.starts_with(del_key)
-                        });
-
-                    if is_deleted {
-                        cur = Some(k);
-                        again = Some(());
-                    } else {
-                        out = Some(k);
-                    }
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Internal implementation of `order()`.
+    /// Merges the writes buffered for `name` with the snapshot over `scan`;
+    /// every transaction read is built on it.
     ///
-    /// Merges snapshot subscripts with buffered writes at the specified level.
-    async fn order_impl(
-        &self,
-        name: &Name,
-        prefix: &Key,
-        after: Option<&Subscript>,
-    ) -> Result<Option<Subscript>> {
-        let mut cur = after.cloned();
-        let mut out = None;
-        let mut again = Some(());
-        while again.take().is_some() {
-            let after = cur.as_ref();
-            let snapshot_sub = self.db.order(name, prefix, after).await?;
+    /// A forward scan with `past` set starts after `past` and all of its
+    /// descendants instead of at its start bound.
+    async fn merged<'a>(
+        &'a self,
+        name: &'a Name,
+        scan: Scan,
+        past: Option<Key>,
+    ) -> BoxStream<'a, Result<(Key, Option<Value>)>> {
+        let guard = Arc::clone(&self.writes).read_owned().await;
+        let writes = OwnedRwLockReadGuard::try_map(guard, |w| w.get(name)).ok();
+        let dir = scan.dir();
+        let bounds = scan.bounds().clone();
+        let snapshot = SnapshotState::open(
+            &self.db,
+            name,
+            dir,
+            bounds.clone(),
+            past.clone(),
+        )
+        .await;
 
-            let writes = self.writes.read().await;
-            let deleted = self.deleted_subtrees.read().await;
+        let mut state = MergeState {
+            db: &self.db,
+            name,
+            writes,
+            bounds,
+            dir,
+            past,
+            last: None,
+            buffered: None,
+            snapshot,
+        };
+        state.advance_buffered();
 
-            let buffered_sub = writes
-                .keys()
-                .filter(|(n, _)| n == name)
-                .map(|(_, k)| k)
-                .filter(|k| k.starts_with(prefix) && k.len() > prefix.len())
-                .filter_map(|k| k.get(prefix.len()))
-                .filter(|sub| match after {
-                    Some(a) => *sub > a,
-                    None => true,
-                })
-                .filter(|sub| {
-                    let mut full_key = prefix.clone();
-                    full_key.push((*sub).clone());
-                    let not_explicitly_deleted = !matches!(
-                        writes.get(&(name.clone(), full_key.clone())),
-                        Some(WriteOp::Delete | WriteOp::KillSubtree)
-                    );
-                    let not_in_deleted_subtree =
-                        !deleted.iter().any(|(del_name, del_key)| {
-                            del_name == name && full_key.starts_with(del_key)
-                        });
-                    not_explicitly_deleted && not_in_deleted_subtree
-                })
-                .min()
-                .cloned();
-
-            let next = match (snapshot_sub.as_ref(), buffered_sub.as_ref()) {
-                (Some(snap), Some(buf)) => Some(snap.min(buf).clone()),
-                (Some(snap), None) => Some(snap.clone()),
-                (None, Some(buf)) => Some(buf.clone()),
-                (None, None) => None,
-            };
-
-            match next {
-                None => out = None,
-                Some(sub) => {
-                    let mut check_key = prefix.clone();
-                    check_key.push(sub.clone());
-
-                    let is_deleted =
-                        matches!(
-                            writes.get(&(name.clone(), check_key.clone())),
-                            Some(WriteOp::Delete | WriteOp::KillSubtree)
-                        ) || deleted.iter().any(|(del_name, del_key)| {
-                            del_name == name && check_key.starts_with(del_key)
-                        });
-
-                    if is_deleted {
-                        cur = Some(sub);
-                        again = Some(());
-                    } else {
-                        out = Some(sub);
-                    }
-                }
-            }
-        }
-        Ok(out)
+        stream::unfold(state, |mut s| async move {
+            s.next().await.map(|item| (item, s))
+        })
+        .boxed()
     }
 }
 
@@ -2925,6 +2877,834 @@ mod tests {
             let expect: Vec<Key> =
                 [8, 7, 6, 4, 3].iter().map(|&i| key![i]).collect();
             assert_eq!(keys, expect);
+        }
+    }
+
+    /// Tests for kill ordering within the write buffer: a kill removes the
+    /// writes it supersedes, and reads hide the snapshot entries it covers.
+    mod kill_ordering {
+        use std::future;
+
+        use futures::TryStreamExt;
+        use rumps_types::{
+            DataStatus, Key, Name, Scan, Subscript, Value, global, key, value,
+        };
+
+        use crate::transaction::WriteOp;
+        use crate::{Database, Transaction};
+
+        /// A database holding `^A{1,"y"}`, `^A{1,2,9}` and `^A{3,"z"}`.
+        async fn seeded() -> Database {
+            let db = Database::in_memory().unwrap();
+            let name = global!("A");
+            db.transaction(|txn| async move {
+                txn.set(&name, &key![1, "y"], value!(2)).await?;
+                txn.set(&name, &key![1, 2, 9], value!(9)).await?;
+                txn.set(&name, &key![3, "z"], value!(3)).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            db
+        }
+
+        /// Every entry of `name` with a value that `txn` sees over `scan`.
+        async fn txn_entries(
+            txn: &Transaction,
+            name: &Name,
+            scan: Scan,
+        ) -> Vec<(Key, Value)> {
+            txn.collect(name, scan)
+                .await
+                .unwrap()
+                .try_filter_map(|(k, v)| {
+                    future::ready(Ok(v.map(|val| (k, val))))
+                })
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        }
+
+        /// Every committed entry of `name` with a value.
+        async fn db_entries(db: &Database, name: &Name) -> Vec<(Key, Value)> {
+            db.collect(name, Scan::forward(..))
+                .await
+                .unwrap()
+                .try_filter_map(|(k, v)| {
+                    future::ready(Ok(v.map(|val| (k, val))))
+                })
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        }
+
+        /// Every buffered key of `txn`, by name.
+        async fn buffered(txn: &Transaction) -> Vec<(Name, Key)> {
+            txn.writes
+                .read()
+                .await
+                .iter()
+                .flat_map(|(n, w)| w.ops.keys().map(|k| (n.clone(), k.clone())))
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn set_then_kill() {
+            let db = seeded().await;
+            let name = global!("A");
+            let txn = db.txn().await.unwrap();
+
+            txn.set(&name, &key![1, "x"], value!(1)).await.unwrap();
+            txn.kill(&name, &key![1]).await.unwrap();
+
+            assert_eq!(txn.get(&name, &key![1, "x"]).await.unwrap(), None);
+            assert_eq!(txn.get(&name, &key![1, "y"]).await.unwrap(), None);
+            assert_eq!(txn.get(&name, &key![1, 2, 9]).await.unwrap(), None);
+            assert_eq!(
+                txn.data(&name, &key![1]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(
+                txn.query(&name, None).await.unwrap(),
+                Some(key![3, "z"])
+            );
+            assert_eq!(
+                txn.order(&name, &key![], None).await.unwrap(),
+                Some(Subscript::from(3))
+            );
+            assert_eq!(txn.order(&name, &key![1], None).await.unwrap(), None);
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::forward(..)).await,
+                vec![(key![3, "z"], value!(3))]
+            );
+
+            txn.commit().await.unwrap();
+
+            assert_eq!(db.get(&name, &key![1, "x"]).await.unwrap(), None);
+            assert_eq!(db.get(&name, &key![1, "y"]).await.unwrap(), None);
+            assert_eq!(db.get(&name, &key![1, 2, 9]).await.unwrap(), None);
+            assert_eq!(
+                db.data(&name, &key![1]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(
+                db.query(&name, None).await.unwrap(),
+                Some(key![3, "z"])
+            );
+            assert_eq!(
+                db_entries(&db, &name).await,
+                vec![(key![3, "z"], value!(3))]
+            );
+        }
+
+        #[tokio::test]
+        async fn kill_then_set() {
+            let db = seeded().await;
+            let name = global!("A");
+            let txn = db.txn().await.unwrap();
+
+            txn.kill(&name, &key![1]).await.unwrap();
+            txn.set(&name, &key![1, "x"], value!(1)).await.unwrap();
+
+            assert_eq!(
+                txn.get(&name, &key![1, "x"]).await.unwrap(),
+                Some(value!(1))
+            );
+            assert_eq!(txn.get(&name, &key![1, "y"]).await.unwrap(), None);
+            assert_eq!(txn.get(&name, &key![1, 2, 9]).await.unwrap(), None);
+            assert_eq!(
+                txn.data(&name, &key![1]).await.unwrap(),
+                DataStatus::HasDescendants
+            );
+            assert_eq!(
+                txn.query(&name, None).await.unwrap(),
+                Some(key![1, "x"])
+            );
+            assert_eq!(
+                txn.query(&name, Some(&key![1, "x"])).await.unwrap(),
+                Some(key![3, "z"])
+            );
+            assert_eq!(
+                txn.order(&name, &key![1], None).await.unwrap(),
+                Some(Subscript::from("x"))
+            );
+            assert_eq!(
+                txn.order(&name, &key![1], Some(&Subscript::from("x")))
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::forward(..)).await,
+                vec![(key![1, "x"], value!(1)), (key![3, "z"], value!(3))]
+            );
+
+            txn.commit().await.unwrap();
+
+            assert_eq!(
+                db.get(&name, &key![1, "x"]).await.unwrap(),
+                Some(value!(1))
+            );
+            assert_eq!(db.get(&name, &key![1, "y"]).await.unwrap(), None);
+            assert_eq!(db.get(&name, &key![1, 2, 9]).await.unwrap(), None);
+            assert_eq!(
+                db.query(&name, None).await.unwrap(),
+                Some(key![1, "x"])
+            );
+            assert_eq!(
+                db_entries(&db, &name).await,
+                vec![(key![1, "x"], value!(1)), (key![3, "z"], value!(3))]
+            );
+        }
+
+        #[tokio::test]
+        async fn nested_kills() {
+            let db = seeded().await;
+            let name = global!("A");
+            let txn = db.txn().await.unwrap();
+
+            txn.kill(&name, &key![1, 2]).await.unwrap();
+            txn.set(&name, &key![1, 2, 3], value!(1)).await.unwrap();
+            txn.kill(&name, &key![1]).await.unwrap();
+
+            assert_eq!(txn.get(&name, &key![1, 2, 3]).await.unwrap(), None);
+            assert_eq!(txn.get(&name, &key![1, 2, 9]).await.unwrap(), None);
+            assert_eq!(txn.get(&name, &key![1, "y"]).await.unwrap(), None);
+            assert_eq!(
+                txn.data(&name, &key![1]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(
+                txn.data(&name, &key![1, 2]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(
+                txn.query(&name, None).await.unwrap(),
+                Some(key![3, "z"])
+            );
+            assert_eq!(
+                txn.order(&name, &key![], None).await.unwrap(),
+                Some(Subscript::from(3))
+            );
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::forward(..)).await,
+                vec![(key![3, "z"], value!(3))]
+            );
+
+            txn.commit().await.unwrap();
+
+            assert_eq!(db.get(&name, &key![1, 2, 3]).await.unwrap(), None);
+            assert_eq!(
+                db.data(&name, &key![1]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(
+                db.query(&name, None).await.unwrap(),
+                Some(key![3, "z"])
+            );
+            assert_eq!(
+                db_entries(&db, &name).await,
+                vec![(key![3, "z"], value!(3))]
+            );
+        }
+
+        #[tokio::test]
+        async fn kill_then_set_then_kill() {
+            let db = seeded().await;
+            let name = global!("A");
+            let txn = db.txn().await.unwrap();
+
+            txn.kill(&name, &key![1]).await.unwrap();
+            txn.set(&name, &key![1, "x"], value!(1)).await.unwrap();
+            txn.kill(&name, &key![1, "x"]).await.unwrap();
+
+            assert_eq!(txn.get(&name, &key![1, "x"]).await.unwrap(), None);
+            assert_eq!(txn.get(&name, &key![1, "y"]).await.unwrap(), None);
+            assert_eq!(
+                txn.data(&name, &key![1]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(
+                txn.query(&name, None).await.unwrap(),
+                Some(key![3, "z"])
+            );
+            assert_eq!(txn.order(&name, &key![1], None).await.unwrap(), None);
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::forward(..)).await,
+                vec![(key![3, "z"], value!(3))]
+            );
+
+            txn.commit().await.unwrap();
+
+            assert_eq!(db.get(&name, &key![1, "x"]).await.unwrap(), None);
+            assert_eq!(
+                db.data(&name, &key![1]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(
+                db_entries(&db, &name).await,
+                vec![(key![3, "z"], value!(3))]
+            );
+        }
+
+        /// A kill removes the buffered writes at and beneath its key, and
+        /// leaves every other buffered write, including those of other
+        /// globals, in place.
+        #[tokio::test]
+        async fn kill_removes_only_its_own_range() {
+            let db = Database::in_memory().unwrap();
+            let a = global!("A");
+            let b = global!("B");
+            let txn = db.txn().await.unwrap();
+
+            txn.set(&a, &key![1, "x"], value!(1)).await.unwrap();
+            txn.set(&a, &key![1, 2, 3], value!(2)).await.unwrap();
+            txn.set(&a, &key![2, "keep"], value!(3)).await.unwrap();
+            txn.set(&b, &key![1, "x"], value!(4)).await.unwrap();
+
+            txn.kill(&a, &key![1, 2]).await.unwrap();
+            txn.kill(&a, &key![1]).await.unwrap();
+
+            assert_eq!(
+                buffered(&txn).await,
+                vec![
+                    (a.clone(), key![1]),
+                    (a.clone(), key![2, "keep"]),
+                    (b.clone(), key![1, "x"]),
+                ]
+            );
+        }
+
+        /// Killing a whole global removes its buffered writes and hides its
+        /// whole snapshot, and leaves other globals alone; a write made
+        /// after the kill is visible.
+        #[tokio::test]
+        async fn killing_a_whole_global() {
+            let db = seeded().await;
+            let a = global!("A");
+            let b = global!("B");
+            let txn = db.txn().await.unwrap();
+
+            txn.set(&a, &key![1], value!(1)).await.unwrap();
+            txn.set(&a, &key![2, "x"], value!(2)).await.unwrap();
+            txn.set(&b, &key![1], value!(3)).await.unwrap();
+
+            txn.kill(&a, &key![]).await.unwrap();
+
+            assert_eq!(
+                buffered(&txn).await,
+                vec![(a.clone(), key![]), (b.clone(), key![1])]
+            );
+
+            txn.set(&a, &key![5], value!(5)).await.unwrap();
+
+            assert_eq!(txn.get(&a, &key![1, "y"]).await.unwrap(), None);
+            assert_eq!(
+                txn.data(&a, &key![1]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(txn.query(&a, None).await.unwrap(), Some(key![5]));
+            assert_eq!(
+                txn.order(&a, &key![], None).await.unwrap(),
+                Some(Subscript::from(5))
+            );
+            assert_eq!(
+                txn_entries(&txn, &a, Scan::forward(..)).await,
+                vec![(key![5], value!(5))]
+            );
+            assert_eq!(
+                txn_entries(&txn, &a, Scan::reverse(..)).await,
+                vec![(key![5], value!(5))]
+            );
+            assert_eq!(
+                txn_entries(&txn, &b, Scan::forward(..)).await,
+                vec![(key![1], value!(3))]
+            );
+
+            txn.commit().await.unwrap();
+
+            assert_eq!(db_entries(&db, &a).await, vec![(key![5], value!(5))]);
+        }
+
+        /// A kill of a key hides the snapshot entry at that key as well as
+        /// the entries beneath it.
+        #[tokio::test]
+        async fn kill_hides_its_own_key() {
+            let db = Database::in_memory().unwrap();
+            let name = global!("A");
+            let n = name.clone();
+            db.transaction(|txn| async move {
+                txn.set(&n, &key![1], value!(1)).await?;
+                txn.set(&n, &key![1, "y"], value!(2)).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            let txn = db.txn().await.unwrap();
+            txn.kill(&name, &key![1]).await.unwrap();
+
+            assert_eq!(txn.get(&name, &key![1]).await.unwrap(), None);
+            assert_eq!(txn.get(&name, &key![1, "y"]).await.unwrap(), None);
+            assert_eq!(
+                txn.data(&name, &key![1]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(txn.query(&name, None).await.unwrap(), None);
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::forward(..)).await,
+                vec![]
+            );
+        }
+
+        /// A buffered `Delete` hides the snapshot value at its own key and
+        /// nothing beneath it. Nothing constructs one until `delete` is
+        /// exposed, so this buffers it directly.
+        #[tokio::test]
+        async fn delete_hides_only_its_own_key() {
+            let db = Database::in_memory().unwrap();
+            let name = global!("A");
+            let n = name.clone();
+            db.transaction(|txn| async move {
+                txn.set(&n, &key![1], value!(1)).await?;
+                txn.set(&n, &key![1, "y"], value!(2)).await?;
+                txn.set(&n, &key![3, "z"], value!(3)).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            let txn = db.txn().await.unwrap();
+            buffer_delete(&txn, &name, key![1]).await;
+
+            assert_eq!(txn.get(&name, &key![1]).await.unwrap(), None);
+            assert_eq!(
+                txn.get(&name, &key![1, "y"]).await.unwrap(),
+                Some(value!(2))
+            );
+            assert_eq!(
+                txn.data(&name, &key![1]).await.unwrap(),
+                DataStatus::HasDescendants
+            );
+            assert_eq!(
+                txn.query(&name, None).await.unwrap(),
+                Some(key![1, "y"])
+            );
+            assert_eq!(
+                txn.order(&name, &key![], None).await.unwrap(),
+                Some(Subscript::from(1))
+            );
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::forward(..)).await,
+                vec![(key![1, "y"], value!(2)), (key![3, "z"], value!(3))]
+            );
+        }
+
+        /// Buffers a `Delete` directly, since nothing constructs one until
+        /// `delete` is exposed.
+        async fn buffer_delete(txn: &Transaction, name: &Name, key: Key) {
+            txn.writes
+                .write()
+                .await
+                .entry(name.clone())
+                .or_default()
+                .ops
+                .insert(key, WriteOp::Delete);
+        }
+
+        /// A kill of a key's only descendant leaves the key with no data,
+        /// so `data` and `order` agree with `query` and `collect`.
+        #[tokio::test]
+        async fn kill_of_the_only_descendant() {
+            let db = Database::in_memory().unwrap();
+            let name = global!("A");
+            let n = name.clone();
+            db.transaction(|txn| async move {
+                txn.set(&n, &key![1, "y"], value!(1)).await?;
+                txn.set(&n, &key![2], value!(2)).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            let txn = db.txn().await.unwrap();
+            txn.kill(&name, &key![1, "y"]).await.unwrap();
+
+            assert_eq!(
+                txn.data(&name, &key![1]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(
+                txn.order(&name, &key![], None).await.unwrap(),
+                Some(Subscript::from(2))
+            );
+            assert_eq!(txn.query(&name, None).await.unwrap(), Some(key![2]));
+
+            txn.commit().await.unwrap();
+
+            assert_eq!(
+                db.data(&name, &key![1]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(
+                db.order(&name, &key![], None).await.unwrap(),
+                Some(Subscript::from(2))
+            );
+        }
+
+        /// A delete of a key's only descendant leaves the key with no data.
+        #[tokio::test]
+        async fn delete_of_the_only_descendant() {
+            let db = Database::in_memory().unwrap();
+            let name = global!("A");
+            let n = name.clone();
+            db.transaction(|txn| async move {
+                txn.set(&n, &key![1, "y"], value!(1)).await?;
+                txn.set(&n, &key![2], value!(2)).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            let txn = db.txn().await.unwrap();
+            buffer_delete(&txn, &name, key![1, "y"]).await;
+
+            assert_eq!(
+                txn.data(&name, &key![1]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(
+                txn.order(&name, &key![], None).await.unwrap(),
+                Some(Subscript::from(2))
+            );
+            assert_eq!(txn.query(&name, None).await.unwrap(), Some(key![2]));
+        }
+
+        /// A set of a killed key keeps the kill: the key takes the value
+        /// and its old descendants stay removed, inside the transaction
+        /// and after commit.
+        #[tokio::test]
+        async fn kill_then_set_of_the_same_key() {
+            let db = seeded().await;
+            let name = global!("A");
+            let txn = db.txn().await.unwrap();
+
+            txn.kill(&name, &key![1]).await.unwrap();
+            txn.set(&name, &key![1], value!(5)).await.unwrap();
+
+            assert!(matches!(
+                txn.writes
+                    .read()
+                    .await
+                    .get(&name)
+                    .and_then(|w| w.ops.get(&key![1])),
+                Some(WriteOp::KillSet(_))
+            ));
+            assert_eq!(
+                txn.get(&name, &key![1]).await.unwrap(),
+                Some(value!(5))
+            );
+            assert_eq!(txn.get(&name, &key![1, "y"]).await.unwrap(), None);
+            assert_eq!(txn.get(&name, &key![1, 2, 9]).await.unwrap(), None);
+            assert_eq!(
+                txn.data(&name, &key![1]).await.unwrap(),
+                DataStatus::HasValue
+            );
+            assert_eq!(txn.query(&name, None).await.unwrap(), Some(key![1]));
+            assert_eq!(
+                txn.query(&name, Some(&key![1])).await.unwrap(),
+                Some(key![3, "z"])
+            );
+            assert_eq!(txn.order(&name, &key![1], None).await.unwrap(), None);
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::forward(..)).await,
+                vec![(key![1], value!(5)), (key![3, "z"], value!(3))]
+            );
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::reverse(..)).await,
+                vec![(key![3, "z"], value!(3)), (key![1], value!(5))]
+            );
+
+            txn.commit().await.unwrap();
+
+            assert_eq!(db.get(&name, &key![1]).await.unwrap(), Some(value!(5)));
+            assert_eq!(db.get(&name, &key![1, "y"]).await.unwrap(), None);
+            assert_eq!(
+                db_entries(&db, &name).await,
+                vec![(key![1], value!(5)), (key![3, "z"], value!(3))]
+            );
+        }
+
+        /// Kill, set of the same key, then a set beneath it: the commit
+        /// applies the kill, then both sets.
+        #[tokio::test]
+        async fn kill_then_set_of_the_same_key_then_set_beneath() {
+            let db = seeded().await;
+            let name = global!("A");
+            let txn = db.txn().await.unwrap();
+
+            txn.kill(&name, &key![1]).await.unwrap();
+            txn.set(&name, &key![1], value!(5)).await.unwrap();
+            txn.set(&name, &key![1, "x"], value!(1)).await.unwrap();
+
+            let expect = vec![
+                (key![1], value!(5)),
+                (key![1, "x"], value!(1)),
+                (key![3, "z"], value!(3)),
+            ];
+            assert_eq!(txn.get(&name, &key![1, "y"]).await.unwrap(), None);
+            assert_eq!(
+                txn.data(&name, &key![1]).await.unwrap(),
+                DataStatus::Both
+            );
+            assert_eq!(
+                txn.order(&name, &key![1], None).await.unwrap(),
+                Some(Subscript::from("x"))
+            );
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::forward(..)).await,
+                expect
+            );
+
+            txn.commit().await.unwrap();
+
+            assert_eq!(db.get(&name, &key![1, "y"]).await.unwrap(), None);
+            assert_eq!(db_entries(&db, &name).await, expect);
+        }
+
+        /// Kill, set and kill again of the same key leaves nothing under
+        /// it.
+        #[tokio::test]
+        async fn kill_set_kill_of_the_same_key() {
+            let db = seeded().await;
+            let name = global!("A");
+            let txn = db.txn().await.unwrap();
+
+            txn.kill(&name, &key![1]).await.unwrap();
+            txn.set(&name, &key![1], value!(5)).await.unwrap();
+            txn.kill(&name, &key![1]).await.unwrap();
+
+            assert_eq!(txn.get(&name, &key![1]).await.unwrap(), None);
+            assert_eq!(
+                txn.data(&name, &key![1]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::forward(..)).await,
+                vec![(key![3, "z"], value!(3))]
+            );
+
+            txn.commit().await.unwrap();
+
+            assert_eq!(
+                db_entries(&db, &name).await,
+                vec![(key![3, "z"], value!(3))]
+            );
+        }
+
+        /// A kill under another buffered kill is buffered, but only the
+        /// outer kill is indexed; a set of the inner key keeps its kill.
+        #[tokio::test]
+        async fn kill_under_a_kill() {
+            let db = seeded().await;
+            let name = global!("A");
+            let txn = db.txn().await.unwrap();
+
+            txn.kill(&name, &key![1]).await.unwrap();
+            txn.kill(&name, &key![1, 2]).await.unwrap();
+
+            {
+                let writes = txn.writes.read().await;
+                let w = writes.get(&name).unwrap();
+                assert_eq!(
+                    w.ops.keys().cloned().collect::<Vec<_>>(),
+                    vec![key![1], key![1, 2]]
+                );
+                assert_eq!(
+                    w.kills.iter().cloned().collect::<Vec<_>>(),
+                    vec![key![1]]
+                );
+            }
+
+            txn.set(&name, &key![1, 2], value!(7)).await.unwrap();
+
+            assert_eq!(
+                txn.get(&name, &key![1, 2]).await.unwrap(),
+                Some(value!(7))
+            );
+            assert_eq!(txn.get(&name, &key![1, 2, 9]).await.unwrap(), None);
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::forward(..)).await,
+                vec![(key![1, 2], value!(7)), (key![3, "z"], value!(3))]
+            );
+
+            txn.commit().await.unwrap();
+
+            assert_eq!(
+                db_entries(&db, &name).await,
+                vec![(key![1, 2], value!(7)), (key![3, "z"], value!(3))]
+            );
+        }
+
+        /// A reverse `collect` hides the entries under a kill and keeps the
+        /// writes made after it.
+        #[tokio::test]
+        async fn reverse_collect() {
+            let db = seeded().await;
+            let name = global!("A");
+            let txn = db.txn().await.unwrap();
+
+            txn.kill(&name, &key![1]).await.unwrap();
+            txn.set(&name, &key![1, "x"], value!(1)).await.unwrap();
+
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::reverse(..)).await,
+                vec![(key![3, "z"], value!(3)), (key![1, "x"], value!(1))]
+            );
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::reverse(..=key![1, "z"])).await,
+                vec![(key![1, "x"], value!(1))]
+            );
+        }
+
+        /// A kill outside the scan bounds still hides the entries inside
+        /// them, in both directions.
+        #[tokio::test]
+        async fn bounded_collect_inside_a_kill() {
+            let db = seeded().await;
+            let name = global!("A");
+            let txn = db.txn().await.unwrap();
+
+            txn.kill(&name, &key![1]).await.unwrap();
+            txn.set(&name, &key![1, "x"], value!(1)).await.unwrap();
+
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::forward(key![1, "a"]..)).await,
+                vec![(key![1, "x"], value!(1)), (key![3, "z"], value!(3))]
+            );
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::forward(key![1, 3]..)).await,
+                vec![(key![1, "x"], value!(1)), (key![3, "z"], value!(3))]
+            );
+            assert_eq!(
+                txn_entries(
+                    &txn,
+                    &name,
+                    Scan::reverse(key![1, "a"]..=key![1, "z"])
+                )
+                .await,
+                vec![(key![1, "x"], value!(1))]
+            );
+        }
+
+        /// A kill of a key whose last subscript has no successor removes
+        /// only its own subtree, from the buffer and from every read, and
+        /// not the siblings that `prefix_upper_bound` would cover.
+        #[tokio::test]
+        async fn kill_of_a_key_ending_at_a_ceiling() {
+            let db = Database::in_memory().unwrap();
+            let name = global!("A");
+            let n = name.clone();
+            db.transaction(|txn| async move {
+                txn.set(&n, &key![1, true], value!(1)).await?;
+                txn.set(&n, &key![1, true, "a"], value!(2)).await?;
+                txn.set(&n, &key![1, 5], value!(3)).await?;
+                txn.set(&n, &key![1, "s"], value!(4)).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            let txn = db.txn().await.unwrap();
+            txn.set(&name, &key![1, true, "b"], value!(5))
+                .await
+                .unwrap();
+            txn.set(&name, &key![1, 7], value!(6)).await.unwrap();
+            txn.kill(&name, &key![1, true]).await.unwrap();
+
+            assert_eq!(
+                buffered(&txn).await,
+                vec![(name.clone(), key![1, true]), (name.clone(), key![1, 7])]
+            );
+
+            let expect = vec![
+                (key![1, 5], value!(3)),
+                (key![1, 7], value!(6)),
+                (key![1, "s"], value!(4)),
+            ];
+            assert_eq!(
+                txn.get(&name, &key![1, true, "a"]).await.unwrap(),
+                None
+            );
+            assert_eq!(
+                txn.get(&name, &key![1, 5]).await.unwrap(),
+                Some(value!(3))
+            );
+            assert_eq!(
+                txn.data(&name, &key![1, true]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(
+                txn.order(&name, &key![1], None).await.unwrap(),
+                Some(Subscript::from(5))
+            );
+            assert_eq!(txn.query(&name, None).await.unwrap(), Some(key![1, 5]));
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::forward(..)).await,
+                expect
+            );
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::reverse(..)).await,
+                expect.iter().rev().cloned().collect::<Vec<_>>()
+            );
+
+            txn.commit().await.unwrap();
+
+            assert_eq!(db_entries(&db, &name).await, expect);
+        }
+
+        /// `order` steps over a whole subtree of the previous subscript,
+        /// and over subscripts whose every entry is killed.
+        #[tokio::test]
+        async fn order_skips_killed_subscripts() {
+            let db = Database::in_memory().unwrap();
+            let name = global!("A");
+            let n = name.clone();
+            db.transaction(|txn| async move {
+                txn.set(&n, &key![1, "a"], value!(1)).await?;
+                txn.set(&n, &key![1, "b"], value!(1)).await?;
+                txn.set(&n, &key![2, "a"], value!(2)).await?;
+                txn.set(&n, &key![3], value!(3)).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            let txn = db.txn().await.unwrap();
+            txn.kill(&name, &key![2, "a"]).await.unwrap();
+
+            assert_eq!(
+                txn.order(&name, &key![], None).await.unwrap(),
+                Some(Subscript::from(1))
+            );
+            assert_eq!(
+                txn.order(&name, &key![], Some(&Subscript::from(1)))
+                    .await
+                    .unwrap(),
+                Some(Subscript::from(3))
+            );
+            assert_eq!(
+                txn.order(&name, &key![], Some(&Subscript::from(3)))
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                txn.order(&name, &key![1], Some(&Subscript::from("a")))
+                    .await
+                    .unwrap(),
+                Some(Subscript::from("b"))
+            );
         }
     }
 }

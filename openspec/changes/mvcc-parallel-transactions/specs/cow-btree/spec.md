@@ -4,7 +4,7 @@
 
 The B-tree SHALL store an entry for a key if and only if the key has a value. An entry SHALL consist of a key and a `Value`. `NodeData`, its `has_descendants` flag and its encoding tag `NodeDataTag` SHALL be removed, `Node::values` SHALL hold `Arc<Value>`, and a node's page encoding SHALL store each value without a tag byte.
 
-`Set(k, v)` SHALL insert the entry at `k` or replace its value, and SHALL NOT look up, create, modify or remove any other entry. `Kill(k)` SHALL remove the entries whose keys lie in `[k, k.prefix_upper_bound())`, and SHALL NOT look up, modify or remove any entry outside that range.
+`Set(k, v)` SHALL insert the entry at `k` or replace its value, and SHALL NOT look up, create, modify or remove any other entry. `Kill(k)` SHALL remove the entry at `k` and every entry whose key starts with `k`, and SHALL NOT look up, modify or remove any other entry. It SHALL NOT bound that range by `k.prefix_upper_bound()`, which also covers siblings of `k` when the last subscript of `k` has no successor.
 
 `data(k)` SHALL report a value when the entry at `k` exists, and descendants when the smallest stored key greater than `k` has `k` as a proper prefix; both SHALL be read from the same version. `get`, `data`, `order` and `query` SHALL return the same results as before this change for the same logical contents. `Database::collect`, `Database::collect_prefix` and `Transaction::collect` SHALL yield only keys that have a value, and their item type SHALL be `(Key, Value)` instead of `(Key, Option<Value>)`. A scan that reaches no key with a value SHALL yield an empty stream.
 
@@ -33,7 +33,12 @@ The B-tree SHALL store an entry for a key if and only if the key has a value. An
 #### Scenario: A kill touches nothing outside its range
 
 - **WHEN** `^A` holds `{1,2,3}` and `{1,4}`, and `^A{1,2}` is killed
-- **THEN** `{1,4}` is still stored, no entry outside `[{1,2}, {1,2}.prefix_upper_bound())` was looked up or written, and `data ^A{1}` returns `HasDescendants`
+- **THEN** `{1,4}` is still stored, no entry other than `{1,2}` and the entries under it was looked up or written, and `data ^A{1}` returns `HasDescendants`
+
+#### Scenario: A kill of a key whose last subscript has no successor
+
+- **WHEN** `^A` holds `{1,true}`, `{1,true,"a"}`, `{1,5}`, `{1,"s"}` and `{1,{"k":1}}`, and `^A{1,true}` and then `^A{1,{"k":1}}` are killed
+- **THEN** `^A` holds exactly `{1,5}` and `{1,"s"}`
 
 #### Scenario: Killing the last descendant
 
