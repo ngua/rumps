@@ -2,7 +2,7 @@
 
 ### Requirement: A kill removes the buffered writes it supersedes
 
-`Transaction::kill` SHALL remove every buffered write for the killed key and its descendants before buffering the kill. Writes buffered after the kill SHALL be kept. Reads within the transaction SHALL treat a snapshot entry as absent when its key, or any prefix of its key, has a buffered kill. A buffered write SHALL be visible only if no kill of the same key or one of its prefixes was buffered after it.
+`Transaction::kill` SHALL remove every buffered write for the killed key and its descendants before buffering the kill. Writes buffered after the kill SHALL be kept. A `set` of a key with a buffered kill SHALL keep the kill and buffer its value with it, as `WriteOp::KillSet`, and SHALL NOT make the snapshot entries beneath that key visible again. Reads within the transaction SHALL treat a snapshot entry as absent when its key, or any prefix of its key, has a buffered kill. A buffered write SHALL be visible only if no kill of the same key or one of its prefixes was buffered after it. A commit SHALL apply a kill and a value buffered together at one key as the kill followed by the set.
 
 #### Scenario: Set then kill
 
@@ -13,6 +13,16 @@
 
 - **WHEN** a transaction kills `^A{1}` and then sets `^A{1,"x"} = 1`
 - **THEN** `^A{1,"x"}` is `1` inside the transaction and after commit, and every other key under `^A{1}` is absent
+
+#### Scenario: Kill then set of the same key
+
+- **WHEN** `^A` holds `{1,"y"}`, and a transaction kills `^A{1}` and then sets `^A{1} = 5`
+- **THEN** `^A{1}` is `5` and `^A{1,"y"}` is absent, inside the transaction and after commit
+
+#### Scenario: Kill then set of the same key, then a set beneath it
+
+- **WHEN** `^A` holds `{1,"y"}`, and a transaction kills `^A{1}`, sets `^A{1} = 5`, and then sets `^A{1,"x"} = 1`
+- **THEN** `^A{1}` is `5`, `^A{1,"x"}` is `1` and `^A{1,"y"}` is absent, inside the transaction and after commit
 
 #### Scenario: Nested kills
 

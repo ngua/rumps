@@ -36,7 +36,7 @@
 
 ### Requirement: A buffered delete hides only its own key
 
-`Transaction::delete` SHALL replace any operation buffered at its key with `WriteOp::Delete`. Reads within the transaction SHALL treat the snapshot entry at that key as absent, and SHALL NOT hide entries beneath it. A later `set` of the key SHALL replace the buffered delete, and a later `kill` of the key or of a prefix SHALL remove it like any other buffered write.
+`Transaction::delete` SHALL replace a `Set` or `Delete` buffered at its key with `WriteOp::Delete`, and SHALL replace a `KillSubtree` or `KillSet` buffered at its key with `WriteOp::KillSubtree`, since the kill already removed the value. Reads within the transaction SHALL treat the snapshot entry at that key as absent, and SHALL NOT hide entries beneath it. A later `set` of the key SHALL replace the buffered delete, and a later `kill` of the key or of a prefix SHALL remove it like any other buffered write.
 
 #### Scenario: Set then delete
 
@@ -62,6 +62,16 @@
 
 - **WHEN** a transaction kills `^X{1}` and then deletes `^X{1,2}`
 - **THEN** no key under `^X{1}` exists after commit, and the commit succeeds
+
+#### Scenario: Delete of a killed key
+
+- **WHEN** `^X` holds `{1,2}`, and a transaction kills `^X{1}` and then deletes `^X{1}`
+- **THEN** no key under `^X{1}` exists inside the transaction or after commit
+
+#### Scenario: Delete after kill then set of the same key
+
+- **WHEN** `^X` holds `{1,2}`, and a transaction kills `^X{1}`, sets `^X{1} = "a"`, and then deletes `^X{1}`
+- **THEN** no key under `^X{1}` exists inside the transaction or after commit
 
 ### Requirement: A delete conflicts like a set
 

@@ -10,7 +10,7 @@ A commit today (`Transaction::commit`, `transaction.rs`) validates its write set
 - **Unbounded memory**: `NodeCache` is a `DashMap` that never evicts. Every node created or loaded stays resident until the tree deletes it, and `max_memory_bytes` is stored in the metadata page and passed to `BTreeBuilder` but never enforced. One full `collect` over a large global loads all of it for good, so a database cannot be larger than RAM.
 - **Nodes that cannot be written**: a node is exactly one page, and `encode_node` fails with "node too large for page" when its encoding does not fit. Nothing limits key or value size on write, so a few large values in one node make it unwritable.
 - **Stored prefix entries**: the tree stores an entry not only for every key that has a value, but also for every proper prefix of such a key, so that `data` can read a stored `has_descendants` flag. Setting `^A{1,2,3}` calls `BTree::set_internal`, which first calls `ensure_ancestors`: for `{1}` and then `{1,2}`, it looks the prefix up and either inserts a value-less entry with `has_descendants = true` (`NodeData::with_descendants`) or sets the flag on the existing entry through `update_descendants_flag`. Every kill that removes something ends in `update_ancestors_after_kill`, which looks up every proper prefix of the killed key again, scans for remaining descendants with `has_any_descendants`, and then sets the flag, clears it, or deletes the entry. The flags are derived state that every write path must keep consistent, and the kill path already recomputes them by scanning. Under copy on write, each of these extra lookups and writes would also copy a path.
-- **Write buffer bug**: `kill` leaves buffered descendant writes in place, so `set ^A{1,"x"}` followed by `kill ^A{1}` keeps `^A{1,"x"}`, both inside the transaction and after commit.
+- **Write buffer bug**: `kill` leaves buffered descendant writes in place, so `set ^A{1,"x"}` followed by `kill ^A{1}` keeps `^A{1,"x"}`, both inside the transaction and after commit. A `set` of the killed key itself replaces the buffered kill, so `kill ^A{1}` followed by `set ^A{1}` keeps `^A{1,"y"}` after commit.
 - **No point delete**: there is no way to remove a key's value while keeping its descendants. `WriteOp::Delete` exists in the write buffer, but nothing constructs it, and every path that matches on it treats it as a kill.
 
 `collect` is the iteration primitive and already runs on `Cursor`. Long-lived `collect` streams are normal: the server forwards them as NDJSON at the client's pace.
@@ -74,7 +74,7 @@ Owned nodes live in the `ApplyCtx`, not in the node cache, while the apply runs;
 
 `BTree::apply(root: Option<NodeId>, ops: &[(Key, Op)], ctx: &mut ApplyCtx) -> Result<Option<NodeId>>` applies one commit's operations for one name in key order and returns the new root, or `None` when the tree became empty. `Op` is `Set(Value)`, `Kill` or `Delete` (Decision 21). None can fail because of what it carries, so every error `apply` returns is an engine failure, which Decision 12 relies on; `increment` is evaluated before the apply, not inside it (Decision 13). A `Set` writes only the entry at its own key, a `Delete` removes only the entry at its own key, and a `Kill` removes only the entries under its own key; none looks up or writes any other key (Decision 20), so there is no per-batch bookkeeping of prefixes.
 
-Key order is correct because the write buffer holds at most one operation per key and a kill has already removed every buffered write it supersedes (Decision 7): `kill ^A{1}` sorts before `set ^A{1,"x"}`, and that set is in the buffer only if it came after the kill.
+Key order is correct because the write buffer holds at most one operation per key and a kill has already removed every buffered write it supersedes (Decision 7): `kill ^A{1}` sorts before `set ^A{1,"x"}`, and that set is in the buffer only if it came after the kill. A `KillSet` at `k` (Decision 7) is passed to `apply` as `Kill` at `k` followed by `Set` at `k`, so `ops` may hold two operations at one key, the kill first; both sort before every write beneath `k`, which the buffer holds only if it came after the kill.
 
 ### 3. Retirement, not deletion
 
@@ -133,7 +133,11 @@ This needs no epochs, no watermark scan and no diff walk; the commit already kno
 
 `Transaction::kill(name, key)` removes the buffered entries in `[key, key.prefix_upper_bound())` for that name, then inserts `KillSubtree` at `key`. A key's descendants form one contiguous range of the `BTreeMap<(Name, Key), WriteOp>`, so this is a range removal. A later `set` under the killed key is simply buffered after it. Reads in the transaction hide snapshot entries under a buffered kill of any prefix, and buffered writes are no longer visible unconditionally. `WriteOp::Delete` is kept for `delete` (Decision 21): a buffered delete hides only the snapshot entry at its own key, never entries beneath it, and a kill removes it like any other buffered write in its range.
 
+**A write at the killed key itself.** A `set` of `k` after `kill k` cannot simply replace the buffered `KillSubtree`, since that would make the snapshot entries beneath `k` visible again and keep them after commit. `WriteOp::KillSet(Value)` records both facts: the subtree at `k` was killed, and `k` was then given a value. `set` buffers `KillSet` in place of a `KillSubtree` or `KillSet` at its key, and `Set` otherwise; `increment` goes through `set`. A `delete` of `k` buffers `KillSubtree` in place of a `KillSubtree` or `KillSet`, since the kill already removed the value, and `Delete` otherwise (Decision 21). `kill` is unchanged, and removes a `KillSet` in its range like any other buffered write. These rules cover every sequence of operations at one key, so the buffer still holds at most one operation per key (Decision 2). Reads treat a `KillSet` as a `Set` at its own key and as a kill for every key beneath it.
+
 **Why**: this fixes the ordering bug without recording an order. Nothing downstream needs to reason about kill versus descendant order within one commit.
+
+**Alternatives**: a second ordered map of kills, merged ahead of the sets at equal keys (every read and the commit merge two maps); a `kill` flag on `WriteOp::Set` (the same information as `KillSet`, but a match on `Set(_)` silently ignores it).
 
 ### 8. Conflict detection with kill-aware marks
 
@@ -145,7 +149,7 @@ First committer wins, as today, but kills now conflict with writes beneath them.
 | `delete k` | `Point(k)`; `Kill(p)` for each proper prefix `p` | `Point(k)`; `Desc(p)` for each proper prefix `p` |
 | `kill k` | `Point(k)`; `Desc(k)`; `Kill(p)` for each proper prefix `p` | `Point(k)`; `Kill(k)`; `Desc(p)` for each proper prefix `p` |
 
-A check fails when the mark was recorded with a timestamp above the transaction's `start_timestamp`. Writes never check `Desc`, so two writes under the same parent never conflict; a kill conflicts with any concurrent write or kill beneath or above it. Marks are deduplicated per commit, so `1000` writes under `^A{123}` record one `Desc` mark per ancestor, and a write costs `O(depth)` hash operations.
+A `KillSet` (Decision 7) checks and records the marks of a `kill` of its key, which include every mark a `set` of that key checks and records. A check fails when the mark was recorded with a timestamp above the transaction's `start_timestamp`. Writes never check `Desc`, so two writes under the same parent never conflict; a kill conflicts with any concurrent write or kill beneath or above it. Marks are deduplicated per commit, so `1000` writes under `^A{123}` record one `Desc` mark per ancestor, and a write costs `O(depth)` hash operations.
 
 **Why change the default**: when a kill and a concurrent write beneath it both commit, one silently clobbers data the other never saw: either the kill deletes a write it did not see, or the write resurrects part of a subtree the kill removed. Under snapshot isolation a kill writes every key in its range, so this is a write-write conflict. Hierarchical marks detect it with point lookups only, with no key ranges on the commit path.
 
@@ -209,6 +213,7 @@ An error caused by the caller's input never poisons. After the sequencer, the on
 
 - `WalRecord::Set` drops `old`; recovery never used it, and capturing it costs a descent per write
 - `WalRecord::KillEntry` becomes `Kill { txn_id, name, key }`, replayed through `BTree::apply`
+- A buffered `KillSet` (Decision 7) is logged as a `Kill` record followed by a `Set` record for its key, adjacent in the commit's batch, so replay applies them in the order `apply` does
 - `WalRecord::Delete { txn_id, name, key }` logs a `delete`, replayed through `BTree::apply` as `Op::Delete` (Decision 21)
 - `WalWriter::append_batch(Vec<WalRecord>) -> Result<WalSequence>` sends one command per commit and returns the sequence of its last record; a commit's records are contiguous in the log
 
@@ -350,7 +355,7 @@ The NDJSON line keeps its shape, `{"key": [...], "value": ...}`; `"value"` is si
 
 **API.** `Transaction::delete(name, key) -> Result<()>` buffers a delete. `Database::delete(name, key) -> Result<()>` deletes a local as an implicit commit (Decision 13), and fails with `GlobalRequiresTransaction` for a global, like `set` and `kill`. The server adds `global.delete`, which requires `txn`, and `local.delete`, through a `delete` method on its `Context` trait; the client adds `Txn::delete` and `Locals::delete`, so a local is deleted with `client.locals().delete(name, key)`.
 
-**Write buffer.** `Transaction::delete` replaces whatever is buffered at its key, so the buffer still holds at most one operation per key (Decision 2). A buffered delete hides only the snapshot entry at its own key, never entries beneath it. A later `set` of the key replaces the delete, and a later `kill` of the key or of a prefix removes it like any other buffered write (Decision 7). A delete buffered after a kill of a prefix sorts after that kill, so it is applied after it and finds nothing to remove.
+**Write buffer.** `Transaction::delete` replaces a buffered `Set` or `Delete` at its key with `Delete`, and a buffered `KillSubtree` or `KillSet` with `KillSubtree`, since the kill already removed the value (Decision 7); either way the buffer still holds at most one operation per key (Decision 2). A buffered delete hides only the snapshot entry at its own key, never entries beneath it. A later `set` of the key replaces the delete, and a later `kill` of the key or of a prefix removes it like any other buffered write (Decision 7). A delete buffered after a kill of a prefix sorts after that kill, so it is applied after it and finds nothing to remove.
 
 **Conflicts.** A delete writes one key, so it checks and records the same marks as a `set` (Decision 8). It conflicts with a concurrent `set` or `delete` of the same key and with a concurrent `kill` of the key or a prefix, but not with writes beneath it.
 

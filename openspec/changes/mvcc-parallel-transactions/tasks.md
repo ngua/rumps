@@ -1,15 +1,17 @@
 ## 1. Write buffer kill ordering
 
-- [ ] 1.1 In `Transaction::kill`, remove the buffered entries for `name` in `[key, key.prefix_upper_bound())` before inserting `WriteOp::KillSubtree` at `key`
-- [ ] 1.2 In `Transaction::get`, `data`, `order`, `query` and `collect` (`MergeState`), hide snapshot entries under a buffered kill of any prefix, and stop treating buffered writes as unconditionally visible; make a buffered `WriteOp::Delete` hide only the snapshot entry at its own key, never entries beneath it (today every read treats it like `KillSubtree`); drop the "sets after kills" doc comments
-- [ ] 1.3 Test set then kill, kill then set, nested kills, and kill then set then kill, each read inside the transaction (including `collect`) and after commit; update any test that asserts the old behavior
+- [x] 1.1 In `Transaction::kill`, remove the buffered entries for `name` in `[key, key.prefix_upper_bound())` before inserting `WriteOp::KillSubtree` at `key`
+- [x] 1.2 In `Transaction::get`, `data`, `order`, `query` and `collect` (`MergeState`), hide snapshot entries under a buffered kill of any prefix, and stop treating buffered writes as unconditionally visible; make a buffered `WriteOp::Delete` hide only the snapshot entry at its own key, never entries beneath it (today every read treats it like `KillSubtree`); drop the "sets after kills" doc comments
+- [x] 1.3 Test set then kill, kill then set, nested kills, and kill then set then kill, each read inside the transaction (including `collect`) and after commit; update any test that asserts the old behavior
+- [ ] 1.4 Add `WriteOp::KillSet(Value)` (design Decision 7): `set` and `set_many` buffer it in place of a `KillSubtree` or `KillSet` at the key, and `Set` otherwise; reads treat it as a `Set` at its own key and as a kill of every key beneath it; `commit` applies it as `kill_with_txn` followed by `set_with_txn` at its key
+- [ ] 1.5 Test the "Kill then set of the same key" scenarios in the `commit-pipeline` spec, and kill, set, then kill again of the same key; each read inside the transaction (including `collect`) and after commit
 
 ## 2. Redo-only, batched WAL
 
 - [ ] 2.1 Remove `old` from `WalRecord::Set` and `WalOp::Set` (`wal/recovery.rs`), replace `new: NodeData` with `value: Value` in both, and remove the `get_internal` descent in `set_with_txn` that captured `old`
 - [ ] 2.2 Replace `WalRecord::KillEntry` with `WalRecord::Kill { txn_id, name, key }`; replay it in recovery through `kill_at`; remove the `collect_at` subtree walk from `kill_with_txn`
 - [ ] 2.3 Add `WalCommand::AppendBatch` and `WalWriter::append_batch(Vec<WalRecord>) -> Result<WalSequence>`, returning the sequence of the last record and writing the batch contiguously
-- [ ] 2.4 Make `Transaction::commit` build all of its records plus `TxnCommit` up front and append them with one `append_batch`; the per-key `wal_append` calls go away
+- [ ] 2.4 Make `Transaction::commit` build all of its records plus `TxnCommit` up front and append them with one `append_batch`, logging a `KillSet` as a `Kill` record followed by a `Set` record for its key; the per-key `wal_append` calls go away
 - [ ] 2.5 Test: a kill of a `10^5`-entry subtree writes one record and reads no entries; record round trips; recovery replays `Kill`
 
 ## 3. Store only keys that have a value
@@ -33,7 +35,7 @@ This group deletes the prefix entries and every function that maintains them, be
 - [ ] 4.5 Free owned nodes discarded within the same apply immediately; retire unowned ones
 - [ ] 4.6 Remove `NodeCache::modify` and `NodeCache::try_modify`
 - [ ] 4.7 Add `BTree::apply(root: Option<NodeId>, ops: &[(Key, Op)], ctx: &mut ApplyCtx) -> Result<Option<NodeId>>` with `Op::{Set, Kill}`, neither of which can fail because of what it carries; each `Set` writes only its own entry and each `Kill` removes only its own range, so `apply` keeps no state across operations other than the `ApplyCtx`
-- [ ] 4.8 Reimplement `set_at` and `kill_at` as single-operation applies; switch `Transaction::commit` and recovery to one `apply` per name
+- [ ] 4.8 Reimplement `set_at` and `kill_at` as single-operation applies; switch `Transaction::commit` and recovery to one `apply` per name, with `commit` passing a `KillSet` as `Op::Kill` followed by `Op::Set` at its key
 - [ ] 4.9 Until group 5 lands, keep retired garbage instead of freeing it (readers still use the live root)
 - [ ] 4.10 Test: the root an apply started from still reads its old contents; a commit of `1000` keys into one leaf copies that leaf and each ancestor once (count allocations); untouched subtrees keep their `NodeId`s; mutating an unowned node errors; no owned node is in the cache until its apply finishes; every existing B-tree test passes
 
@@ -53,7 +55,7 @@ This group deletes the prefix entries and every function that maintains them, be
 ## 6. Commit pipeline
 
 - [ ] 6.1 Add the sequencer (`tokio::sync::Mutex`) holding the commit timestamp counter, the mark map (`u64` to `TransactionTimestamp`), the per-commit mark history and the baton slots; reuse `TransactionTimestamp` for commit timestamps
-- [ ] 6.2 Compute `Point`, `Desc` and `Kill` marks per commit, deduplicated, before entering the sequencer; inside it, validate them by lookup (skipped under `Overwrite`), record them by insert, and prune records at or below the oldest pinned timestamp; no hashing or WAL record construction under the lock
+- [ ] 6.2 Compute `Point`, `Desc` and `Kill` marks per commit, deduplicated, with a `KillSet` producing the marks of a kill of its key, before entering the sequencer; inside it, validate them by lookup (skipped under `Overwrite`), record them by insert, and prune records at or below the oldest pinned timestamp; no hashing or WAL record construction under the lock
 - [ ] 6.3 Remove `committed_writes`, `validate_no_conflicts`, `record_commit`, `validate_and_record` and `cleanup_old_commits`
 - [ ] 6.4 Send the commit's WAL batch from inside the sequencer so log order equals timestamp order
 - [ ] 6.5 Add per-name batons: swap in a `oneshot` per name under the sequencer; after it, await the previous baton for the latest root, apply, then send the new root on, or the error
@@ -99,7 +101,7 @@ This group adds `delete` on the final `apply`, WAL and sequencer (design Decisio
 
 - [ ] 9.1 Generalize `remove_prefix_range` to remove the entries in a key range, with `Kill(k)` passing `[k, k.prefix_upper_bound())`; add `Op::Delete` to `BTree::apply`, removing `[k, k]` through the same boundary walk, merges and rebalancing, including when the entry is in an internal node
 - [ ] 9.2 Add `WalRecord::Delete { txn_id, name, key }` and replay it in recovery through `apply` as `Op::Delete`; in the commit path, map `WriteOp::Delete` to that record and to `Op::Delete`, replacing the arms that treated it as a kill
-- [ ] 9.3 Add `Transaction::delete(name, key) -> Result<()>`, which replaces whatever is buffered at the key with `WriteOp::Delete`; give a buffered delete the same check and record marks as a `set` of its key
+- [ ] 9.3 Add `Transaction::delete(name, key) -> Result<()>`, which replaces a buffered `Set` or `Delete` at the key with `WriteOp::Delete`, and a buffered `KillSubtree` or `KillSet` with `WriteOp::KillSubtree`; give a buffered delete the same check and record marks as a `set` of its key
 - [ ] 9.4 Add `Database::delete(name, key) -> Result<()>`: an implicit commit for a local, `StorageError::GlobalRequiresTransaction` for a global; an in-memory database over its limit accepts deletes, as it does kills
 - [ ] 9.5 `rumps-server`: add `delete` to the `Context` trait in `handler.rs` (`Transaction::delete` for transactions, `Database::delete` for locals, and `Error::TxnRequired` for `Database` outside a transaction, as `kill` does); add the `global.delete` op, which requires `txn`, and `local.delete` to `rpc.rs`; add `Txn::delete` and `Locals::delete` to `client.rs`
 - [ ] 9.6 Test: every scenario in the `delete` spec; over random sets, deletes and kills, `get`, `data`, `order`, `query` and `collect` agree with the `BTreeMap` model of task `3.7`; a delete under copy on write leaves the root it started from unchanged; a delete of an entry in an internal node rebalances like a kill; recovery replays `Delete`; the `rpc-protocol`, `transaction-management` and `client` scenarios for `delete`
