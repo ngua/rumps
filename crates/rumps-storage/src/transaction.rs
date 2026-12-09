@@ -3706,5 +3706,90 @@ mod tests {
                 Some(Subscript::from("b"))
             );
         }
+
+        /// Reads under a kill of a large subtree read at most the first
+        /// killed entry each scan reaches, counted by the cursors'
+        /// `entries_read`.
+        #[cfg(feature = "debug")]
+        #[tokio::test]
+        async fn reads_skip_a_large_killed_subtree() {
+            let db = Database::in_memory().unwrap();
+            let name = global!("A");
+            let n = name.clone();
+            let pairs: Vec<(Key, Value)> =
+                (0..100_000_i64).map(|i| (key![1, i], value!(i))).collect();
+            db.transaction(|txn| async move {
+                txn.set(&n, &key![0], value!(0)).await?;
+                txn.set_many(&n, &pairs).await?;
+                txn.set(&n, &key![2], value!(2)).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            let txn = db.txn().await.unwrap();
+
+            // Without a kill, a scan reads every entry
+            let mut last = db.debug().await.btree.entries_read;
+            let mut spent = async || {
+                let now = db.debug().await.btree.entries_read;
+                let d = now - last;
+                last = now;
+                d
+            };
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::forward(..)).await.len(),
+                100_002
+            );
+            assert!(spent().await >= 100_002);
+
+            txn.kill(&name, &key![1]).await.unwrap();
+            assert_eq!(spent().await, 0);
+
+            assert_eq!(
+                txn.data(&name, &key![1]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert!(spent().await <= 3);
+
+            assert_eq!(
+                txn.data(&name, &key![1, 500]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert!(spent().await <= 3);
+
+            assert_eq!(
+                txn.query(&name, Some(&key![0])).await.unwrap(),
+                Some(key![2])
+            );
+            assert!(spent().await <= 3);
+
+            assert_eq!(
+                txn.order(&name, &key![], Some(&Subscript::from(0)))
+                    .await
+                    .unwrap(),
+                Some(Subscript::from(2))
+            );
+            assert!(spent().await <= 3);
+
+            assert_eq!(txn.order(&name, &key![1], None).await.unwrap(), None);
+            assert!(spent().await <= 3);
+
+            let both = vec![(key![0], value!(0)), (key![2], value!(2))];
+            assert_eq!(txn_entries(&txn, &name, Scan::forward(..)).await, both);
+            assert!(spent().await <= 4);
+
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::reverse(..)).await,
+                both.iter().rev().cloned().collect::<Vec<_>>()
+            );
+            assert!(spent().await <= 4);
+
+            assert_eq!(
+                txn_entries(&txn, &name, Scan::forward(key![1, 500]..)).await,
+                vec![(key![2], value!(2))]
+            );
+            assert!(spent().await <= 3);
+        }
     }
 }

@@ -6,7 +6,7 @@
 - [x] 1.4 Add `WriteOp::KillSet(Value)` (design Decision 7): `set` and `set_many` buffer it in place of a `KillSubtree` or `KillSet` at the key, and `Set` otherwise; reads treat it as a `Set` at its own key and as a kill of every key beneath it; `commit` applies it as `kill_with_txn` followed by `set_with_txn` at its key
 - [x] 1.5 Test the "Kill then set of the same key" scenarios in the `commit-pipeline` spec, and kill, set, then kill again of the same key; each read inside the transaction (including `collect`) and after commit
 - [x] 1.6 Make transaction reads skip killed subtrees (design Decision 7): add `Seek::{Edge, At, Past}` for `Cursor::seek` and `Cursor::seek_back`, `BTree::collect_past_at` and `Database::collect_past`; buffer writes per name with an index of the outermost kills; build `data`, `order`, `query` and `collect` on one merge that reopens the snapshot after a killed subtree; reimplement `BTree::order_internal` as one `Seek::Past` and seek the reverse `collect_prefix` with `Seek::Past`, deleting `order_skip_same`, `find_successor_with_prefix` and `find_first_with_prefix`
-- [ ] 1.7 Test the "Transaction reads do not read killed entries" requirement of the `commit-pipeline` spec by counting the entries the snapshot cursors yield, through a counter that is compiled only for tests or under the `debug` feature so the read path pays nothing for it
+- [x] 1.7 Test the "Transaction reads do not read killed entries" requirement of the `commit-pipeline` spec by counting the entries the snapshot cursors yield, through a counter that is compiled only for tests or under the `debug` feature so the read path pays nothing for it
 
 ## 2. Redo-only, batched WAL
 

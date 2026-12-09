@@ -1,7 +1,7 @@
-use std::mem;
 use std::ops::{Bound, ControlFlow};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{future, mem};
 
 use dashmap::DashMap;
 use futures::stream::FuturesUnordered;
@@ -120,6 +120,9 @@ pub struct BTreeStats {
     pub splits: u64,
     /// Number of merges performed.
     pub merges: u64,
+    /// Number of entries cursors have yielded, by `Cursor::advance` and
+    /// `Cursor::advance_back`; every scan reads its entries through them.
+    pub entries_read: u64,
 }
 
 /// Node ID allocation strategy; either in-memory (incrementing) or
@@ -710,48 +713,70 @@ impl BTree {
     }
 
     /// Deletes a subtree rooted at `node_id`, deallocating all nodes.
+    ///
+    /// Each step frees one level of the subtree and yields the number of
+    /// nodes it freed, carrying the next level as the stream's state, so
+    /// the walk keeps no frontier of its own.
     async fn delete_subtree(&self, node_id: NodeId) -> Result<usize> {
-        let mut cur = vec![node_id];
-        let mut n = 0;
+        futures::stream::try_unfold(
+            vec![node_id],
+            |batch: Vec<NodeId>| async move {
+                if batch.is_empty() {
+                    Ok(None)
+                } else {
+                    let loads: FuturesUnordered<_> = batch
+                        .iter()
+                        .map(
+                            |&id| async move { (id, self.load_node(id).await) },
+                        )
+                        .collect();
+                    let loaded: Vec<_> = loads.collect().await;
 
-        while let Some(batch) =
-            Some(mem::take(&mut cur)).filter(|b| !b.is_empty())
-        {
-            let loads: FuturesUnordered<_> = batch
-                .iter()
-                .map(|&id| async move { (id, self.load_node(id).await) })
-                .collect();
-
-            let results: Vec<_> = loads.collect().await;
-
-            results.into_iter().try_for_each(|(id, res)| match res {
-                Err(StorageError::NodeNotFound(_)) => Ok(()),
-                Err(e) => Err(e),
-                Ok(node) => {
-                    self.nodes.remove(id);
-                    if !node.is_leaf {
-                        cur.extend(node.children.iter().copied());
-                    }
+                    // The nodes freed, the keys they held and the next
+                    // level; `keys` only feeds the statistics, which are
+                    // compiled out without the `debug` feature
+                    #[cfg_attr(
+                        not(feature = "debug"),
+                        allow(
+                            unused_variables,
+                            reason = "`keys` is only read by `update_stats!`"
+                        )
+                    )]
+                    let (freed, keys, next) = loaded.into_iter().try_fold(
+                        (0usize, 0usize, Vec::new()),
+                        |(f, k, mut next), (id, res)| match res {
+                            Err(StorageError::NodeNotFound(_)) => {
+                                Ok((f, k, next))
+                            }
+                            Err(e) => Err(e),
+                            Ok(node) => {
+                                self.nodes.remove(id);
+                                if !node.is_leaf {
+                                    next.extend(node.children.iter().copied());
+                                }
+                                Ok((f + 1, k + node.keys.len(), next))
+                            }
+                        },
+                    )?;
 
                     update_stats!(self, |stats| {
-                        stats.node_count = stats.node_count.saturating_sub(1);
-                        stats.key_count =
-                            stats.key_count.saturating_sub(node.keys.len());
+                        stats.node_count =
+                            stats.node_count.saturating_sub(freed);
+                        stats.key_count = stats.key_count.saturating_sub(keys);
                     });
 
-                    n += 1;
-                    Ok(())
+                    let deallocs: FuturesUnordered<_> = batch
+                        .iter()
+                        .map(|&id| self.allocator.deallocate(id))
+                        .collect();
+                    deallocs.try_collect::<Vec<_>>().await?;
+
+                    Ok(Some((freed, next)))
                 }
-            })?;
-
-            let deallocs: FuturesUnordered<_> = batch
-                .iter()
-                .map(|&id| self.allocator.deallocate(id))
-                .collect();
-            deallocs.try_collect::<Vec<_>>().await?;
-        }
-
-        Ok(n)
+            },
+        )
+        .try_fold(0, |n, freed| future::ready(Ok(n + freed)))
+        .await
     }
 
     /// Returns the minimum degree of this B-tree.
@@ -1077,6 +1102,10 @@ impl<'a> Cursor<'a> {
                         self.descend_leftmost(child).await?;
                     }
 
+                    update_stats!(self.tree, |stats| {
+                        stats.entries_read += 1;
+                    });
+
                     Ok(Some((key, data)))
                 }
             }
@@ -1156,6 +1185,10 @@ impl<'a> Cursor<'a> {
                         drop(node);
                         self.descend_rightmost(child).await?;
                     }
+
+                    update_stats!(self.tree, |stats| {
+                        stats.entries_read += 1;
+                    });
 
                     Ok(Some((key, data)))
                 }
