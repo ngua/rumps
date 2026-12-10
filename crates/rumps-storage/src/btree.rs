@@ -3251,6 +3251,12 @@ impl BTree {
     /// - `value`: Takes new value if `Some`, otherwise keeps old value
     ///
     /// This ensures concurrent ancestor creation is safe and idempotent.
+    ///
+    /// The descent stops at whichever node already holds `key`, leaf or
+    /// internal. Stepping past a key held by an internal node would merge
+    /// `data` into a leaf below it and leave the tree with two entries for
+    /// `key`: the leaf's, which `collect` yields, and the internal node's,
+    /// which `get` finds first and so still reports the old value.
     async fn insert_non_full_with_data(
         &self,
         node_id: NodeId,
@@ -3259,60 +3265,62 @@ impl BTree {
     ) -> Result<()> {
         let max_keys = 2 * self.min_degree - 1;
         let mut cur = Some(node_id);
-        let mut leaf = None;
+        let mut at = None;
 
         while let Some(id) = cur.take() {
             let node_arc = self.load_node(id).await?;
 
-            let pos = node_arc
-                .keys
-                .binary_search(key)
-                .unwrap_or_else(|insert_pos| insert_pos);
+            match node_arc.keys.binary_search(key) {
+                Ok(pos) => at = Some((id, node_arc, pos)),
+                Err(pos) if node_arc.is_leaf => at = Some((id, node_arc, pos)),
+                Err(pos) => {
+                    let child_id =
+                        *node_arc.children.get(pos).ok_or_else(|| {
+                            StorageError::InvalidOperation(format!(
+                                "Child index {} out of bounds (len {})",
+                                pos,
+                                node_arc.children.len()
+                            ))
+                        })?;
 
-            if node_arc.is_leaf {
-                leaf = Some((id, node_arc, pos));
-            } else {
-                let child_id =
-                    *node_arc.children.get(pos).ok_or_else(|| {
-                        StorageError::InvalidOperation(format!(
-                            "Child index {} out of bounds (len {})",
-                            pos,
-                            node_arc.children.len()
-                        ))
-                    })?;
+                    let child = self.load_node(child_id).await?;
 
-                let child = self.load_node(child_id).await?;
+                    cur = Some(
+                        if child.keys.len() == max_keys {
+                            let (median_key, median_value, new_child_id) =
+                                self.split_node(child_id).await?;
 
-                cur = Some(
-                    if child.keys.len() == max_keys {
-                        let (median_key, median_value, new_child_id) =
-                            self.split_node(child_id).await?;
+                            let mut updated_node =
+                                Arc::unwrap_or_clone(node_arc);
+                            updated_node.keys.insert(pos, median_key.clone());
+                            updated_node
+                                .values
+                                .insert(pos, Arc::clone(&median_value));
+                            updated_node.children.insert(pos + 1, new_child_id);
 
-                        let mut updated_node = Arc::unwrap_or_clone(node_arc);
-                        updated_node.keys.insert(pos, median_key.clone());
-                        updated_node
-                            .values
-                            .insert(pos, Arc::clone(&median_value));
-                        updated_node.children.insert(pos + 1, new_child_id);
+                            self.save_node(id, updated_node).await?;
 
-                        self.save_node(id, updated_node).await?;
-
-                        if *key > median_key {
-                            new_child_id
+                            if *key > median_key {
+                                new_child_id
+                            } else if *key == median_key {
+                                // The median is in this node now, so the
+                                // key is here rather than below it
+                                id
+                            } else {
+                                child_id
+                            }
                         } else {
+                            drop(child);
+                            drop(node_arc);
                             child_id
-                        }
-                    } else {
-                        drop(child);
-                        drop(node_arc);
-                        child_id
-                    },
-                );
+                        },
+                    );
+                }
             }
         }
 
-        let (id, node_arc, pos) = leaf.ok_or_else(|| {
-            StorageError::InvalidOperation("No leaf reached".to_string())
+        let (id, node_arc, pos) = at.ok_or_else(|| {
+            StorageError::InvalidOperation("No node reached".to_string())
         })?;
 
         let mut updated_node = Arc::unwrap_or_clone(node_arc);

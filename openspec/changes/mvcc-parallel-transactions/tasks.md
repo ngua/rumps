@@ -14,7 +14,7 @@
 - [x] 2.2 Replace `WalRecord::KillEntry` with `WalRecord::Kill { txn_id, name, key }`; replay it in recovery through `kill_at`; remove the `collect_at` subtree walk from `kill_with_txn`
 - [x] 2.3 Add `WalCommand::AppendBatch` and `WalWriter::append_batch(Vec<WalRecord>) -> Result<WalSequence>`, returning the sequence of the last record and writing the batch contiguously
 - [x] 2.4 Make `Transaction::commit` build all of its records plus `TxnCommit` up front and append them with one `append_batch`, logging a `KillSet` as a `Kill` record followed by a `Set` record for its key; the per-key `wal_append` calls go away
-- [ ] 2.5 Test: a kill of a `10^5`-entry subtree writes one record and reads no entries; record round trips; recovery replays `Kill`
+- [x] 2.5 Test: a kill of a `10^5`-entry subtree writes one record and reads no entries; record round trips; recovery replays `Kill`
 
 ## 3. Store only keys that have a value
 

@@ -176,7 +176,7 @@ pub(crate) enum WalRecord {
 // below is a global (which is what will really be written)
 #[cfg(test)]
 mod tests {
-    use rumps_types::{global, key};
+    use rumps_types::{global, json, key};
 
     use super::*;
 
@@ -234,6 +234,31 @@ mod tests {
         assert_eq!(rec, decoded);
     }
 
+    /// A `Kill` round trips whatever its key: the whole global, one
+    /// subscript, or every subscript type
+    #[test]
+    fn kill_key_shapes_roundtrip() {
+        let keys = [
+            key![],
+            key![1],
+            key![false, -1.5, 'X', "NAME", json!({"a": [1, 2]})],
+        ];
+
+        keys.into_iter()
+            .try_for_each(|key| {
+                let rec = WalRecord::Kill {
+                    txn_id: 4.into(),
+                    name: global!("PATIENT"),
+                    key,
+                };
+                let bytes = bincode::serialize(&rec)?;
+                let decoded: WalRecord = bincode::deserialize(&bytes)?;
+                assert_eq!(rec, decoded);
+                Ok::<_, Box<bincode::ErrorKind>>(())
+            })
+            .expect("roundtrip");
+    }
+
     #[test]
     fn checkpoint_roundtrip() {
         let rec = WalRecord::Checkpoint {
@@ -247,8 +272,15 @@ mod tests {
 
     #[test]
     fn all_value_types_roundtrip() {
-        let values: [Value; 4] =
-            ["hello".into(), 42i64.into(), 3.14f64.into(), true.into()];
+        let values: [Value; 7] = [
+            "hello".into(),
+            42i64.into(),
+            i64::MIN.into(),
+            3.14f64.into(),
+            true.into(),
+            'X'.into(),
+            json!({"a": [1, null, "b"]}).into(),
+        ];
 
         values
             .into_iter()

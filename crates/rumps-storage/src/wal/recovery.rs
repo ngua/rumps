@@ -677,7 +677,11 @@ mod tests {
         assert_eq!(result.committed_ops.len(), 1);
 
         let op = result.committed_ops.first().unwrap();
-        assert!(matches!(op.op, WalOp::Kill { .. }));
+        assert!(matches!(
+            &op.op,
+            WalOp::Kill { name, key }
+                if *name == global!("TEST") && *key == key!["deleted"]
+        ));
     }
 
     #[tokio::test]

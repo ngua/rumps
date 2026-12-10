@@ -540,6 +540,158 @@ mod tests {
             assert!(anc2.value.is_none());
         }
 
+        /// A key promoted into an internal node by a split is updated in
+        /// place, not copied into a leaf below it
+        #[tokio::test]
+        async fn update_internal_key() {
+            let btree = BTreeBuilder::default().build().unwrap();
+            let root = btree.create_tree().await.unwrap();
+
+            // `min_degree` `3`, so these six entries (`[1]` comes from
+            // `ensure_ancestors`) split the root and promote `[1, "b"]`
+            let bt = &btree;
+            let keys =
+                [key![1, "a"], key![1, "b"], key![2], key![2, "a"], key![3]];
+            let root = futures::stream::iter(keys.iter())
+                .map(Ok::<_, StorageError>)
+                .try_fold(root, |r, k| async move {
+                    bt.set_internal(r, k, NodeData::with_value(value!("old")))
+                        .await
+                })
+                .await
+                .unwrap();
+
+            let root = btree
+                .set_internal(
+                    root,
+                    &key![1, "b"],
+                    NodeData::with_value(value!("new")),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(
+                btree
+                    .get_internal(root, &key![1, "b"])
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .value,
+                Some(value!("new"))
+            );
+
+            let found: Vec<(Key, NodeData)> = btree
+                .collect_at(root, Scan::forward(..), None)
+                .try_filter(|(k, _)| future::ready(*k == key![1, "b"]))
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(
+                found.first().unwrap().1.value.clone(),
+                Some(value!("new")),
+                "the one entry holds the new value"
+            );
+        }
+
+        /// A key that a split promotes out of the child being descended
+        /// into is updated in the parent the median lands in
+        #[tokio::test]
+        async fn update_split_median() {
+            let btree = BTreeBuilder::default().min_degree(2).build().unwrap();
+            let root = btree.create_tree().await.unwrap();
+            let bt = &btree;
+
+            // Leaves `[1]`, `[3]` and `[5, 6, 7]` under a root of `[2, 4]`,
+            // so the descent to `6` splits a full leaf whose median is `6`
+            let root = futures::stream::iter(1..=7i64)
+                .map(Ok::<_, StorageError>)
+                .try_fold(root, |r, i| async move {
+                    bt.set_internal(
+                        r,
+                        &key![i],
+                        NodeData::with_value(value!(i)),
+                    )
+                    .await
+                })
+                .await
+                .unwrap();
+
+            let root = btree
+                .set_internal(root, &key![6], NodeData::with_value(value!(60)))
+                .await
+                .unwrap();
+
+            let found: Vec<(Key, NodeData)> = btree
+                .collect_at(root, Scan::forward(..), None)
+                .try_collect()
+                .await
+                .unwrap();
+            let expected: Vec<(Key, Option<Value>)> = (1..=7i64)
+                .map(|i| {
+                    (key![i], Some(if i == 6 { value!(60) } else { value!(i) }))
+                })
+                .collect();
+            assert_eq!(
+                found
+                    .iter()
+                    .map(|(k, d)| (k.clone(), d.value.clone()))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+
+        /// Re-setting every key of a tree deep enough to hold keys in its
+        /// internal nodes updates each one in place
+        #[tokio::test]
+        async fn update_all_keys() {
+            let btree = BTreeBuilder::default().min_degree(2).build().unwrap();
+            let root = btree.create_tree().await.unwrap();
+            let bt = &btree;
+
+            let root = futures::stream::iter(0..200i64)
+                .map(Ok::<_, StorageError>)
+                .try_fold(root, |r, i| async move {
+                    bt.set_internal(
+                        r,
+                        &key![i],
+                        NodeData::with_value(value!(i)),
+                    )
+                    .await
+                })
+                .await
+                .unwrap();
+
+            let root = futures::stream::iter(0..200i64)
+                .map(Ok::<_, StorageError>)
+                .try_fold(root, |r, i| async move {
+                    bt.set_internal(
+                        r,
+                        &key![i],
+                        NodeData::with_value(value!(i + 1000)),
+                    )
+                    .await
+                })
+                .await
+                .unwrap();
+
+            let found: Vec<(Key, NodeData)> = btree
+                .collect_at(root, Scan::forward(..), None)
+                .try_collect()
+                .await
+                .unwrap();
+            let expected: Vec<(Key, Option<Value>)> = (0..200i64)
+                .map(|i| (key![i], Some(value!(i + 1000))))
+                .collect();
+            assert_eq!(
+                found
+                    .iter()
+                    .map(|(k, d)| (k.clone(), d.value.clone()))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+
         #[tokio::test]
         async fn update_existing_key() {
             let btree = BTreeBuilder::default().build().unwrap();

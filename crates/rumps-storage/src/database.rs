@@ -4217,4 +4217,204 @@ mod tests {
             }
         }
     }
+
+    mod redo_wal {
+        use rumps_types::{key, value};
+        use tempfile::TempDir;
+
+        use super::*;
+        use crate::wal::WalWriterConfig;
+
+        /// A kill of a `10^5` entry subtree is logged as exactly one `Kill`
+        /// record, and reads none of the entries it removes.
+        #[tokio::test]
+        async fn large_kill_writes_one_record() {
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join("test.db");
+            let name = global!("A");
+            let db = Database::create(&path).await.unwrap();
+
+            let n = name.clone();
+            let pairs: Vec<(Key, Value)> =
+                (0..100_000_i64).map(|i| (key![1, i], value!(i))).collect();
+            db.transaction(|txn| async move {
+                txn.set(&n, &key![0], value!(0)).await?;
+                txn.set_many(&n, &pairs).await?;
+                txn.set(&n, &key![2], value!(2)).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            // Counted only under the `debug` feature, and always `0` without
+            // it; the subtree walk the kill used to log its entries read
+            // every one of them through a cursor
+            let read = db.debug().await.btree.entries_read;
+            let n = name.clone();
+            db.transaction(|txn| async move { txn.kill(&n, &key![1]).await })
+                .await
+                .unwrap();
+            assert_eq!(db.debug().await.btree.entries_read, read);
+
+            assert_eq!(
+                db.data(&name, &key![1]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(db.get(&name, &key![2]).await.unwrap(), Some(value!(2)));
+            db.close().await.unwrap();
+
+            let wal_dir = path.join(FileStorageEngine::WAL_DIR_NAME);
+            let (res, _) = WalReader::open(&wal_dir)
+                .await
+                .unwrap()
+                .recover()
+                .await
+                .unwrap();
+
+            // `100_002` sets and their `TxnCommit`, then the kill and its own
+            assert_eq!(res.records_processed, 100_005);
+            let kills: Vec<(&Name, &Key)> = res
+                .committed_ops
+                .iter()
+                .filter_map(|op| match &op.op {
+                    WalOp::Kill { name, key } => Some((name, key)),
+                    WalOp::Set { .. } => None,
+                })
+                .collect();
+            assert_eq!(kills, [(&name, &key![1])]);
+        }
+
+        /// Opening a database replays a committed `Kill` the data file never
+        /// saw, removing the key and every key beneath it, and a `Kill`
+        /// followed by a `Set` of the same key in that order.
+        #[tokio::test]
+        async fn recovery_replays_kill() {
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join("test.db");
+            let name = global!("A");
+
+            let db = Database::create(&path).await.unwrap();
+            let n = name.clone();
+            db.transaction(|txn| async move {
+                txn.set(&n, &key![1, "a"], value!(1)).await?;
+                txn.set(&n, &key![1, "b"], value!(2)).await?;
+                txn.set(&n, &key![2], value!(3)).await?;
+                txn.set(&n, &key![2, "a"], value!(4)).await?;
+                txn.set(&n, &key![3], value!(5)).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            db.close().await.unwrap();
+
+            // Reading the log through first makes the writer continue its
+            // sequence, so the batch replays after the sets
+            let wal_dir = path.join(FileStorageEngine::WAL_DIR_NAME);
+            let (_, reader) = WalReader::open(&wal_dir)
+                .await
+                .unwrap()
+                .recover()
+                .await
+                .unwrap();
+            let wal = reader
+                .into_writer(WalWriterConfig::default())
+                .await
+                .unwrap();
+            let txn_id = TransactionId::from(u64::MAX);
+            wal.append_batch(vec![
+                WalRecord::Kill {
+                    txn_id,
+                    name: name.clone(),
+                    key: key![1],
+                },
+                WalRecord::Kill {
+                    txn_id,
+                    name: name.clone(),
+                    key: key![2],
+                },
+                WalRecord::Set {
+                    txn_id,
+                    name: name.clone(),
+                    key: key![2],
+                    value: value!(6),
+                },
+                WalRecord::TxnCommit { txn_id },
+            ])
+            .await
+            .unwrap();
+            wal.shutdown().await.unwrap();
+
+            let db = Database::open(&path).await.unwrap();
+            assert_eq!(db.get(&name, &key![1, "a"]).await.unwrap(), None);
+            assert_eq!(db.get(&name, &key![1, "b"]).await.unwrap(), None);
+            assert_eq!(
+                db.data(&name, &key![1]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(db.get(&name, &key![2]).await.unwrap(), Some(value!(6)));
+            assert_eq!(db.get(&name, &key![2, "a"]).await.unwrap(), None);
+            assert_eq!(
+                db.data(&name, &key![2]).await.unwrap(),
+                DataStatus::HasValue
+            );
+            assert_eq!(db.get(&name, &key![3]).await.unwrap(), Some(value!(5)));
+            db.close().await.unwrap();
+        }
+
+        /// A replayed `Kill` at the empty key empties the global, taking its
+        /// root out of the registry rather than leaving an empty tree
+        #[tokio::test]
+        async fn recovery_replays_kill_of_a_whole_global() {
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join("test.db");
+            let name = global!("A");
+            let keep = global!("B");
+
+            let db = Database::create(&path).await.unwrap();
+            let (n, k) = (name.clone(), keep.clone());
+            db.transaction(|txn| async move {
+                txn.set(&n, &key![1], value!(1)).await?;
+                txn.set(&n, &key![1, "a"], value!(2)).await?;
+                txn.set(&k, &key![1], value!(3)).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            db.close().await.unwrap();
+
+            let wal_dir = path.join(FileStorageEngine::WAL_DIR_NAME);
+            let (_, reader) = WalReader::open(&wal_dir)
+                .await
+                .unwrap()
+                .recover()
+                .await
+                .unwrap();
+            let wal = reader
+                .into_writer(WalWriterConfig::default())
+                .await
+                .unwrap();
+            let txn_id = TransactionId::from(u64::MAX);
+            wal.append_batch(vec![
+                WalRecord::Kill {
+                    txn_id,
+                    name: name.clone(),
+                    key: key![],
+                },
+                WalRecord::TxnCommit { txn_id },
+            ])
+            .await
+            .unwrap();
+            wal.shutdown().await.unwrap();
+
+            let db = Database::open(&path).await.unwrap();
+            assert_eq!(db.get(&name, &key![1]).await.unwrap(), None);
+            assert_eq!(db.get(&name, &key![1, "a"]).await.unwrap(), None);
+            assert_eq!(
+                db.data(&name, &key![]).await.unwrap(),
+                DataStatus::NoData
+            );
+            assert_eq!(db.get(&keep, &key![1]).await.unwrap(), Some(value!(3)));
+            db.close().await.unwrap();
+        }
+    }
 }
