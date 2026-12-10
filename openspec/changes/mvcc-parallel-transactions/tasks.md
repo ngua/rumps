@@ -12,7 +12,7 @@
 
 - [x] 2.1 Remove `old` from `WalRecord::Set` and `WalOp::Set` (`wal/recovery.rs`), replace `new: NodeData` with `value: Value` in both, and remove the `get_internal` descent in `set_with_txn` that captured `old`
 - [x] 2.2 Replace `WalRecord::KillEntry` with `WalRecord::Kill { txn_id, name, key }`; replay it in recovery through `kill_at`; remove the `collect_at` subtree walk from `kill_with_txn`
-- [ ] 2.3 Add `WalCommand::AppendBatch` and `WalWriter::append_batch(Vec<WalRecord>) -> Result<WalSequence>`, returning the sequence of the last record and writing the batch contiguously
+- [x] 2.3 Add `WalCommand::AppendBatch` and `WalWriter::append_batch(Vec<WalRecord>) -> Result<WalSequence>`, returning the sequence of the last record and writing the batch contiguously
 - [ ] 2.4 Make `Transaction::commit` build all of its records plus `TxnCommit` up front and append them with one `append_batch`, logging a `KillSet` as a `Kill` record followed by a `Set` record for its key; the per-key `wal_append` calls go away
 - [ ] 2.5 Test: a kill of a `10^5`-entry subtree writes one record and reads no entries; record round trips; recovery replays `Kill`
 
@@ -59,7 +59,7 @@ This group deletes the prefix entries and every function that maintains them, be
 - [ ] 6.1 Add the sequencer (`tokio::sync::Mutex`) holding the commit timestamp counter, the mark map (`u64` to `TransactionTimestamp`), the per-commit mark history and the baton slots; reuse `TransactionTimestamp` for commit timestamps
 - [ ] 6.2 Compute `Point`, `Desc` and `Kill` marks per commit, deduplicated, with a `KillSet` producing the marks of a kill of its key, before entering the sequencer; inside it, validate them by lookup (skipped under `Overwrite`), record them by insert, and prune records at or below the oldest pinned timestamp; no hashing or WAL record construction under the lock
 - [ ] 6.3 Remove `committed_writes`, `validate_no_conflicts`, `record_commit`, `validate_and_record` and `cleanup_old_commits`
-- [ ] 6.4 Send the commit's WAL batch from inside the sequencer so log order equals timestamp order
+- [ ] 6.4 Send the commit's WAL batch from inside the sequencer so log order equals timestamp order; make `WalTask::handle_append_batched` defer the commands it hands to `handle_interleaved` until after it writes the appends it has gathered, since today it runs them first, so an `fsync` that overtakes a gathered batch would let task `6.7` report a commit durable before its records reach the file. Deferring is safe in every case: a `Sync` then covers more bytes than it was asked to, a `Rotate` leaves earlier-arriving appends in the older file, and a `Shutdown` gains the `fsync` of the gathered batch that it skips today
 - [ ] 6.5 Add per-name batons: swap in a `oneshot` per name under the sequencer; after it, await the previous baton for the latest root, apply, then send the new root on, or the error
 - [ ] 6.6 Add the publisher: completed commits keyed by timestamp, publication of the contiguous run as one version, a `watch` of the published timestamp; `commit` returns once its timestamp is published
 - [ ] 6.7 Wait for the WAL fsync before publishing under `OnCommit` and `Immediate` only; publish right after the apply for `Periodic`, `Relaxed` and in-memory databases

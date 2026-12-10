@@ -28,9 +28,14 @@
 //! batched into a single `fsync()` call. This amortizes the cost of
 //! durable writes across many transactions.
 //!
+//! Appends are batched the same way, into a single write syscall, and
+//! [`append_batch`] logs a whole group of records at once without letting
+//! another task's record fall between them.
+//!
 //! [`WalReader::into_writer`]: super::WalReader::into_writer
 //! [`reader`]: super::reader
 //! [`sync`]: WalWriter::sync
+//! [`append_batch`]: WalWriter::append_batch
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -116,8 +121,10 @@ impl Default for WalWriterConfig {
 
 /// Commands sent to the WAL background task.
 enum WalCommand {
-    Append {
-        rec: WalRecord,
+    /// Append `recs` contiguously; `reply` receives the sequence of the last
+    /// one. Never sent with an empty `recs`.
+    AppendBatch {
+        recs: Vec<WalRecord>,
         reply: oneshot::Sender<Result<WalSequence>>,
     },
     Sync {
@@ -181,8 +188,8 @@ impl WalTask {
     /// Dispatch a command and return whether to continue or shutdown.
     async fn handle_cmd(&mut self, cmd: WalCommand) -> TaskSignal {
         match cmd {
-            WalCommand::Append { rec, reply } => {
-                self.handle_append_batched(rec, reply).await
+            WalCommand::AppendBatch { recs, reply } => {
+                self.handle_append_batched(recs, reply).await
             }
             WalCommand::Sync { reply } => self.handle_sync_batched(reply).await,
             WalCommand::Rotate { reply } => {
@@ -204,18 +211,21 @@ impl WalTask {
         }
     }
 
-    /// Handle an append command, batching any pending appends via `try_recv`.
+    /// Handle an append of the group `recs`, batching any pending appends via
+    /// `try_recv`.
     async fn handle_append_batched(
         &mut self,
-        rec: WalRecord,
+        recs: Vec<WalRecord>,
         reply: oneshot::Sender<Result<WalSequence>>,
     ) -> TaskSignal {
-        let mut batch = vec![(rec, reply)];
+        let mut batch = vec![(recs, reply)];
         let mut signal = TaskSignal::Continue;
 
         while let Ok(cmd) = self.rx.try_recv() {
             match cmd {
-                WalCommand::Append { rec, reply } => batch.push((rec, reply)),
+                WalCommand::AppendBatch { recs, reply } => {
+                    batch.push((recs, reply))
+                }
                 other => {
                     signal = signal.or(self.handle_interleaved(other).await)
                 }
@@ -260,11 +270,10 @@ impl WalTask {
     /// Handle commands that arrive interleaved during batch collection.
     async fn handle_interleaved(&mut self, cmd: WalCommand) -> TaskSignal {
         match cmd {
-            WalCommand::Append { rec, reply } => {
-                // Append arrived while batching another command type.
-                // Must process immediately to avoid dropping the reply channel.
-                let result = self.append_one(&rec).await;
-                let _ = reply.send(result);
+            // An append arrived while batching another command type; it must
+            // be processed immediately to avoid dropping the reply channel
+            WalCommand::AppendBatch { recs, reply } => {
+                self.handle_append_batch(vec![(recs, reply)]).await;
                 TaskSignal::Continue
             }
             WalCommand::Sync { reply } => {
@@ -291,152 +300,123 @@ impl WalTask {
         }
     }
 
-    /// Append a batch of records to the WAL with a single write syscall.
+    /// Append groups of records to the WAL with a single write syscall.
+    ///
+    /// Each group's records get consecutive sequence numbers and are written
+    /// in order, with no record of another group between them; each group's
+    /// reply receives the sequence of its last record. A group that cannot be
+    /// serialized fails alone; a failure of the file itself fails every
+    /// group.
     async fn handle_append_batch(
         &mut self,
-        batch: Vec<(WalRecord, oneshot::Sender<Result<WalSequence>>)>,
+        batch: Vec<(Vec<WalRecord>, oneshot::Sender<Result<WalSequence>>)>,
     ) {
-        // Serialize all records into a single buffer
-        let mut buf =
-            Vec::with_capacity(batch.len() * (RecordHeader::SIZE + 256));
-        let mut offsets = Vec::with_capacity(batch.len());
+        let (groups, replies): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
 
-        // First pass: serialize all records, track header offsets
-        let serialization_result: Result<()> =
-            batch.iter().try_fold((), |_, (rec, _)| {
-                let hdr_offset = buf.len();
-                buf.resize(buf.len() + RecordHeader::SIZE, 0);
-
-                bincode::serialize_into(&mut buf, rec).map_err(|e| {
-                    StorageError::Serialization(format!("WAL record: {e}"))
-                })?;
-
-                offsets.push(hdr_offset);
-                Ok(())
-            });
-
-        // If serialization failed, send error to all waiters
-        if let Err(e) = serialization_result {
-            let err_msg = e.to_string();
-            batch.into_iter().for_each(|(_, reply)| {
-                let _ = reply
-                    .send(Err(StorageError::Serialization(err_msg.clone())));
-            });
-        } else {
-            // Check if rotation is needed before writing batch
-            let batch_size = buf.len() as u64;
-            if self.file_size + batch_size > self.cfg.max_file_size {
-                if let Err(e) = self.handle_rotate().await {
-                    let err_msg = e.to_string();
-                    batch.into_iter().for_each(|(_, reply)| {
-                        let _ = reply.send(Err(StorageError::IoGeneric(
-                            io::Error::other(err_msg.clone()),
-                        )));
-                    });
-                } else {
-                    self.finish_batch_write(batch, buf, offsets).await;
-                }
-            } else {
-                self.finish_batch_write(batch, buf, offsets).await;
+        match self.write_batch(&groups).await {
+            Ok(results) => {
+                replies.into_iter().zip(results).for_each(|(reply, r)| {
+                    let _ = reply.send(r);
+                })
             }
+            Err(e) => replies.into_iter().for_each(|reply| {
+                let _ = reply.send(Err(StorageError::IoGeneric(
+                    io::Error::other(e.to_string()),
+                )));
+            }),
         }
     }
 
-    /// Finish writing a batch after serialization and rotation checks.
-    async fn finish_batch_write(
+    /// Frame every record of `groups` into one buffer and write it, rotating
+    /// first if the buffer would overflow the current file, so a group never
+    /// spans two files. Returns each group's own outcome: the sequence of its
+    /// last record, or the error that kept it out of the write.
+    ///
+    /// A group whose records fail to serialize contributes no bytes and
+    /// consumes no sequence number, so the groups around it are still
+    /// written. An error from the file is returned whole, since the groups
+    /// share one write.
+    async fn write_batch(
         &mut self,
-        batch: Vec<(WalRecord, oneshot::Sender<Result<WalSequence>>)>,
-        mut buf: Vec<u8>,
-        offsets: Vec<usize>,
-    ) {
-        // Second pass: fill in headers with checksums and sequence numbers
-        let seqs: Vec<WalSequence> = offsets
-            .iter()
-            .map(|&hdr_offset| {
-                let payload_start = hdr_offset + RecordHeader::SIZE;
-                let payload_end = offsets
-                    .iter()
-                    .find(|&&o| o > hdr_offset)
-                    .copied()
-                    .unwrap_or(buf.len());
-                let payload = &buf[payload_start..payload_end];
+        groups: &[Vec<WalRecord>],
+    ) -> Result<Vec<Result<WalSequence>>> {
+        let n = groups.iter().map(Vec::len).sum::<usize>();
+        let mut buf = Vec::with_capacity(n * (RecordHeader::SIZE + 256));
 
-                let seq = self.next_seq;
-                let hdr = RecordHeader::new(seq, payload);
-                buf[hdr_offset..payload_start].copy_from_slice(&hdr.to_bytes());
+        let (next, results) = groups.iter().fold(
+            (self.next_seq, Vec::with_capacity(groups.len())),
+            |(seq, mut results), recs| {
+                let at = buf.len();
+                let framed = recs.iter().try_fold(seq, |seq, rec| {
+                    // Each record is framed in place: its payload is
+                    // serialized straight into `buf`, then its header is
+                    // written over the slot reserved ahead of it. Serializing
+                    // into a scratch buffer and appending would read clearer
+                    // but copy the payload twice, and a payload holds a whole
+                    // `Value`, up to `max_value_bytes` long
+                    let hdr = buf.len();
+                    let start = hdr + RecordHeader::SIZE;
+                    buf.resize(start, 0);
+                    bincode::serialize_into(&mut buf, rec).map_err(|e| {
+                        StorageError::Serialization(format!("WAL record: {e}"))
+                    })?;
 
-                self.next_seq = self.next_seq.next();
-                seq
-            })
-            .collect();
+                    let bytes = buf
+                        .get(start..)
+                        .map(|p| RecordHeader::new(seq, p).to_bytes());
+                    bytes
+                        .zip(buf.get_mut(hdr..start))
+                        .map(|(b, h)| h.copy_from_slice(&b))
+                        .ok_or_else(|| {
+                            StorageError::Serialization(
+                                "WAL record frame".into(),
+                            )
+                        })?;
 
-        // Single write syscall for entire batch
-        let write_result = self.file.write_all(&buf).await;
+                    Ok::<_, StorageError>(seq.next())
+                });
 
-        if let Err(e) = write_result {
-            let err_msg = e.to_string();
-            batch.into_iter().for_each(|(_, reply)| {
-                let _ = reply.send(Err(StorageError::IoGeneric(
-                    io::Error::other(err_msg.clone()),
-                )));
-            });
+                match framed {
+                    Ok(next) => {
+                        results.push(Ok(next.saturating_sub(1)));
+                        (next, results)
+                    }
+                    Err(e) => {
+                        // Drop the header slot and payload bytes that the
+                        // failing record and the ones before it left behind
+                        buf.truncate(at);
+                        results.push(Err(e));
+                        (seq, results)
+                    }
+                }
+            },
+        );
+
+        let size = buf.len() as u64;
+        if size == 0 {
+            // Every group failed to serialize, so there is nothing to write
+            Ok(results)
         } else {
-            self.file_size += buf.len() as u64;
+            if self.file_size + size > self.cfg.max_file_size {
+                self.handle_rotate().await
+            } else {
+                Ok(())
+            }?;
 
-            // Sync if immediate mode
-            let sync_result = if self.cfg.sync_mode == SyncMode::Immediate {
+            // Rotation names the archive after `next_seq`, so advance it
+            // only now
+            self.next_seq = next;
+            self.file.write_all(&buf).await?;
+            self.file_size += size;
+
+            if self.cfg.sync_mode == SyncMode::Immediate {
                 self.file.sync_all().await
             } else {
                 Ok(())
-            };
+            }?;
 
-            if let Err(e) = sync_result {
-                let err_msg = e.to_string();
-                batch.into_iter().for_each(|(_, reply)| {
-                    let _ = reply.send(Err(StorageError::IoGeneric(
-                        io::Error::other(err_msg.clone()),
-                    )));
-                });
-            } else {
-                // Reply to all with their sequence numbers
-                batch.into_iter().zip(seqs).for_each(|((_, reply), seq)| {
-                    let _ = reply.send(Ok(seq));
-                });
-            }
+            Ok(results)
         }
-    }
-
-    /// Append a single record (used internally, e.g., for checkpoints).
-    async fn append_one(&mut self, rec: &WalRecord) -> Result<WalSequence> {
-        // Reserve space for header, serialize payload directly after
-        let mut buf = Vec::with_capacity(RecordHeader::SIZE + 256);
-        buf.resize(RecordHeader::SIZE, 0);
-
-        bincode::serialize_into(&mut buf, rec).map_err(|e| {
-            StorageError::Serialization(format!("WAL record: {e}"))
-        })?;
-
-        let payload = &buf[RecordHeader::SIZE..];
-
-        // Check if rotation is needed
-        let rec_size = buf.len() as u64;
-        if self.file_size + rec_size > self.cfg.max_file_size {
-            self.handle_rotate().await?;
-        }
-
-        let seq = self.next_seq;
-        let hdr = RecordHeader::new(seq, payload);
-
-        // Fill in header at start of buffer
-        buf[0..RecordHeader::SIZE].copy_from_slice(&hdr.to_bytes());
-
-        // Single write syscall for header + payload
-        self.file.write_all(&buf).await?;
-
-        self.file_size += rec_size;
-        self.next_seq = self.next_seq.next();
-
-        Ok(seq)
     }
 
     /// Rotate to a new WAL file.
@@ -471,9 +451,15 @@ impl WalTask {
         &mut self,
         flushed_seq: WalSequence,
     ) -> Result<WalSequence> {
-        // Write checkpoint record
-        let checkpoint_rec = WalRecord::Checkpoint { seq: flushed_seq };
-        let checkpoint_seq = self.append_one(&checkpoint_rec).await?;
+        // Write checkpoint record; `write_batch` yields one result per group,
+        // and this call gives it a single group of one record
+        let results = self
+            .write_batch(&[vec![WalRecord::Checkpoint { seq: flushed_seq }]])
+            .await?;
+        let checkpoint_seq =
+            results.into_iter().next().unwrap_or_else(|| {
+                Err(StorageError::InvalidOperation("empty WAL batch".into()))
+            })?;
 
         // Sync to ensure checkpoint is durable
         self.file.sync_all().await?;
@@ -554,6 +540,11 @@ impl WalTask {
 ///
 /// Concurrent [`sync`] calls are automatically batched into a single
 /// `fsync()` operation, improving throughput under concurrent workloads.
+/// Concurrent appends are likewise batched into a single write syscall,
+/// and each [`append_batch`] call keeps its own records contiguous: they
+/// take consecutive sequence numbers in one file, with no other record
+/// between them, so a transaction can log all of its writes and its commit
+/// marker in one call.
 ///
 /// # Shutdown
 ///
@@ -563,6 +554,7 @@ impl WalTask {
 ///
 /// [`WalReader::into_writer`]: super::WalReader::into_writer
 /// [`sync`]: Self::sync
+/// [`append_batch`]: Self::append_batch
 /// [`shutdown`]: Self::shutdown
 pub(crate) struct WalWriter {
     tx: mpsc::Sender<WalCommand>,
@@ -656,12 +648,36 @@ impl WalWriter {
     /// If appending would exceed `max_file_size`, the current file
     /// is rotated first.
     pub(crate) async fn append(&self, rec: &WalRecord) -> Result<WalSequence> {
+        self.append_batch(vec![rec.clone()]).await
+    }
+
+    /// Append `recs` and return the sequence number of the last one.
+    ///
+    /// The records are written contiguously, in order: they get consecutive
+    /// sequence numbers, go to the same file in one write, and no other
+    /// record falls between them. If `SyncMode::Immediate`, the write is
+    /// synced before returning.
+    ///
+    /// Fails with `InvalidOperation` when `recs` is empty, since there is
+    /// then no last record.
+    ///
+    /// # Rotation
+    ///
+    /// If appending would exceed `max_file_size`, the current file is rotated
+    /// first; a batch larger than `max_file_size` is still written whole.
+    pub(crate) async fn append_batch(
+        &self,
+        recs: Vec<WalRecord>,
+    ) -> Result<WalSequence> {
+        if recs.is_empty() {
+            Err(StorageError::InvalidOperation("empty WAL batch".into()))
+        } else {
+            Ok(())
+        }?;
+
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(WalCommand::Append {
-                rec: rec.clone(),
-                reply: tx,
-            })
+            .send(WalCommand::AppendBatch { recs, reply: tx })
             .await
             .map_err(|_| StorageError::WalShutdown)?;
         rx.await.map_err(|_| StorageError::WalShutdown)?
@@ -839,6 +855,138 @@ mod tests {
 
         assert_eq!(seq1, WalSequence::ZERO);
         assert_eq!(seq2, WalSequence::from(1));
+    }
+
+    /// A transaction's records: begin, two sets and commit.
+    fn txn_recs(id: u64) -> Vec<WalRecord> {
+        let txn_id = TransactionId::from(id);
+        vec![
+            WalRecord::TxnBegin { txn_id },
+            WalRecord::Set {
+                txn_id,
+                name: global!("X"),
+                key: key![id as i64, "a"],
+                value: "value".into(),
+            },
+            WalRecord::Set {
+                txn_id,
+                name: global!("X"),
+                key: key![id as i64, "b"],
+                value: (id as i64).into(),
+            },
+            WalRecord::TxnCommit { txn_id },
+        ]
+    }
+
+    #[tokio::test]
+    async fn append_batch_returns_last_seq() {
+        let (writer, _dir) = temp_writer(WalWriterConfig::default()).await;
+
+        let first = writer
+            .append(&WalRecord::TxnBegin {
+                txn_id: TransactionId::from(1),
+            })
+            .await
+            .expect("append");
+        let last = writer.append_batch(txn_recs(2)).await.expect("batch");
+        let next = writer
+            .append(&WalRecord::TxnBegin {
+                txn_id: TransactionId::from(3),
+            })
+            .await
+            .expect("append");
+
+        assert_eq!(first, WalSequence::ZERO);
+        assert_eq!(last, WalSequence::from(4));
+        assert_eq!(next, WalSequence::from(5));
+    }
+
+    #[tokio::test]
+    async fn append_batch_rejects_empty() {
+        let (writer, _dir) = temp_writer(WalWriterConfig::default()).await;
+
+        let res = writer.append_batch(Vec::new()).await;
+        assert!(matches!(res, Err(StorageError::InvalidOperation(_))));
+
+        // An empty batch consumes no sequence number
+        let seq = writer
+            .append(&WalRecord::TxnBegin {
+                txn_id: TransactionId::from(1),
+            })
+            .await
+            .expect("append");
+        assert_eq!(seq, WalSequence::ZERO);
+    }
+
+    #[tokio::test]
+    async fn concurrent_batches_are_contiguous() {
+        let dir = TempDir::new().expect("temp dir");
+        let writer = open_writer(dir.path(), WalWriterConfig::default()).await;
+
+        let lasts: Vec<WalSequence> = futures::future::try_join_all(
+            (0..10).map(|i| writer.append_batch(txn_recs(i))),
+        )
+        .await
+        .expect("all batches succeed");
+        writer.shutdown().await.expect("shutdown");
+
+        let mut reader = WalReader::open(dir.path()).await.expect("open");
+        let mut entries = Vec::new();
+        while let Some(e) = reader.next().await.expect("next") {
+            entries.push(e);
+        }
+        assert_eq!(entries.len(), 40);
+
+        // Each batch occupies exactly the `4` sequences ending at its last,
+        // in the order it was given
+        lasts.iter().zip(0..10).for_each(|(last, i)| {
+            let first = last.saturating_sub(3);
+            let recs: Vec<WalRecord> = entries
+                .iter()
+                .filter(|e| e.seq >= first && e.seq <= *last)
+                .map(|e| e.record.clone())
+                .collect();
+            assert_eq!(recs, txn_recs(i), "batch {i} ending at {last}");
+        });
+    }
+
+    #[tokio::test]
+    async fn append_batch_rotates_before_writing() {
+        let cfg = WalWriterConfig {
+            sync_mode: SyncMode::OnCommit,
+            max_file_size: 100,
+        };
+        let (writer, dir) = temp_writer(cfg).await;
+
+        let rec = WalRecord::Set {
+            txn_id: TransactionId::from(1),
+            name: global!("TEST"),
+            key: key!["abc"],
+            value: "value".into(),
+        };
+
+        // Fits in the first file
+        writer.append(&rec).await.expect("append");
+        // Overflows it, so the whole batch goes to the next file
+        let last = writer
+            .append_batch(vec![rec.clone(), rec.clone(), rec])
+            .await
+            .expect("batch");
+        writer.sync().await.expect("sync");
+        assert_eq!(last, WalSequence::from(3));
+
+        let archives: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains('-'))
+            .collect();
+        assert_eq!(archives, ["wal.0000000000000000-0000000000000000.log"]);
+
+        let hdr = FileHeader::read(&dir.path().join("wal.log"))
+            .await
+            .expect("header");
+        assert_eq!(hdr.first_seq, WalSequence::from(1));
     }
 
     #[tokio::test]
