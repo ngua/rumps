@@ -1619,18 +1619,19 @@ impl FileStorageEngine {
             .collect()
     }
 
-    /// Append a record to the Write-Ahead Log.
+    /// Append `recs` to the Write-Ahead Log as one contiguous batch.
     ///
-    /// This is called by the Database layer to log logical operations (SET,
-    /// KILL) before they are applied to the in-memory B-tree. The WAL ensures
-    /// crash recovery and durability.
+    /// This is called by the Database layer to log a transaction's logical
+    /// operations (`Set`, `Kill`) and its commit before they are applied to
+    /// the in-memory B-tree. The WAL ensures crash recovery and durability.
     ///
-    /// Returns the WAL sequence number for the appended record.
-    pub(crate) async fn wal_append(
+    /// Returns the WAL sequence number of the last record. Fails when `recs`
+    /// is empty, since there is then no last record.
+    pub(crate) async fn wal_append_batch(
         &self,
-        rec: &WalRecord,
+        recs: Vec<WalRecord>,
     ) -> Result<WalSequence> {
-        self.wal.append(rec).await
+        self.wal.append_batch(recs).await
     }
 
     /// Flush and sync the Write-Ahead Log to disk.

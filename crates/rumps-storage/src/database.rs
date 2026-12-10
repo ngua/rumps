@@ -1254,8 +1254,9 @@ impl Database {
 
     /// Sets a value with an explicit transaction ID.
     ///
-    /// This is the internal version used by `Transaction::commit()`.
-    /// The transaction ID is used for WAL logging and BTree context.
+    /// This is the internal version used by `Transaction::commit()`, which
+    /// logs the write before calling it. The transaction ID is used for the
+    /// BTree context.
     pub(crate) async fn set_with_txn(
         &self,
         name: &Name,
@@ -1265,19 +1266,6 @@ impl Database {
         start_ts: TransactionTimestamp,
     ) -> crate::error::Result<()> {
         let root = self.ensure_root(name).await?;
-
-        if let (Name::Global(_), Some(storage)) = (name, self.storage.as_ref())
-        {
-            storage
-                .wal_append(&WalRecord::Set {
-                    txn_id,
-                    name: name.clone(),
-                    key: key.clone(),
-                    value: val.clone(),
-                })
-                .await?;
-        }
-
         let ctx = TransactionContext::new(txn_id, start_ts);
         let new_root = self.btree.set_at(root, key, val, &ctx).await?;
 
@@ -1290,9 +1278,9 @@ impl Database {
 
     /// Kills a key/subtree with an explicit transaction ID.
     ///
-    /// This is the internal version used by `Transaction::commit()`. A kill of
-    /// a global is logged as one `WalRecord::Kill`, without reading the
-    /// subtree it removes.
+    /// This is the internal version used by `Transaction::commit()`, which
+    /// logs the kill of a global as one `WalRecord::Kill` before calling it,
+    /// without reading the subtree it removes.
     pub(crate) async fn kill_with_txn(
         &self,
         name: &Name,
@@ -1304,18 +1292,6 @@ impl Database {
         match opt_root {
             None => Ok(()),
             Some(root) => {
-                if let (Name::Global(_), Some(storage)) =
-                    (name, self.storage.as_ref())
-                {
-                    storage
-                        .wal_append(&WalRecord::Kill {
-                            txn_id,
-                            name: name.clone(),
-                            key: key.clone(),
-                        })
-                        .await?;
-                }
-
                 let ctx = TransactionContext::new(txn_id, start_ts);
                 let opt_new_root = self.btree.kill_at(root, key, &ctx).await?;
 
@@ -1330,23 +1306,19 @@ impl Database {
         }
     }
 
-    /// Flushes with an explicit transaction ID.
+    /// Appends `recs` to the WAL as one contiguous batch.
     ///
-    /// This is the internal version used by `Transaction::commit()`.
-    pub(crate) async fn flush_with_txn(
+    /// Does nothing when `recs` is empty or the database is in memory.
+    pub(crate) async fn wal_append_batch(
         &self,
-        txn_id: TransactionId,
+        recs: Vec<WalRecord>,
     ) -> crate::error::Result<()> {
-        if let Some(storage) = self.storage.as_ref() {
-            storage.wal_append(&WalRecord::TxnCommit { txn_id }).await?;
-
-            storage.wal_sync_if_needed().await?;
-            let bt = &self.btree;
-            storage
-                .flush_with_resolver(|nid| bt.resolve_node(nid))
-                .await?;
+        match self.storage.as_ref() {
+            Some(storage) if !recs.is_empty() => {
+                storage.wal_append_batch(recs).await.map(|_| ())
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Creates a stream of entries matching a key prefix.

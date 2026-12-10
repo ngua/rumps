@@ -640,6 +640,9 @@ impl WalWriter {
 
     /// Append a WAL record and return its sequence number.
     ///
+    /// Only for tests; a commit appends all of its records with one
+    /// [`append_batch`](Self::append_batch).
+    ///
     /// The record is serialized and written to the current WAL file.
     /// If `SyncMode::Immediate`, the write is synced before returning.
     ///
@@ -647,6 +650,7 @@ impl WalWriter {
     ///
     /// If appending would exceed `max_file_size`, the current file
     /// is rotated first.
+    #[cfg(test)]
     pub(crate) async fn append(&self, rec: &WalRecord) -> Result<WalSequence> {
         self.append_batch(vec![rec.clone()]).await
     }

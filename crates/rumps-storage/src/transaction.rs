@@ -61,6 +61,7 @@ use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 use crate::database::Database;
 use crate::error::StorageError;
 use crate::node::{NodeData, NodeId};
+use crate::wal::WalRecord;
 
 /// One stream of snapshot entries, with the next entry peeked.
 struct SnapshotState<'a> {
@@ -1665,15 +1666,18 @@ impl Transaction {
 impl Transaction {
     /// Commits the transaction, applying all buffered writes to the database.
     ///
-    /// This validates the transaction for conflicts, applies all writes through
-    /// the database layer (which handles WAL logging), and flushes to disk.
+    /// This validates the transaction for conflicts, logs all of its writes
+    /// to globals in one WAL batch, applies them through the database layer,
+    /// and flushes to disk.
     ///
     /// # Commit Protocol (Phase 4: Concurrent Transaction Commits)
     ///
     /// 1. Build write set from buffered writes
     /// 2. Atomically validate + record (brief serialization point)
-    /// 3. Apply writes in parallel (grouped by Name)
-    /// 4. Flush (group commit batches concurrent flushes)
+    /// 3. Append the WAL records of every write to a global, followed by
+    ///    `TxnCommit`, with one `append_batch`
+    /// 4. Apply writes in parallel (grouped by Name)
+    /// 5. Flush (group commit batches concurrent flushes)
     ///
     /// The atomic validate+record step prevents race conditions where two
     /// transactions both pass validation before either records their commit.
@@ -1735,6 +1739,53 @@ impl Transaction {
         let txn_id = self.id;
         let start_ts = self.start_timestamp;
 
+        // Log every write to a global, then `TxnCommit`, as one batch before
+        // applying any of them. A `KillSet` is a `Kill` followed by a `Set`
+        // of its key, the order in which it is applied.
+        let global_ops = || {
+            by_name
+                .iter()
+                .filter(|(n, _)| matches!(n, Name::Global(_)))
+                .flat_map(|(n, ops)| ops.iter().map(move |(k, op)| (n, k, op)))
+        };
+        // One record per write, two for a `KillSet`, plus the `TxnCommit`
+        let n_recs = global_ops()
+            .map(|(_, _, op)| match op {
+                WriteOp::KillSet(_) => 2,
+                WriteOp::Set(_) | WriteOp::Delete | WriteOp::KillSubtree => 1,
+            })
+            .sum::<usize>();
+        let wrote_global = n_recs > 0;
+        let buf = Vec::with_capacity(n_recs + usize::from(wrote_global));
+        let mut recs = global_ops().try_fold(buf, |mut recs, (n, k, op)| {
+            let (kill, val) = match op {
+                WriteOp::Set(data) => {
+                    let val = data.value.clone().ok_or_else(|| {
+                        StorageError::InvalidConfiguration(
+                            "Set operation has no value".into(),
+                        )
+                    })?;
+                    (false, Some(val))
+                }
+                WriteOp::KillSubtree | WriteOp::Delete => (true, None),
+                WriteOp::KillSet(val) => (true, Some(val.clone())),
+            };
+            recs.extend(kill.then(|| WalRecord::Kill {
+                txn_id,
+                name: n.clone(),
+                key: k.clone(),
+            }));
+            recs.extend(val.map(|value| WalRecord::Set {
+                txn_id,
+                name: n.clone(),
+                key: k.clone(),
+                value,
+            }));
+            Ok::<_, StorageError>(recs)
+        })?;
+        recs.extend(wrote_global.then_some(WalRecord::TxnCommit { txn_id }));
+        self.db.wal_append_batch(recs).await?;
+
         // Process each Name's writes sequentially, but run Names in parallel
         stream::iter(by_name.into_iter())
             .map(|(name, ops)| {
@@ -1778,8 +1829,9 @@ impl Transaction {
             .try_for_each(|()| future::ready(Ok(())))
             .await?;
 
-        // Flush with transaction ID (group commit batches concurrent flushes)
-        self.db.flush_with_txn(self.id).await?;
+        // Sync the WAL as the sync mode requires and flush (group commit
+        // batches concurrent flushes)
+        self.db.flush().await?;
 
         // Unregister transaction from manager and cleanup old commits
         self.db.txn_manager.complete(self.id).await?;
