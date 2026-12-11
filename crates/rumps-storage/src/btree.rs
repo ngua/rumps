@@ -560,21 +560,6 @@ impl BTree {
             Some(key),
         )
     }
-
-    /// Creates a stream of entries matching a key prefix.
-    ///
-    /// Efficiently iterates entries whose keys start with `prefix`,
-    /// terminating as soon as a non-matching key is encountered. Seeks
-    /// to the prefix position first (O(log n)), then yields matching
-    /// entries until the prefix range ends.
-    pub(crate) fn collect_prefix_at<'a>(
-        &'a self,
-        root: NodeId,
-        prefix: &'a Key,
-        dir: Dir,
-    ) -> impl Stream<Item = Result<(Key, Value)>> + Send + 'a {
-        self.collect_prefix_internal(root, prefix, dir)
-    }
 }
 
 // Public utilities
@@ -1898,28 +1883,6 @@ impl BTree {
         found
     }
 
-    /// Advances the cursor within a prefix range, returning the next
-    /// entry. `None` signals exhaustion or prefix termination.
-    async fn prefix_advance(
-        cursor: &mut Cursor<'_>,
-        prefix: &Key,
-        dir: Dir,
-    ) -> Option<Result<(Key, Value)>> {
-        let entry = match dir {
-            Dir::Forward => cursor.advance().await,
-            Dir::Reverse => cursor.advance_back().await,
-        };
-        // Both directions start inside the prefix range, so the first key
-        // outside it ends the scan
-        match entry {
-            Err(e) => Some(Err(e)),
-            Ok(Some((key, data))) if key.starts_with(prefix) => {
-                Some(Ok((key, Arc::unwrap_or_clone(data))))
-            }
-            Ok(_) => None,
-        }
-    }
-
     /// Internal COLLECT operation returning a stream of key-value pairs.
     ///
     /// Uses a `Cursor` for `O(1)` amortized iteration instead of per-entry
@@ -1986,68 +1949,6 @@ impl BTree {
                 }
             }
         })
-    }
-
-    /// Internal implementation for prefix-based collection with early
-    /// termination. Uses a `Cursor` for `O(1)` amortized iteration.
-    ///
-    /// For `Dir::Forward`: seeks to `prefix`, advances forward, stops
-    /// when `!key.starts_with(prefix)`. For `Dir::Reverse`: seeks back to
-    /// the last key under `prefix` with `Seek::Past`, and advances
-    /// backward with the same termination check.
-    fn collect_prefix_internal<'a>(
-        &'a self,
-        root: NodeId,
-        prefix: &'a Key,
-        dir: Dir,
-    ) -> impl Stream<Item = Result<(Key, Value)>> + Send + 'a {
-        futures::stream::unfold(
-            CollectState::NeedSeek,
-            move |state| async move {
-                match state {
-                    CollectState::Done => None,
-                    CollectState::NeedSeek => {
-                        let res = match dir {
-                            Dir::Forward => {
-                                Cursor::seek(self, root, Seek::At(prefix)).await
-                            }
-                            Dir::Reverse => {
-                                Cursor::seek_back(
-                                    self,
-                                    root,
-                                    Seek::Past(prefix),
-                                )
-                                .await
-                            }
-                        };
-                        match res {
-                            Err(e) => Some((Err(e), CollectState::Done)),
-                            Ok(mut cur) => {
-                                Self::prefix_advance(&mut cur, prefix, dir)
-                                    .await
-                                    .map(|item| match item {
-                                        Ok(v) => (
-                                            Ok(v),
-                                            CollectState::Scanning(Box::new(
-                                                cur,
-                                            )),
-                                        ),
-                                        Err(e) => (Err(e), CollectState::Done),
-                                    })
-                            }
-                        }
-                    }
-                    CollectState::Scanning(mut cur) => {
-                        Self::prefix_advance(&mut cur, prefix, dir).await.map(
-                            |item| match item {
-                                Ok(v) => (Ok(v), CollectState::Scanning(cur)),
-                                Err(e) => (Err(e), CollectState::Done),
-                            },
-                        )
-                    }
-                }
-            },
-        )
     }
 
     /// Finds the leftmost (smallest) key in the subtree rooted at `node_id`.

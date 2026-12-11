@@ -1643,7 +1643,7 @@ mod tests {
 
     #[cfg(test)]
     mod cursor_tests {
-        use rumps_types::{Dir, Key, Subscript};
+        use rumps_types::{Key, Subscript};
 
         use super::*;
 
@@ -1956,12 +1956,15 @@ mod tests {
             );
             assert_eq!(order(key![], None).await, Some(Subscript::from(0)));
 
-            let rev: Vec<Key> = bt
-                .collect_prefix_at(r, &key![7, true], Dir::Reverse)
-                .map_ok(|(k, _)| k)
-                .try_collect()
+            let prefix = key![7, true];
+            let mut c = Cursor::seek_back(&bt, r, Seek::Past(&prefix))
                 .await
                 .unwrap();
+            let rev: Vec<Key> = collect_bwd(&mut c)
+                .await
+                .into_iter()
+                .take_while(|k| k.starts_with(&prefix))
+                .collect();
             assert_eq!(rev, vec![key![7, true, "a"], key![7, true]]);
         }
 
@@ -2287,17 +2290,33 @@ mod tests {
             r
         }
 
+        /// The keys under `prefix` in `dir`: a cursor seeked to the start
+        /// of the prefix range, `Seek::At` forward and `Seek::Past` back,
+        /// advanced until the first key outside the prefix.
         async fn collect_prefix_keys(
             bt: &BTree,
             root: NodeId,
             prefix: &Key,
             dir: Dir,
         ) -> Vec<Key> {
-            bt.collect_prefix_at(root, prefix, dir)
-                .map_ok(|(k, _)| k)
-                .try_collect()
-                .await
-                .unwrap()
+            let mut cur = match dir {
+                Dir::Forward => Cursor::seek(bt, root, Seek::At(prefix)).await,
+                Dir::Reverse => {
+                    Cursor::seek_back(bt, root, Seek::Past(prefix)).await
+                }
+            }
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some((k, _)) = match dir {
+                Dir::Forward => cur.advance().await,
+                Dir::Reverse => cur.advance_back().await,
+            }
+            .unwrap()
+            .filter(|(k, _)| k.starts_with(prefix))
+            {
+                out.push(k);
+            }
+            out
         }
 
         #[tokio::test]
