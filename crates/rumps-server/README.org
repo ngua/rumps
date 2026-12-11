@@ -199,7 +199,7 @@ async fn main() -> client::Result<()> {
     let name = client.get("PATIENT", &key![1, "NAME"]).await?;
     assert_eq!(name, Some(value!("Alice")));
 
-    // collect streams (Key, Option<Value>) pairs as NDJSON; results arrive
+    // collect streams (Key, Value) pairs as NDJSON; results arrive
     // in sorted key order. Backpressure is handled by TCP flow control.
     let names: Vec<_> = client
         .collect("PATIENT", Scan::full(), None)
@@ -207,7 +207,7 @@ async fn main() -> client::Result<()> {
         .try_filter_map(|(k, v)| {
             let name = Subscript::from("NAME");
             let out = (k.len() == 2 && k.get(1) == Some(&name))
-                .then(|| v.as_ref().and_then(|v| v.as_string().map(str::to_uppercase)))
+                .then(|| v.as_string().map(str::to_uppercase))
                 .flatten();
             future::ready(Ok(out))
         })

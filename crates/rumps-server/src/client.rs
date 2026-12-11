@@ -68,9 +68,9 @@ impl Error {
 /// Convenience alias for `Result<T, client::Error>`.
 pub type Result<T> = result::Result<T, Error>;
 
-/// A boxed stream of `(Key, Option<Value>)` pairs from a `collect` operation.
-pub type Entries =
-    Pin<Box<dyn Stream<Item = Result<(Key, Option<Value>)>> + Send>>;
+/// A boxed stream of `(Key, Value)` pairs from a `collect` operation, one
+/// for each key that has a value.
+pub type Entries = Pin<Box<dyn Stream<Item = Result<(Key, Value)>> + Send>>;
 
 /// Shared RPC plumbing used by both [`Client`] and [`Txn`].
 #[derive(Clone)]
@@ -127,11 +127,11 @@ impl RpcHandle {
             Box<dyn Stream<Item = result::Result<bytes::Bytes, Error>> + Send>,
         >;
 
-        type Entry = (Key, Option<Value>);
+        type Entry = (Key, Value);
 
         fn parse(line: &[u8]) -> Result<Entry> {
             let e: CollectEntry = serde_json::from_slice(line)?;
-            Ok((Key::from(e.key), e.value.map(Value::from)))
+            Ok((Key::from(e.key), Value::from(e.value)))
         }
 
         fn take_line(buf: &mut BytesMut) -> Result<Option<Entry>> {
@@ -865,7 +865,7 @@ struct QueryResp {
 #[derive(Deserialize)]
 struct CollectEntry {
     key: wire::Key,
-    value: Option<wire::Value>,
+    value: wire::Value,
 }
 
 #[derive(Deserialize)]

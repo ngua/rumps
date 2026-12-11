@@ -587,8 +587,8 @@ impl NdjsonStream {
     }
 }
 
-/// Sending half of an NDJSON channel; serializes `(Key, Option<Value>)`
-/// pairs to newline-delimited JSON bytes.
+/// Sending half of an NDJSON channel; serializes `(Key, Value)` pairs to
+/// newline-delimited JSON bytes.
 ///
 /// An alternative to this could be `async_stream`, but that's a fairly
 /// heavy dep and the channel approach works fine as well, despite a bit
@@ -598,7 +598,7 @@ pub(crate) struct NdjsonSender(mpsc::Sender<Result<Bytes, Error>>);
 #[derive(Serialize)]
 struct CollectEntry {
     key: Key,
-    value: Option<Value>,
+    value: Value,
 }
 
 impl NdjsonSender {
@@ -608,12 +608,8 @@ impl NdjsonSender {
     where
         F: Future<Output = Result<S, E>>,
         E: Into<Error>,
-        S: Stream<
-                Item = Result<
-                    (rumps_types::Key, Option<rumps_types::Value>),
-                    E,
-                >,
-            > + Send,
+        S: Stream<Item = Result<(rumps_types::Key, rumps_types::Value), E>>
+            + Send,
     {
         match fut.await {
             Ok(s) => {
@@ -621,7 +617,7 @@ impl NdjsonSender {
                 let err = s
                     .map(|r| {
                         r.map_err(Into::into).and_then(|(k, v)| {
-                            Self::encode(Key::from(k), v.map(Value::from))
+                            Self::encode(Key::from(k), Value::from(v))
                         })
                     })
                     .try_for_each(|bytes| {
@@ -644,7 +640,7 @@ impl NdjsonSender {
         }
     }
 
-    fn encode(k: Key, v: Option<Value>) -> Result<Bytes, Error> {
+    fn encode(k: Key, v: Value) -> Result<Bytes, Error> {
         serde_json::to_vec(&CollectEntry { key: k, value: v })
             .map(|mut buf| {
                 buf.push(b'\n');

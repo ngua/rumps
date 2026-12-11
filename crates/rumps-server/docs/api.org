@@ -246,7 +246,7 @@ When there are no more keys: ={"next": null}=
 
 ** =global.collect=
 
-Streams all matching entries as NDJSON (=application/x-ndjson=). Each line is a JSON object with =key= and =value= fields. Nodes without a value have =null= for =value=. The JSON POST body accepts an API similar to the native =rumps= crate implementation of =collect= (see below).
+Streams all matching entries as NDJSON (=application/x-ndjson=). Each line is a JSON object with =key= and =value= fields. The JSON POST body accepts an API similar to the native =rumps= crate implementation of =collect= (see below).
 
 Minimal request (full forward scan):
 
@@ -289,11 +289,7 @@ Each NDJSON line:
 {"key": [123.0, "NAME"], "value": "Alice"}
 #+end_src
 
-Structural nodes (nodes that have descendants but no value of their own) appear with =null=:
-
-#+begin_src json
-{"key": [123.0], "value": null}
-#+end_src
+Only keys that have a value are streamed, so =value= is never =null=; a key that has descendants but no value of its own produces no line.
 
 ** =global.list=
 

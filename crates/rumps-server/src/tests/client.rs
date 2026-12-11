@@ -448,7 +448,7 @@ async fn txn_collect_streaming() {
 
     assert_eq!(entries.len(), 3);
     assert_eq!(entries[0].0, key![1.0]);
-    assert_eq!(entries[0].1, Some(Value::String("a".into())));
+    assert_eq!(entries[0].1, Value::String("a".into()));
     assert_eq!(entries[1].0, key![2.0]);
     assert_eq!(entries[2].0, key![3.0]);
 
@@ -491,8 +491,8 @@ async fn convenience_collect() {
     let entries: Vec<_> = stream.try_collect().await.unwrap();
 
     assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].1, Some(Value::Integer(10)));
-    assert_eq!(entries[1].1, Some(Value::Integer(20)));
+    assert_eq!(entries[0].1, Value::Integer(10));
+    assert_eq!(entries[1].1, Value::Integer(20));
 
     c.close().await.unwrap();
 }
@@ -622,14 +622,9 @@ async fn local_collect() {
     let stream = locals.collect("X", Scan::default(), None).await.unwrap();
     let entries: Vec<_> = stream.try_collect().await.unwrap();
 
-    // Root node of the local tree (empty key, no value) is included in the scan
-    assert_eq!(entries.len(), 3);
-    assert_eq!(entries[0].0, Key::new());
-    assert_eq!(entries[0].1, None);
-    assert_eq!(entries[1].0, key![1.0]);
-    assert_eq!(entries[1].1, Some(Value::Integer(10)));
-    assert_eq!(entries[2].0, key![2.0]);
-    assert_eq!(entries[2].1, Some(Value::Integer(20)));
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0], (key![1.0], Value::Integer(10)));
+    assert_eq!(entries[1], (key![2.0], Value::Integer(20)));
 
     c.close().await.unwrap();
 }
@@ -693,7 +688,7 @@ mod ndjson {
         reqwest::Response::from(http_resp)
     }
 
-    async fn collect(resp: reqwest::Response) -> Vec<(Key, Option<Value>)> {
+    async fn collect(resp: reqwest::Response) -> Vec<(Key, Value)> {
         RpcHandle::ndjson(resp).try_collect().await.unwrap()
     }
 
@@ -707,9 +702,9 @@ mod ndjson {
         let entries = collect(resp).await;
 
         assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0], (key![1.0], Some(Value::Integer(10))));
-        assert_eq!(entries[1], (key![2.0], Some(Value::Integer(20))));
-        assert_eq!(entries[2], (key![3.0], Some(Value::Integer(30))));
+        assert_eq!(entries[0], (key![1.0], Value::Integer(10)));
+        assert_eq!(entries[1], (key![2.0], Value::Integer(20)));
+        assert_eq!(entries[2], (key![3.0], Value::Integer(30)));
     }
 
     #[tokio::test]
@@ -722,8 +717,8 @@ mod ndjson {
         let entries = collect(resp).await;
 
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0], (key![1.0], Some(Value::Integer(10))));
-        assert_eq!(entries[1], (key![2.0], Some(Value::Integer(20))));
+        assert_eq!(entries[0], (key![1.0], Value::Integer(10)));
+        assert_eq!(entries[1], (key![2.0], Value::Integer(20)));
     }
 
     #[tokio::test]
@@ -735,8 +730,8 @@ mod ndjson {
         let entries = collect(resp).await;
 
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0], (key![1.0], Some(Value::Integer(10))));
-        assert_eq!(entries[1], (key![2.0], Some(Value::Integer(20))));
+        assert_eq!(entries[0], (key![1.0], Value::Integer(10)));
+        assert_eq!(entries[1], (key![2.0], Value::Integer(20)));
     }
 
     #[tokio::test]
@@ -745,19 +740,6 @@ mod ndjson {
         let entries = collect(resp).await;
 
         assert!(entries.is_empty());
-    }
-
-    #[tokio::test]
-    async fn null_value() {
-        let resp = mock_resp(vec![
-            b"{\"key\":[1.0],\"value\":null}\n",
-            b"{\"key\":[2.0],\"value\":10}\n",
-        ]);
-        let entries = collect(resp).await;
-
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0], (key![1.0], None));
-        assert_eq!(entries[1], (key![2.0], Some(Value::Integer(10))));
     }
 
     #[tokio::test]
@@ -775,16 +757,16 @@ mod ndjson {
 
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].0, key![0.0]);
-        assert_eq!(entries[0].1, Some(Value::Integer(1)));
+        assert_eq!(entries[0].1, Value::Integer(1));
         assert_eq!(
             entries[1].0,
             key![1.0, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
         );
         assert_eq!(
             entries[1].1,
-            Some(Value::String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()))
+            Value::String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into())
         );
         assert_eq!(entries[2].0, key![2.0]);
-        assert_eq!(entries[2].1, Some(Value::Integer(99)));
+        assert_eq!(entries[2].1, Value::Integer(99));
     }
 }

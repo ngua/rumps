@@ -50,6 +50,7 @@ use std::sync::atomic::{self, AtomicU64};
 use std::time::{Duration, Instant};
 use std::{fmt, future, mem};
 
+use futures::Stream;
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use rumps_types::{
     Bounds, DataStatus, Dir, Error, Increment, Key, Name, Result, Scan,
@@ -65,8 +66,8 @@ use crate::wal::WalRecord;
 
 /// One stream of snapshot entries, with the next entry peeked.
 struct SnapshotState<'a> {
-    stream: BoxStream<'a, Result<(Key, Option<Value>)>>,
-    next: Option<(Key, Option<Value>)>,
+    stream: BoxStream<'a, Result<(Key, Value)>>,
+    next: Option<(Key, Value)>,
     error: Option<Error>,
     done: bool,
 }
@@ -192,7 +193,7 @@ impl MergeState<'_> {
     }
 
     /// Yields the next merged entry.
-    async fn next(&mut self) -> Option<Result<(Key, Option<Value>)>> {
+    async fn next(&mut self) -> Option<Result<(Key, Value)>> {
         let mut out = None;
         let mut again = Some(());
         while again.take().is_some() {
@@ -255,9 +256,10 @@ impl MergeState<'_> {
                                     if o == Ordering::Equal {
                                         self.snapshot.next = None;
                                     }
-                                    let item = self.buffered.take().and_then(
-                                        |(k, v)| v.map(|v| (k, Some(v))),
-                                    );
+                                    let item = self
+                                        .buffered
+                                        .take()
+                                        .and_then(|(k, v)| v.map(|v| (k, v)));
                                     self.advance_buffered();
                                     again = item.is_none().then_some(());
                                     item.map(Ok)
@@ -1549,30 +1551,33 @@ impl Transaction {
 
     /// Checks the data status of a node within this transaction's context.
     ///
-    /// The status is read from the first two entries with a value at or
-    /// beneath `key` in the merged view of `collect`, so it agrees with
-    /// every other read: a buffered kill hides the snapshot entries under
-    /// it, a buffered `Delete` hides only the snapshot value at its own key,
-    /// and a buffered `Set` or `KillSet` contributes its key.
+    /// The status is read from the first two entries at or beneath `key` in
+    /// the merged view of `collect`, so it agrees with every other read: a
+    /// buffered kill hides the snapshot entries under it, a buffered
+    /// `Delete` hides only the snapshot value at its own key, and a buffered
+    /// `Set` or `KillSet` contributes its key.
     pub async fn data(&self, name: &Name, key: &Key) -> Result<DataStatus> {
         let found: Vec<Key> = self
             .merged(name, Scan::forward(key.clone()..), None)
             .await
             .try_take_while(|(k, _)| future::ready(Ok(k.starts_with(key))))
-            .try_filter_map(|(k, v)| future::ready(Ok(v.map(|_| k))))
+            .map_ok(|(k, _)| k)
             .take(2)
             .try_collect()
             .await?;
 
         let has_val = found.first().is_some_and(|k| k == key);
+
         let has_desc = found.iter().any(|k| k != key);
 
-        Ok(match (has_val, has_desc) {
+        let status = match (has_val, has_desc) {
             (true, true) => DataStatus::Both,
             (true, false) => DataStatus::HasValue,
             (false, true) => DataStatus::HasDescendants,
             (false, false) => DataStatus::NoData,
-        })
+        };
+
+        Ok(status)
     }
 
     /// Returns the next full key in lexicographic order (MUMPS `$QUERY`).
@@ -1580,8 +1585,8 @@ impl Transaction {
     /// Unlike `$ORDER` which returns the next subscript at a specific level,
     /// `$QUERY` returns the complete path to the next node with a value.
     ///
-    /// This is the first entry with a value after `after` in the merged
-    /// view of `collect`.
+    /// This is the key of the first entry after `after` in the merged view
+    /// of `collect`.
     pub async fn query(
         &self,
         name: &Name,
@@ -1591,7 +1596,7 @@ impl Transaction {
             after.map_or(Bound::Unbounded, |a| Bound::Excluded(a.clone()));
         self.merged(name, Scan::forward((start, Bound::Unbounded)), None)
             .await
-            .try_filter_map(|(k, v)| future::ready(Ok(v.map(|_| k))))
+            .map_ok(|(k, _)| k)
             .try_next()
             .await
     }
@@ -1601,9 +1606,9 @@ impl Transaction {
     /// Unlike `$QUERY` which returns the full key path, `$ORDER` returns just
     /// the next subscript value at the level defined by `prefix`.
     ///
-    /// This is the subscript of the first entry with a value under `prefix`
-    /// in the merged view of `collect`, after `prefix + [after]` and all of
-    /// its descendants.
+    /// This is the subscript of the first entry under `prefix` in the merged
+    /// view of `collect`, after `prefix + [after]` and all of its
+    /// descendants.
     pub async fn order(
         &self,
         name: &Name,
@@ -1629,14 +1634,15 @@ impl Transaction {
             .merged(name, scan, past)
             .await
             .try_take_while(|(k, _)| future::ready(Ok(k.starts_with(prefix))))
-            .try_filter_map(|(k, v)| future::ready(Ok(v.map(|_| k))))
+            .map_ok(|(k, _)| k)
             .try_next()
             .await?
             .and_then(|k| k.get(prefix.len()).cloned()))
     }
 
-    /// Creates a stream of `(Key, Option<Value>)` entries within this
-    /// transaction's context.
+    /// Creates a stream of `(Key, Value)` entries within this transaction's
+    /// context, one for each key that has a value; a key that only has
+    /// descendants yields no entry.
     ///
     /// The stream merges the writes buffered for `name` with the snapshot.
     /// A buffered write at a key replaces the snapshot entry there, and a
@@ -1650,11 +1656,7 @@ impl Transaction {
         &'a self,
         name: &'a Name,
         scan: impl Into<Scan>,
-    ) -> Result<
-        impl futures::stream::Stream<Item = Result<(Key, Option<Value>)>>
-        + Send
-        + 'a,
-    > {
+    ) -> Result<impl Stream<Item = Result<(Key, Value)>> + Send + 'a> {
         Ok(self.merged(name, scan.into(), None).await)
     }
 }
@@ -1970,7 +1972,7 @@ impl Transaction {
         name: &'a Name,
         scan: Scan,
         past: Option<Key>,
-    ) -> BoxStream<'a, Result<(Key, Option<Value>)>> {
+    ) -> BoxStream<'a, Result<(Key, Value)>> {
         let guard = Arc::clone(&self.writes).read_owned().await;
         let writes = OwnedRwLockReadGuard::try_map(guard, |w| w.get(name)).ok();
         let dir = scan.dir();
@@ -2707,7 +2709,6 @@ mod tests {
     }
 
     mod merge_direction {
-        use std::future;
         use std::ops::Bound;
 
         use futures::TryStreamExt;
@@ -2742,7 +2743,7 @@ mod tests {
                 let keys: Vec<Key> = txn
                     .collect(&name, scan)
                     .await?
-                    .try_filter_map(|(k, v)| future::ready(Ok(v.map(|_| k))))
+                    .map_ok(|(k, _)| k)
                     .try_collect()
                     .await?;
                 Ok(keys)
@@ -2804,9 +2805,7 @@ mod tests {
                     let keys: Vec<Key> = txn
                         .collect(&name, Scan::reverse(..))
                         .await?
-                        .try_filter_map(|(k, v)| {
-                            future::ready(Ok(v.map(|_| k)))
-                        })
+                        .map_ok(|(k, _)| k)
                         .try_collect()
                         .await?;
                     Ok(keys)
@@ -2828,9 +2827,7 @@ mod tests {
                     let keys: Vec<Key> = txn
                         .collect(&name, Scan::reverse(..))
                         .await?
-                        .try_filter_map(|(k, v)| {
-                            future::ready(Ok(v.map(|_| k)))
-                        })
+                        .map_ok(|(k, _)| k)
                         .try_collect()
                         .await?;
                     Ok(keys)
@@ -2852,9 +2849,6 @@ mod tests {
                     let vs: Vec<(Key, Value)> = txn
                         .collect(&name, Scan::reverse(..))
                         .await?
-                        .try_filter_map(|(k, v)| {
-                            future::ready(Ok(v.map(|val| (k, val))))
-                        })
                         .try_collect()
                         .await?;
                     Ok(vs)
@@ -2883,9 +2877,7 @@ mod tests {
                     let keys: Vec<Key> = txn
                         .collect(&name, scan)
                         .await?
-                        .try_filter_map(|(k, v)| {
-                            future::ready(Ok(v.map(|_| k)))
-                        })
+                        .map_ok(|(k, _)| k)
                         .try_collect()
                         .await?;
                     Ok(keys)
@@ -2910,9 +2902,7 @@ mod tests {
                     let keys: Vec<Key> = txn
                         .collect(&name, Scan::reverse(key![3]..=key![8]))
                         .await?
-                        .try_filter_map(|(k, v)| {
-                            future::ready(Ok(v.map(|_| k)))
-                        })
+                        .map_ok(|(k, _)| k)
                         .try_collect()
                         .await?;
                     Ok(keys)
@@ -2929,8 +2919,6 @@ mod tests {
     /// Tests for kill ordering within the write buffer: a kill removes the
     /// writes it supersedes, and reads hide the snapshot entries it covers.
     mod kill_ordering {
-        use std::future;
-
         use futures::TryStreamExt;
         use rumps_types::{
             DataStatus, Key, Name, Scan, Subscript, Value, global, key, value,
@@ -2954,7 +2942,7 @@ mod tests {
             db
         }
 
-        /// Every entry of `name` with a value that `txn` sees over `scan`.
+        /// Every entry of `name` that `txn` sees over `scan`.
         async fn txn_entries(
             txn: &Transaction,
             name: &Name,
@@ -2963,22 +2951,16 @@ mod tests {
             txn.collect(name, scan)
                 .await
                 .unwrap()
-                .try_filter_map(|(k, v)| {
-                    future::ready(Ok(v.map(|val| (k, val))))
-                })
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap()
         }
 
-        /// Every committed entry of `name` with a value.
+        /// Every committed entry of `name`.
         async fn db_entries(db: &Database, name: &Name) -> Vec<(Key, Value)> {
             db.collect(name, Scan::forward(..))
                 .await
                 .unwrap()
-                .try_filter_map(|(k, v)| {
-                    future::ready(Ok(v.map(|val| (k, val))))
-                })
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap()

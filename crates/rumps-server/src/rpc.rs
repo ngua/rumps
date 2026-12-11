@@ -1430,45 +1430,6 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn global_collect_null_value_for_structural_node() {
-            let state = test_state().await;
-            let sess = create_session(&state);
-
-            seed_global(
-                &state,
-                &sess,
-                "TREE",
-                &[(json!([100, "NAME"]), json!("Alice"))],
-            )
-            .await;
-
-            let lines = collect_lines(
-                rpc(
-                    &state,
-                    &sess,
-                    json!({"op": "global.collect", "name": "TREE"}),
-                )
-                .await,
-            )
-            .await;
-
-            let structural: Vec<_> =
-                lines.iter().filter(|l| l["value"].is_null()).collect();
-            let leaf: Vec<_> =
-                lines.iter().filter(|l| !l["value"].is_null()).collect();
-
-            assert_eq!(leaf.len(), 1);
-            assert_eq!(
-                *leaf[0],
-                json!({"key": [100.0, "NAME"], "value": "Alice"})
-            );
-            structural.iter().for_each(|s| {
-                assert!(s["value"].is_null());
-                assert!(s["key"].is_array());
-            });
-        }
-
-        #[tokio::test]
         async fn global_collect_within_transaction() {
             let state = test_state().await;
             let sess = create_session(&state);

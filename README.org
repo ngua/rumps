@@ -167,7 +167,7 @@ RUMPS is experimental and under active development. For production systems that 
       let status = db.data(&patients, &key![1]).await?;
       assert_eq!(status, DataStatus::HasDescendants);
 
-      // `collect`: stream `(Key, Option<Value>)` pairs in sorted key order
+      // `collect`: stream `(Key, Value)` pairs in sorted key order
       // (sorting is inherent to RUMPS data storage);
       // use standard stream combinators to filter/transform
       let names: Vec<String> = db
@@ -175,7 +175,7 @@ RUMPS is experimental and under active development. For production systems that 
           .await?
           .try_filter_map(|(k, v)| {
               let out = (k.len() == 2 && k.get(1) == Some(&subscript!("NAME")))
-                  .then(|| v.as_ref()?.as_str().map(str::to_uppercase))
+                  .then(|| v.as_string().map(str::to_uppercase))
                   .flatten();
               std::future::ready(Ok(out))
           })
@@ -288,13 +288,13 @@ async fn main() -> client::Result<()> {
     let name = client.get("PATIENT", &key![1, "NAME"]).await?;
     assert_eq!(name, Some(value!("Alice")));
 
-    // collect streams (Key, Option<Value>) pairs in sorted key order
+    // collect streams (Key, Value) pairs in sorted key order
     let names: Vec<_> = client
         .collect("PATIENT", rumps_types::Scan::full(), None)
         .await?
         .try_filter_map(|(k, v)| {
             let out = (k.len() == 2 && k.get(1) == Some(&subscript!("NAME")))
-                .then(|| v.as_ref()?.as_string().map(str::to_uppercase))
+                .then(|| v.as_string().map(str::to_uppercase))
                 .flatten();
             std::future::ready(Ok(out))
         })

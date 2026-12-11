@@ -116,10 +116,9 @@ use std::sync::Arc;
 use std::sync::atomic::{self, AtomicBool};
 
 use fs2::FileExt;
-use futures::future;
 use futures::stream::{self, Stream, StreamExt, TryStreamExt};
 use rumps_types::{
-    DataStatus, Dir, Increment, Key, Name, Result, Scan, Subscript, Value,
+    DataStatus, Increment, Key, Name, Result, Scan, Subscript, Value,
 };
 use tokio::sync::RwLock;
 
@@ -979,9 +978,10 @@ impl Database {
     /// Creates a stream of entries from the tree (RUMPS `$COLLECT`).
     ///
     /// This is a RUMPS extension providing stream-based iteration.
-    /// Returns a stream of `(Key, Option<Value>)` pairs; use standard
-    /// stream combinators (`.filter()`, `.map()`, etc.) for filtering
-    /// and transformation. Read-only operation; no WAL logging.
+    /// Returns a stream of `(Key, Value)` pairs, one for each key that has a
+    /// value; a key that only has descendants yields no pair. Use standard
+    /// stream combinators (`.filter()`, `.map()`, etc.) for filtering and
+    /// transformation. Read-only operation; no WAL logging.
     ///
     /// # Examples
     ///
@@ -989,8 +989,7 @@ impl Database {
     /// # tokio_test::block_on(async {
     /// use rumps_storage::Database;
     /// use rumps_types::{local, key, Scan, Value};
-    /// use futures::stream::StreamExt;
-    /// use futures::{future, TryStreamExt};
+    /// use futures::TryStreamExt;
     ///
     /// let db = Database::in_memory()?;
     /// let name = local!("DATA");
@@ -998,12 +997,12 @@ impl Database {
     /// db.set(&name, &key![1, "B"], Value::from("y")).await?;
     /// db.set(&name, &key![2, "A"], Value::from("z")).await?;
     ///
-    /// // Collect entries with values
+    /// // `{1}` and `{2}` have descendants but no value, so they are skipped
     /// let results: Vec<_> = db.collect(&name, Scan::forward(..)).await?
-    ///     .try_filter(|(_, v)| future::ready(v.is_some()))
     ///     .try_collect()
     ///     .await?;
     /// assert_eq!(results.len(), 3);
+    /// assert_eq!(results[0], (key![1, "A"], Value::from("x")));
     /// # Ok::<(), rumps_storage::Error>(())
     /// # });
     /// ```
@@ -1011,14 +1010,13 @@ impl Database {
         &self,
         name: &Name,
         scan: impl Into<Scan>,
-    ) -> Result<impl Stream<Item = Result<(Key, Option<Value>)>> + Send + '_>
-    {
+    ) -> Result<impl Stream<Item = Result<(Key, Value)>> + Send + '_> {
         let opt_root = self.get_root(name).await?;
         let s = match opt_root {
             Some(root) => self
                 .btree
                 .collect_at(root, scan.into(), None)
-                .map(|r| r.map(|(k, v)| (k, Some(v))).map_err(Into::into))
+                .err_into()
                 .boxed(),
             None => stream::empty().boxed(),
         };
@@ -1036,14 +1034,13 @@ impl Database {
         name: &Name,
         key: Key,
         end: Bound<Key>,
-    ) -> Result<impl Stream<Item = Result<(Key, Option<Value>)>> + Send + '_>
-    {
+    ) -> Result<impl Stream<Item = Result<(Key, Value)>> + Send + '_> {
         let opt_root = self.get_root(name).await?;
         let s = match opt_root {
             Some(root) => self
                 .btree
                 .collect_past_at(root, key, end)
-                .map(|r| r.map(|(k, v)| (k, Some(v))).map_err(Into::into))
+                .err_into()
                 .boxed(),
             None => stream::empty().boxed(),
         };
@@ -1319,36 +1316,6 @@ impl Database {
             }
             _ => Ok(()),
         }
-    }
-
-    /// Creates a stream of entries matching a key prefix.
-    ///
-    /// This method is optimized for prefix-based queries: it seeks directly
-    /// to the prefix position and **stops iteration** as soon as a key is
-    /// encountered that doesn't start with the prefix.
-    ///
-    /// # Parameters
-    ///
-    /// * `name` - The variable name (global or local)
-    /// * `prefix` - The key prefix to match
-    /// * `dir` - Iteration direction (`Forward` or `Reverse`)
-    pub(crate) async fn collect_prefix<'a>(
-        &'a self,
-        name: &'a Name,
-        prefix: &'a Key,
-        dir: Dir,
-    ) -> Result<impl Stream<Item = Result<(Key, Option<Value>)>> + Send + 'a>
-    {
-        let opt_root = self.get_root(name).await?;
-        let s = match opt_root {
-            Some(root) => self
-                .btree
-                .collect_prefix_at(root, prefix, dir)
-                .map(|r| r.map(|(k, v)| (k, Some(v))).map_err(Into::into))
-                .boxed(),
-            None => stream::empty().boxed(),
-        };
-        Ok(s)
     }
 
     /// Flushes all dirty pages and metadata to disk.
@@ -2408,7 +2375,6 @@ async fn collect_batch(
     let entries: Vec<(Key, Value)> = db
         .collect(name, start)
         .await?
-        .try_filter_map(|(k, v)| future::ready(Ok(v.map(|val| (k, val)))))
         .take(batch_sz)
         .try_collect()
         .await?;

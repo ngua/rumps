@@ -16,7 +16,7 @@ use criterion::{
     BatchSize, Criterion, Throughput, black_box, criterion_group,
     criterion_main,
 };
-use futures::{StreamExt, TryStreamExt, future};
+use futures::{StreamExt, TryStreamExt};
 use rumps_storage::{Database, Increment, SyncMode, Transaction};
 use rumps_types::{Name, Scan, Value, global, key, local, value};
 use tempfile::TempDir;
@@ -440,7 +440,7 @@ fn bench_collect(c: &mut Criterion) {
                             let vals: Vec<Value> = txn
                                 .collect(&n, None)
                                 .await?
-                                .try_filter_map(|(_, v)| future::ready(Ok(v)))
+                                .map_ok(|(_, v)| v)
                                 .try_collect()
                                 .await?;
                             black_box(vals.len());
@@ -485,7 +485,7 @@ fn bench_collect_10k(c: &mut Criterion) {
                             let vals: Vec<Value> = txn
                                 .collect(&n, None)
                                 .await?
-                                .try_filter_map(|(_, v)| future::ready(Ok(v)))
+                                .map_ok(|(_, v)| v)
                                 .try_collect()
                                 .await?;
                             black_box(vals.len());
@@ -533,7 +533,7 @@ fn bench_collect_range(c: &mut Criterion) {
                             let vals: Vec<Value> = txn
                                 .collect(&n2, scan)
                                 .await?
-                                .try_filter_map(|(_, v)| future::ready(Ok(v)))
+                                .map_ok(|(_, v)| v)
                                 .try_collect()
                                 .await?;
                             black_box(vals.len());
@@ -577,7 +577,7 @@ fn bench_collect_reverse(c: &mut Criterion) {
                             let vals: Vec<Value> = txn
                                 .collect(&n2, Scan::reverse(..))
                                 .await?
-                                .try_filter_map(|(_, v)| future::ready(Ok(v)))
+                                .map_ok(|(_, v)| v)
                                 .try_collect()
                                 .await?;
                             black_box(vals.len());
@@ -625,7 +625,7 @@ fn bench_collect_reverse_range(c: &mut Criterion) {
                             let vals: Vec<Value> = txn
                                 .collect(&n2, scan)
                                 .await?
-                                .try_filter_map(|(_, v)| future::ready(Ok(v)))
+                                .map_ok(|(_, v)| v)
                                 .try_collect()
                                 .await?;
                             black_box(vals.len());

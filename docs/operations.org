@@ -187,7 +187,7 @@ assert_eq!(v, value!(1));
 #+end_src
 
 * =collect=
-=collect= takes a =Scan= (which keys to visit, in which direction) and produces a stream of =(Key, Option<Value>)= pairs. Results are in key order according to the scan direction: ascending for =Forward=, descending for =Reverse=. Use standard stream combinators (=.filter()=, =.map()=, =.try_filter_map()=, etc.) for filtering and transformation.
+=collect= takes a =Scan= (which keys to visit, in which direction) and produces a stream of =(Key, Value)= pairs, one for each key that has a value; a key that only has descendants yields no pair. Results are in key order according to the scan direction: ascending for =Forward=, descending for =Reverse=. Use standard stream combinators (=.filter()=, =.map()=, =.try_filter_map()=, etc.) for filtering and transformation.
 
 *This is a RUMPS extension*; traditional MUMPS doesn't have this. Instead, you'd write imperative loops with =@ORDER=. RUMPS provides =collect= as a declarative, stream-based alternative that's more idiomatic for Rust and modern programming.
 
@@ -258,7 +258,7 @@ while let Some(item) = stream.next().await {
 }
 
 // Or collect to Vec directly (needs `futures::TryStreamExt`)
-let all: Vec<(Key, Option<Value>)> = db
+let all: Vec<(Key, Value)> = db
     .collect(&global!("X"), Scan::forward(..))
     .await?
     .try_collect()
@@ -272,7 +272,7 @@ use futures::TryStreamExt;
 
 // Assuming ^SENSOR{1} through ^SENSOR{1000} exist.
 // Collect only keys 100..200 (half-open: includes 100, excludes 200)
-let vals: Vec<Option<Value>> = db
+let vals: Vec<Value> = db
     .collect(&global!("SENSOR"), Scan::forward(key![100]..key![200]))
     .await?
     .map_ok(|(_, v)| v)
@@ -280,7 +280,7 @@ let vals: Vec<Option<Value>> = db
     .await?;
 
 // Closed range: includes both endpoints
-let vals: Vec<Option<Value>> = db
+let vals: Vec<Value> = db
     .collect(&global!("SENSOR"), Scan::forward(key![100]..=key![200]))
     .await?
     .map_ok(|(_, v)| v)
@@ -322,7 +322,7 @@ let names: Vec<String> = db
     .await?
     .try_filter_map(|(k, v)| {
         let out = (k.len() == 2 && k.get(1) == Some(&subscript!("NAME")))
-            .then(|| v.as_ref()?.as_str().map(str::to_owned))
+            .then(|| v.as_string().map(str::to_owned))
             .flatten();
         std::future::ready(Ok(out))
     })
@@ -346,7 +346,7 @@ let names: Vec<String> = db
             && k.get(0).and_then(|s| s.as_i64()).is_some_and(|id| id > 1)
             && k.get(1) == Some(&subscript!("NAME"));
         let out = ok
-            .then(|| v.as_ref()?.as_str().map(|s| s.to_uppercase()))
+            .then(|| v.as_string().map(|s| s.to_uppercase()))
             .flatten();
         std::future::ready(Ok(out))
     })
@@ -362,7 +362,7 @@ use rumps_types::Scan;
 use futures::TryStreamExt;
 
 // =try_collect= gathers the stream into a =Vec=
-let vals: Vec<(Key, Option<Value>)> = db
+let vals: Vec<(Key, Value)> = db
     .collect(&global!("P"), Scan::forward(..))
     .await?
     .try_filter(|(k, _)| std::future::ready(k.len() == 2))

@@ -1785,14 +1785,17 @@ impl BTree {
             self.get_internal(root, key),
             self.find_successor_entry(root, key)
         )?;
+
         let desc = succ.is_some_and(|(k, _)| k.starts_with(key));
 
-        Ok(match (val.is_some(), desc) {
+        let status = match (val.is_some(), desc) {
             (false, false) => DataStatus::NoData,
             (true, false) => DataStatus::HasValue,
             (false, true) => DataStatus::HasDescendants,
             (true, true) => DataStatus::Both,
-        })
+        };
+
+        Ok(status)
     }
 
     /// Internal QUERY operation returning the next full key in lexicographic order.
