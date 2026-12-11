@@ -1590,12 +1590,11 @@ mod tests {
             )
             .await;
 
-            // 4 entries: structural root (session prefix node) + 3 leaves
-            assert_eq!(lines.len(), 4);
-            assert_eq!(lines[0], json!({"key": [], "value": null}));
-            assert_eq!(lines[1], json!({"key": [1.0], "value": "x"}));
-            assert_eq!(lines[2], json!({"key": [2.0], "value": "y"}));
-            assert_eq!(lines[3], json!({"key": [3.0], "value": "z"}));
+            // Only the 3 keys that have a value
+            assert_eq!(lines.len(), 3);
+            assert_eq!(lines[0], json!({"key": [1.0], "value": "x"}));
+            assert_eq!(lines[1], json!({"key": [2.0], "value": "y"}));
+            assert_eq!(lines[2], json!({"key": [3.0], "value": "z"}));
         }
 
         #[tokio::test]
@@ -1628,14 +1627,12 @@ mod tests {
             )
             .await;
 
-            // Each session sees its structural root + 1 leaf
-            assert_eq!(l1.len(), 2);
-            assert_eq!(l1[0], json!({"key": [], "value": null}));
-            assert_eq!(l1[1], json!({"key": [1.0], "value": "s1"}));
+            // Each session sees only its own entry
+            assert_eq!(l1.len(), 1);
+            assert_eq!(l1[0], json!({"key": [1.0], "value": "s1"}));
 
-            assert_eq!(l2.len(), 2);
-            assert_eq!(l2[0], json!({"key": [], "value": null}));
-            assert_eq!(l2[1], json!({"key": [1.0], "value": "s2"}));
+            assert_eq!(l2.len(), 1);
+            assert_eq!(l2[0], json!({"key": [1.0], "value": "s2"}));
         }
 
         #[tokio::test]

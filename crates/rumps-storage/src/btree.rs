@@ -1,19 +1,19 @@
+use std::future;
 use std::ops::{Bound, ControlFlow};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{future, mem};
 
 use dashmap::DashMap;
 use futures::stream::FuturesUnordered;
-use futures::{Stream, StreamExt, TryStreamExt};
-use rumps_types::{DataStatus, Dir, Key, Scan, Subscript};
+use futures::{Stream, StreamExt, TryStreamExt, try_join};
+use rumps_types::{DataStatus, Dir, Key, Scan, Subscript, Value};
 use smallvec::SmallVec;
 #[cfg(feature = "debug")]
 use tokio::sync::RwLock;
 
 use crate::engine;
 use crate::error::{Result, StorageError};
-use crate::node::{ChildVec, KeyVec, Node, NodeData, NodeId, ValueVec};
+use crate::node::{ChildVec, KeyVec, Node, NodeId, ValueVec};
 
 /// Conditionally updates B-tree statistics when the `debug` feature is enabled.
 ///
@@ -390,14 +390,13 @@ impl BTree {
         &self,
         root: NodeId,
         key: &Key,
-        value: rumps_types::Value,
+        value: Value,
         _: &crate::TransactionContext,
     ) -> Result<NodeId> {
         // NOTE: BTree doesn't implement transaction logic. Snapshot isolation happens
         // at the Transaction layer (write buffering + read-from-buffer-first).
         // Context is accepted for metadata only (stores `txn_id` for future MVCC).
-        self.set_internal(root, key, NodeData::with_value(value))
-            .await
+        self.set_at_node(root, key, value).await
     }
 
     /// Gets a value from the tree rooted at `root`.
@@ -415,13 +414,13 @@ impl BTree {
         root: NodeId,
         key: &Key,
         _: Option<&crate::TransactionContext>,
-    ) -> Result<Option<rumps_types::Value>> {
+    ) -> Result<Option<Value>> {
         // NOTE: BTree always reads committed state. Snapshot isolation happens at
         // Transaction layer (`Transaction.get()` checks write buffer first, then calls
         // this).
         self.get_internal(root, key)
             .await
-            .map(|opt| opt.and_then(|data| data.value.clone()))
+            .map(|o| o.map(Arc::unwrap_or_clone))
     }
 
     /// Deletes a key and all its descendants from the tree rooted at `root`.
@@ -477,18 +476,6 @@ impl BTree {
     /// Unlike `$ORDER` which returns the next subscript at a level, `$QUERY`
     /// returns the complete path to the next node with a value.
     ///
-    /// # Intermediate Node Skipping
-    ///
-    /// Traditional MUMPS uses a B+-tree where values exist only at leaves,
-    /// so iteration naturally visits only nodes with values. RUMPS uses a
-    /// B-tree where intermediate ancestor nodes are stored explicitly (with
-    /// `has_descendants = true` but `value = None`) to maintain hierarchical
-    /// structure. This method skips such intermediate nodes to match MUMPS
-    /// `$QUERY` semantics.
-    ///
-    /// For example, inserting `key![1, "name"]` creates an intermediate node
-    /// at `key![1]`. Calling `$QUERY` will skip `[1]` and return `[1, "name"]`.
-    ///
     /// Always reads committed state. Transaction context for metadata only.
     ///
     /// # Examples
@@ -504,40 +491,7 @@ impl BTree {
     ) -> Result<Option<Key>> {
         // NOTE: Snapshot isolation at Transaction layer (merges write buffer
         // with committed state).
-        self.query_with_value(root, after).await
-    }
-
-    /// Finds the next key that has a value, skipping intermediate ancestor nodes.
-    ///
-    /// Unlike a B+-tree where all keys at leaves have values, our B-tree stores
-    /// intermediate nodes (ancestors with `has_descendants = true` but no value).
-    /// This method uses `find_*_entry` to get key and data in a single traversal,
-    /// then skips entries without values to match MUMPS `$QUERY` semantics.
-    async fn query_with_value(
-        &self,
-        root: NodeId,
-        after: Option<&Key>,
-    ) -> Result<Option<Key>> {
-        let mut cur = after.cloned();
-        let mut out = None;
-        let mut again = Some(());
-
-        while again.take().is_some() {
-            let entry = match cur.as_ref() {
-                None => self.find_leftmost_entry(root).await?,
-                Some(key) => self.find_successor_entry(root, key).await?,
-            };
-            match entry {
-                None => out = None,
-                Some((key, data)) if data.value.is_some() => out = Some(key),
-                Some((key, _)) => {
-                    cur = Some(key);
-                    again = Some(());
-                }
-            }
-        }
-
-        Ok(out)
+        self.query_internal(root, after).await
     }
 
     /// Returns the next subscript at a specific level (MUMPS `$ORDER`).
@@ -585,7 +539,7 @@ impl BTree {
         root: NodeId,
         scan: Scan,
         _: Option<&crate::TransactionContext>,
-    ) -> impl Stream<Item = Result<(Key, NodeData)>> + Send + '_ {
+    ) -> impl Stream<Item = Result<(Key, Value)>> + Send + '_ {
         self.collect_internal(root, scan, None)
     }
 
@@ -599,7 +553,7 @@ impl BTree {
         root: NodeId,
         key: Key,
         end: Bound<Key>,
-    ) -> impl Stream<Item = Result<(Key, NodeData)>> + Send + '_ {
+    ) -> impl Stream<Item = Result<(Key, Value)>> + Send + '_ {
         self.collect_internal(
             root,
             Scan::forward((Bound::Unbounded, end)),
@@ -618,7 +572,7 @@ impl BTree {
         root: NodeId,
         prefix: &'a Key,
         dir: Dir,
-    ) -> impl Stream<Item = Result<(Key, NodeData)>> + Send + 'a {
+    ) -> impl Stream<Item = Result<(Key, Value)>> + Send + 'a {
         self.collect_prefix_internal(root, prefix, dir)
     }
 }
@@ -1052,7 +1006,7 @@ impl<'a> Cursor<'a> {
     ///     `children[idx]` (the new, post-increment index) leftmost.
     pub(crate) async fn advance(
         &mut self,
-    ) -> Result<Option<(Key, Arc<NodeData>)>> {
+    ) -> Result<Option<(Key, Arc<Value>)>> {
         if self.exhausted {
             Ok(None)
         } else {
@@ -1123,7 +1077,7 @@ impl<'a> Cursor<'a> {
     ///     If the node is a leaf, just decrement (or pop).
     pub(crate) async fn advance_back(
         &mut self,
-    ) -> Result<Option<(Key, Arc<NodeData>)>> {
+    ) -> Result<Option<(Key, Arc<Value>)>> {
         if self.exhausted {
             Ok(None)
         } else {
@@ -1261,52 +1215,14 @@ enum CollectState<'a> {
 
 /// Private utilities for B-tree operations
 impl BTree {
-    /// Internal GET that returns `Arc<NodeData>` (not just `Value`).
-    ///
-    /// Returns an `Arc` for efficient hierarchy navigation - checking
-    /// `has_descendants` flags is much cheaper with `Arc::clone()` than
-    /// cloning the entire `NodeData`.
-    ///
-    /// The public `get_at()` method extracts the value by cloning the
-    /// `Option<Value>` from the `Arc`.
-    ///
-    /// This is pub(crate) so Database can use it to get full NodeData for WAL logging.
+    /// Internal GET that returns the `Arc<Value>` stored in the node, so a
+    /// caller that only inspects the value does not clone it.
     pub(crate) async fn get_internal(
         &self,
         root: NodeId,
         key: &Key,
-    ) -> Result<Option<Arc<NodeData>>> {
+    ) -> Result<Option<Arc<Value>>> {
         self.search_from_node(root, key).await
-    }
-
-    /// Internal SET operation that accepts `NodeData` directly.
-    ///
-    /// Returns the (possibly new) root `NodeId`. The root may change if
-    /// the tree grows due to node splitting.
-    ///
-    /// # Behavior for Existing Keys - Idempotent Merge
-    ///
-    /// If the key already exists, this method MERGES the `NodeData`:
-    /// - `has_descendants`: Performs OR operation (if either old or new is `true`, result is `true`)
-    /// - `value`: Takes new value if provided, otherwise keeps old value
-    ///
-    /// This ensures that:
-    /// 1. Setting `has_descendants = true` is permanent (can't be undone by another set)
-    /// 2. Concurrent ancestor creation is safe (multiple operations can set same ancestor)
-    /// 3. User can update values without losing `has_descendants` flag
-    // Internal method for tests/benchmarks - not part of public API
-    async fn set_internal(
-        &self,
-        root: NodeId,
-        key: &Key,
-        data: NodeData,
-    ) -> Result<NodeId> {
-        // Ensure all ancestors exist with `has_descendants = true`
-        // This is part of the core MUMPS hierarchical semantics
-        let root = self.ensure_ancestors(root, key).await?;
-
-        // Delegate to raw insertion (no hierarchy management)
-        self.set_at_node(root, key, data).await
     }
 
     /// Internal KILL operation that deletes a key and all its descendants.
@@ -1316,13 +1232,7 @@ impl BTree {
     ///
     /// Implements MUMPS `KILL` semantics via single-pass subtree drop.
     ///
-    /// # Previous implementation
-    ///
-    /// Collected every prefix-matching key into a `Vec`, sorted deepest-first,
-    /// then called `delete_key` per key; each deletion was a full root-to-leaf
-    /// traversal plus rebalance. For N matching keys: O(N * log N) tree ops.
-    ///
-    /// # Current approach
+    /// # Algorithm
     ///
     /// A single top-down walk (`remove_prefix_range`) that exploits the fact
     /// that prefix-matching keys form a **contiguous range** in the B-tree's
@@ -1342,9 +1252,10 @@ impl BTree {
     /// wholesale. The bulk of the keys (those inside interior subtrees) are
     /// never individually traversed.
     ///
-    /// After removal, `shrink_root_chain` collapses any empty root chain, and
-    /// `update_ancestors_after_kill` fixes `has_descendants` flags on the
-    /// MUMPS-level ancestors (O(key_depth) lookups).
+    /// After removal, `shrink_root_chain` collapses any empty root chain.
+    /// Nothing outside the removed range is looked up or written: keys that
+    /// only have descendants have no entry, so no other entry can depend on
+    /// what the kill removed.
     async fn kill_internal(
         &self,
         root: NodeId,
@@ -1355,11 +1266,7 @@ impl BTree {
         if removed == 0 {
             Ok(Some(root))
         } else {
-            let new_root = self.shrink_root_chain(root).await?;
-            match new_root {
-                None => Ok(None),
-                Some(r) => self.update_ancestors_after_kill(r, key).await,
-            }
+            self.shrink_root_chain(root).await
         }
     }
 
@@ -1702,7 +1609,7 @@ impl BTree {
         &self,
         left_id: NodeId,
         right_id: NodeId,
-    ) -> Result<Option<(Key, Arc<NodeData>, NodeId)>> {
+    ) -> Result<Option<(Key, Arc<Value>, NodeId)>> {
         let max = 2 * self.min_degree - 1;
 
         // Collect the descent spine: (left, right) at each internal level.
@@ -1744,7 +1651,7 @@ impl BTree {
         });
 
         // Split the merged leaf if it overflowed.
-        let mut pending: Option<(Key, Arc<NodeData>, NodeId)> = {
+        let mut pending: Option<(Key, Arc<Value>, NodeId)> = {
             let n = self.load_node(ll).await?;
             if n.keys.len() > max {
                 drop(n);
@@ -1815,8 +1722,8 @@ impl BTree {
     /// Repeatedly promotes single-child empty root until the root has keys
     /// or the tree is empty.
     ///
-    /// Unlike `check_and_shrink_root` (which handles one level), this loops
-    /// because `remove_prefix_range` can leave multiple levels of empty
+    /// This loops, rather than promoting one level, because
+    /// `remove_prefix_range` can leave multiple levels of empty
     /// passthrough roots when a large prefix range spans the full width of
     /// several tree levels.
     async fn shrink_root_chain(&self, root: NodeId) -> Result<Option<NodeId>> {
@@ -1859,25 +1766,32 @@ impl BTree {
 
     /// Internal DATA operation returning MUMPS `$DATA` status.
     ///
-    /// Maps the `NodeData` to `DataStatus`:
-    /// - `NoData` (0): Node doesn't exist or has neither value nor descendants
-    /// - `HasValue` (1): Node has value but no descendants
-    /// - `HasDescendants` (10): Node has descendants but no value
-    /// - `Both` (11): Node has both value and descendants
+    /// The value comes from the entry at `key`. Descendants are derived: a
+    /// key sorts before all of its descendants, with no other key between
+    /// them, so `key` has descendants if and only if the smallest stored key
+    /// greater than it starts with it. Both are read from `root`.
+    ///
+    /// - `NoData` (0): `key` has neither a value nor descendants
+    /// - `HasValue` (1): `key` has a value but no descendants
+    /// - `HasDescendants` (10): `key` has descendants but no value
+    /// - `Both` (11): `key` has both a value and descendants
     async fn data_internal(
         &self,
         root: NodeId,
         key: &Key,
     ) -> Result<DataStatus> {
-        self.get_internal(root, key).await.map(|opt| {
-            opt.map_or(DataStatus::NoData, |nd| {
-                match (nd.value.is_some(), nd.has_descendants) {
-                    (false, false) => DataStatus::NoData,
-                    (true, false) => DataStatus::HasValue,
-                    (false, true) => DataStatus::HasDescendants,
-                    (true, true) => DataStatus::Both,
-                }
-            })
+        // Two independent descents of the same root, so they overlap
+        let (val, succ) = try_join!(
+            self.get_internal(root, key),
+            self.find_successor_entry(root, key)
+        )?;
+        let desc = succ.is_some_and(|(k, _)| k.starts_with(key));
+
+        Ok(match (val.is_some(), desc) {
+            (false, false) => DataStatus::NoData,
+            (true, false) => DataStatus::HasValue,
+            (false, true) => DataStatus::HasDescendants,
+            (true, true) => DataStatus::Both,
         })
     }
 
@@ -1954,7 +1868,7 @@ impl BTree {
     async fn scan_advance(
         cursor: &mut Cursor<'_>,
         scan: &Scan,
-    ) -> Option<Result<(Key, NodeData)>> {
+    ) -> Option<Result<(Key, Value)>> {
         let mut found = None;
         let mut again = Some(());
 
@@ -1972,7 +1886,7 @@ impl BTree {
                     } else if !scan.bounds().contains(&key) {
                         again = Some(());
                     } else {
-                        found = Some(Ok((key, NodeData::clone(&data))));
+                        found = Some(Ok((key, Arc::unwrap_or_clone(data))));
                     }
                 }
             }
@@ -1987,7 +1901,7 @@ impl BTree {
         cursor: &mut Cursor<'_>,
         prefix: &Key,
         dir: Dir,
-    ) -> Option<Result<(Key, NodeData)>> {
+    ) -> Option<Result<(Key, Value)>> {
         let entry = match dir {
             Dir::Forward => cursor.advance().await,
             Dir::Reverse => cursor.advance_back().await,
@@ -1997,7 +1911,7 @@ impl BTree {
         match entry {
             Err(e) => Some(Err(e)),
             Ok(Some((key, data))) if key.starts_with(prefix) => {
-                Some(Ok((key, NodeData::clone(&data))))
+                Some(Ok((key, Arc::unwrap_or_clone(data))))
             }
             Ok(_) => None,
         }
@@ -2015,7 +1929,7 @@ impl BTree {
         root: NodeId,
         scan: Scan,
         past: Option<Key>,
-    ) -> impl Stream<Item = Result<(Key, NodeData)>> + Send + '_ {
+    ) -> impl Stream<Item = Result<(Key, Value)>> + Send + '_ {
         let args = Arc::new((scan, past));
 
         futures::stream::unfold(CollectState::NeedSeek, move |state| {
@@ -2083,7 +1997,7 @@ impl BTree {
         root: NodeId,
         prefix: &'a Key,
         dir: Dir,
-    ) -> impl Stream<Item = Result<(Key, NodeData)>> + Send + 'a {
+    ) -> impl Stream<Item = Result<(Key, Value)>> + Send + 'a {
         futures::stream::unfold(
             CollectState::NeedSeek,
             move |state| async move {
@@ -2156,14 +2070,12 @@ impl BTree {
             .map(|o| o.map(|(k, _)| k))
     }
 
-    /// Finds the leftmost (smallest) entry in the subtree, returning key and data.
-    ///
-    /// Returns the `NodeData` too, avoiding a separate lookup when we need to
-    /// check if the node has a value.
+    /// Finds the leftmost (smallest) entry in the subtree, returning its key
+    /// and value.
     async fn find_leftmost_entry(
         &self,
         node_id: NodeId,
-    ) -> Result<Option<(Key, Arc<NodeData>)>> {
+    ) -> Result<Option<(Key, Arc<Value>)>> {
         let mut cur = Some(node_id);
         let mut out = None;
 
@@ -2193,7 +2105,7 @@ impl BTree {
         &self,
         node_id: NodeId,
         target: &Key,
-    ) -> Result<Option<(Key, Arc<NodeData>)>> {
+    ) -> Result<Option<(Key, Arc<Value>)>> {
         let mut cur = Some(node_id);
         let mut tgt = Some(target);
         let mut fb = None;
@@ -2247,7 +2159,7 @@ impl BTree {
         &self,
         node_id: NodeId,
         target: &Key,
-    ) -> Result<Option<(Key, Arc<NodeData>)>> {
+    ) -> Result<Option<(Key, Arc<Value>)>> {
         let mut cur = Some(node_id);
         let mut tgt = Some(target);
         let mut fb = None;
@@ -2349,7 +2261,7 @@ impl BTree {
     async fn split_node(
         &self,
         id: NodeId,
-    ) -> Result<(Key, Arc<NodeData>, NodeId)> {
+    ) -> Result<(Key, Arc<Value>, NodeId)> {
         // Find the node to split and take ownership
         let node = Arc::unwrap_or_clone(self.load_node(id).await?);
 
@@ -2477,7 +2389,7 @@ impl BTree {
         &self,
         left_id: NodeId,
         sep_key: Key,
-        sep_val: Arc<NodeData>,
+        sep_val: Arc<Value>,
         right_id: NodeId,
     ) -> Result<()> {
         // Find both nodes
@@ -2547,7 +2459,8 @@ impl BTree {
 
     /// Recursively search for a key starting from the given node.
     ///
-    /// Returns `Arc<NodeData>` for cheap cloning during hierarchy navigation.
+    /// Returns the `Arc<Value>` stored in the node, so finding a key does
+    /// not clone its value.
     ///
     /// # Algorithm
     ///
@@ -2569,7 +2482,7 @@ impl BTree {
         &self,
         node_id: NodeId,
         key: &Key,
-    ) -> Result<Option<Arc<NodeData>>> {
+    ) -> Result<Option<Arc<Value>>> {
         let mut cur = Some(node_id);
         let mut out = None;
 
@@ -2603,25 +2516,17 @@ impl BTree {
         Ok(out)
     }
 
-    /// Raw node insertion without hierarchy management.
-    ///
-    /// This method performs the actual B-tree insertion without calling
-    /// `ensure_ancestors()`. It's used internally by both `set_internal()`
-    /// (after ensuring ancestors) and by `ensure_ancestors()` itself.
+    /// Inserts the entry at `key`, or replaces its value when it exists, in
+    /// the tree rooted at `root`. No other entry is looked up, created,
+    /// modified or removed.
     ///
     /// Returns the (possibly new) root `NodeId`. The root may change if the
     /// tree grows due to node splitting.
-    ///
-    /// # Behavior for Existing Keys - Idempotent Merge
-    ///
-    /// If the key already exists, this method MERGES the `NodeData`:
-    /// - `has_descendants`: Performs OR operation (if either old or new is `true`, result is `true`)
-    /// - `value`: Takes new value if provided, otherwise keeps old value
     async fn set_at_node(
         &self,
         root: NodeId,
         key: &Key,
-        data: NodeData,
+        value: Value,
     ) -> Result<NodeId> {
         // Check if root is full and needs splitting
         let root_node = self.load_node(root).await?;
@@ -2654,176 +2559,9 @@ impl BTree {
             root
         };
 
-        // Insert into the non-full root using NodeData
-        self.insert_non_full_with_data(new_root, key, data).await?;
-
-        // Update key count statistics
-        update_stats!(self, |stats| {
-            stats.key_count += 1;
-        });
+        self.insert_non_full(new_root, key, value).await?;
 
         Ok(new_root)
-    }
-
-    /// Deletes a single key from the tree.
-    ///
-    /// Returns the (possibly new) root `NodeId`, or `None` if the tree became
-    /// empty after deletion.
-    ///
-    /// This handles the B-tree deletion algorithm:
-    /// 1. Find the key in the tree
-    /// 2. If in a leaf, remove it directly
-    /// 3. If in an internal node, replace with predecessor/successor
-    /// 4. Rebalance if node becomes underfull
-    async fn delete_key(
-        &self,
-        root: NodeId,
-        key: &Key,
-    ) -> Result<Option<NodeId>> {
-        self.delete_key_from_node(root, key, vec![]).await?;
-
-        // Check if root is now empty and shrink tree if needed
-        self.check_and_shrink_root(root).await
-    }
-
-    /// Recursively deletes a key from a subtree rooted at `node_id`.
-    ///
-    /// `ancestors` is the chain from root to parent: `[(grandparent, idx), (parent, idx)]`
-    /// This allows us to propagate rebalancing upward through the tree.
-    async fn delete_key_from_node(
-        &self,
-        node_id: NodeId,
-        key: &Key,
-        ancestors: Vec<(NodeId, usize)>,
-    ) -> Result<()> {
-        let mut cur = Some(node_id);
-        let mut k = key.clone();
-        let mut anc = ancestors;
-
-        while let Some(id) = cur.take() {
-            let node = self.load_node(id).await?;
-
-            match node.keys.binary_search(&k) {
-                Ok(pos) if node.is_leaf => {
-                    self.nodes.modify(id, |n| {
-                        n.keys.remove(pos);
-                        n.values.remove(pos);
-                    })?;
-                    update_stats!(self, |stats| {
-                        stats.key_count = stats.key_count.saturating_sub(1);
-                    });
-                    self.rebalance_with_ancestors(id, mem::take(&mut anc))
-                        .await?;
-                }
-                Ok(pos) => {
-                    let left_child =
-                        *node.children.get(pos).ok_or_else(|| {
-                            StorageError::InvalidOperation(format!(
-                                "Child index {} out of bounds",
-                                pos
-                            ))
-                        })?;
-                    let (pred_key, pred_val) =
-                        self.find_predecessor(left_child).await?;
-
-                    self.nodes.try_modify(id, |n| {
-                        *n.keys.get_mut(pos).ok_or_else(|| {
-                            StorageError::InvalidOperation(format!(
-                                "Key index {} out of bounds",
-                                pos
-                            ))
-                        })? = pred_key.clone();
-                        *n.values.get_mut(pos).ok_or_else(|| {
-                            StorageError::InvalidOperation(format!(
-                                "Value index {} out of bounds",
-                                pos
-                            ))
-                        })? = pred_val;
-                        Ok(())
-                    })?;
-
-                    anc.push((id, pos));
-                    k = pred_key;
-                    cur = Some(left_child);
-                }
-                Err(_) if node.is_leaf => {}
-                Err(pos) => {
-                    let child_id =
-                        node.children.get(pos).copied().ok_or_else(|| {
-                            StorageError::InvalidOperation(format!(
-                                "Child index {} out of bounds",
-                                pos
-                            ))
-                        })?;
-                    drop(node);
-                    anc.push((id, pos));
-                    cur = Some(child_id);
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Finds the predecessor (rightmost key in subtree).
-    async fn find_predecessor(
-        &self,
-        node_id: NodeId,
-    ) -> Result<(Key, Arc<NodeData>)> {
-        let mut cur = Some(node_id);
-        let mut out = None;
-
-        while let Some(id) = cur.take() {
-            let node = self.load_node(id).await?;
-            if node.is_leaf {
-                let i = node.keys.len().checked_sub(1).ok_or_else(|| {
-                    StorageError::InvalidOperation("Empty node".to_string())
-                })?;
-                let k = node.keys.get(i).ok_or_else(|| {
-                    StorageError::InvalidOperation(
-                        "Key index out of bounds".to_string(),
-                    )
-                })?;
-                let v = node.values.get(i).ok_or_else(|| {
-                    StorageError::InvalidOperation(
-                        "Value index out of bounds".to_string(),
-                    )
-                })?;
-                out = Some((k.clone(), Arc::clone(v)));
-            } else {
-                cur = Some(*node.children.last().ok_or_else(|| {
-                    StorageError::InvalidOperation("No children".to_string())
-                })?);
-            }
-        }
-
-        out.ok_or_else(|| {
-            StorageError::InvalidOperation("Empty node".to_string())
-        })
-    }
-
-    /// Rebalances a node if underfull, propagating fixes up the ancestor chain.
-    async fn rebalance_with_ancestors(
-        &self,
-        node_id: NodeId,
-        mut ancestors: Vec<(NodeId, usize)>,
-    ) -> Result<()> {
-        let min_keys = self.min_degree - 1;
-        let mut cur = Some(node_id);
-
-        while let Some(id) = cur.take() {
-            let under = self.load_node(id).await?.keys.len() < min_keys;
-
-            cur = match ancestors.pop() {
-                Some((parent_id, child_idx)) if under => self
-                    .fix_underfull_node(parent_id, child_idx)
-                    .await?
-                    .then_some(parent_id),
-                _ => None,
-            };
-        }
-
-        Ok(())
     }
 
     /// Fixes an underfull node by borrowing from sibling or merging.
@@ -3049,219 +2787,19 @@ impl BTree {
         Ok(())
     }
 
-    /// Checks if root is empty after deletion and shrinks tree if needed.
+    /// Inserts the entry at `key` into the subtree rooted at the non-full
+    /// node `node_id`, or replaces its value when the entry exists.
     ///
-    /// Returns the (possibly new) root `NodeId`, or `None` if the tree became
-    /// empty (root was an empty leaf).
-    async fn check_and_shrink_root(
-        &self,
-        root: NodeId,
-    ) -> Result<Option<NodeId>> {
-        let root_node = self.load_node(root).await?;
-
-        // If root has no keys but has one child, promote that child
-        match (
-            root_node.keys.is_empty(),
-            root_node.is_leaf,
-            root_node.children.first().copied(),
-        ) {
-            (true, false, Some(new_root)) => {
-                // Promote the only child to be the new root
-                // Deallocate old root
-                self.nodes.remove(root);
-                self.allocator.deallocate(root).await?;
-
-                // Update height
-                update_stats!(self, |stats| {
-                    stats.height = stats.height.saturating_sub(1);
-                    stats.node_count = stats.node_count.saturating_sub(1);
-                });
-
-                Ok(Some(new_root))
-            }
-            (true, true, _) => {
-                // Root is empty leaf - tree is now empty
-                // Deallocate the root node
-                self.nodes.remove(root);
-                self.allocator.deallocate(root).await?;
-
-                // Update stats
-                update_stats!(self, |stats| {
-                    stats.height = 0;
-                    stats.node_count = stats.node_count.saturating_sub(1);
-                });
-
-                Ok(None)
-            }
-            _ => Ok(Some(root)),
-        }
-    }
-
-    /// Updates ancestor `has_descendants` flags after a KILL operation.
-    ///
-    /// For each ancestor of the killed key, checks if it still has any descendants.
-    /// If not, sets `has_descendants` to `false`. If the ancestor has no value and
-    /// no descendants, it is removed entirely.
-    ///
-    /// Returns the (possibly new) root `NodeId`, or `None` if the tree became empty.
-    async fn update_ancestors_after_kill(
-        &self,
-        root: NodeId,
-        key: &Key,
-    ) -> Result<Option<NodeId>> {
-        // Process ancestors from deepest to shallowest
-        let mut ancestors = key.ancestors();
-        ancestors.reverse();
-
-        // Use fold to track root changes through ancestor processing
-        futures::stream::iter(ancestors.into_iter().map(Ok::<_, StorageError>))
-            .try_fold(Some(root), |cur_root, anc_key| async move {
-                match cur_root {
-                    None => Ok(None),
-                    Some(r) => {
-                        match self.get_internal(r, &anc_key).await? {
-                            None => Ok(Some(r)), // Ancestor doesn't exist
-                            Some(data) => {
-                                // Check if ancestor still has any descendants
-                                let has_desc = self
-                                    .has_any_descendants(r, &anc_key)
-                                    .await?;
-
-                                match (has_desc, data.value.is_some()) {
-                                    (true, _) => {
-                                        // Still has descendants, ensure flag is set
-                                        if data.has_descendants {
-                                            Ok(Some(r))
-                                        } else {
-                                            self.update_descendants_flag(
-                                                r, &anc_key, true,
-                                            )
-                                            .await?;
-                                            Ok(Some(r))
-                                        }
-                                    }
-                                    (false, true) => {
-                                        // No descendants but has value - update flag
-                                        self.update_descendants_flag(
-                                            r, &anc_key, false,
-                                        )
-                                        .await?;
-                                        Ok(Some(r))
-                                    }
-                                    (false, false) => {
-                                        // No descendants and no value - remove the node
-                                        self.delete_key(r, &anc_key).await
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            })
-            .await
-    }
-
-    /// Checks if a key has any descendants in the tree.
-    ///
-    /// Returns `true` if there exists any key `K'` where `K'.starts_with(key)` and `K' != key`.
-    async fn has_any_descendants(
-        &self,
-        root: NodeId,
-        key: &Key,
-    ) -> Result<bool> {
-        self.check_descendants_from_node(root, key).await
-    }
-
-    /// Recursively checks if any key with the given prefix exists (excluding exact match).
-    async fn check_descendants_from_node(
-        &self,
-        node_id: NodeId,
-        prefix: &Key,
-    ) -> Result<bool> {
-        let mut cur = vec![node_id];
-        let mut found = false;
-
-        while let Some(batch) =
-            Some(mem::take(&mut cur)).filter(|b| !b.is_empty() && !found)
-        {
-            let loads: FuturesUnordered<_> =
-                batch.iter().map(|&id| self.load_node(id)).collect();
-
-            let nodes: Vec<_> = loads.try_collect().await?;
-
-            found = nodes.iter().any(|node| {
-                node.keys
-                    .iter()
-                    .skip(node.keys.binary_search(prefix).unwrap_or_else(|p| p))
-                    .take_while(|k| k.starts_with(prefix))
-                    .any(|k| k != prefix)
-            });
-
-            if !found {
-                nodes.iter().for_each(|node| {
-                    let start =
-                        node.keys.binary_search(prefix).unwrap_or_else(|p| p);
-                    let cnt = node
-                        .keys
-                        .iter()
-                        .skip(start)
-                        .take_while(|k| k.starts_with(prefix))
-                        .count();
-
-                    if !node.is_leaf {
-                        cur.extend(
-                            (start..start + cnt + 1)
-                                .filter_map(|i| node.children.get(i).copied()),
-                        );
-                    }
-                });
-            }
-        }
-
-        Ok(found)
-    }
-
-    /// Inserts a key-value pair into a non-full node.
-    ///
-    /// Delegates to `insert_non_full_with_data()` with appropriate `NodeData`.
+    /// The descent stops at whichever node already holds `key`, leaf or
+    /// internal. Stepping past a key held by an internal node would insert
+    /// `value` into a leaf below it and leave the tree with two entries for
+    /// `key`: the leaf's, which `collect` yields, and the internal node's,
+    /// which `get` finds first and so still reports the old value.
     async fn insert_non_full(
         &self,
         node_id: NodeId,
         key: &Key,
-        value: rumps_types::Value,
-    ) -> Result<()> {
-        self.insert_non_full_with_data(
-            node_id,
-            key,
-            NodeData::with_value(value),
-        )
-        .await
-    }
-
-    /// Inserts a key with `NodeData` into a non-full node, with merge semantics.
-    ///
-    /// This is similar to `insert_non_full()` but accepts `NodeData` directly
-    /// and implements merge semantics for existing keys (required for idempotent
-    /// ancestor creation).
-    ///
-    /// # Merge Behavior
-    ///
-    /// When the key already exists:
-    /// - `has_descendants`: OR operation (`old || new`)
-    /// - `value`: Takes new value if `Some`, otherwise keeps old value
-    ///
-    /// This ensures concurrent ancestor creation is safe and idempotent.
-    ///
-    /// The descent stops at whichever node already holds `key`, leaf or
-    /// internal. Stepping past a key held by an internal node would merge
-    /// `data` into a leaf below it and leave the tree with two entries for
-    /// `key`: the leaf's, which `collect` yields, and the internal node's,
-    /// which `get` finds first and so still reports the old value.
-    async fn insert_non_full_with_data(
-        &self,
-        node_id: NodeId,
-        key: &Key,
-        data: NodeData,
+        value: Value,
     ) -> Result<()> {
         let max_keys = 2 * self.min_degree - 1;
         let mut cur = Some(node_id);
@@ -3271,8 +2809,10 @@ impl BTree {
             let node_arc = self.load_node(id).await?;
 
             match node_arc.keys.binary_search(key) {
-                Ok(pos) => at = Some((id, node_arc, pos)),
-                Err(pos) if node_arc.is_leaf => at = Some((id, node_arc, pos)),
+                Ok(pos) => at = Some((id, node_arc, Ok(pos))),
+                Err(pos) if node_arc.is_leaf => {
+                    at = Some((id, node_arc, Err(pos)));
+                }
                 Err(pos) => {
                     let child_id =
                         *node_arc.children.get(pos).ok_or_else(|| {
@@ -3319,167 +2859,33 @@ impl BTree {
             }
         }
 
-        let (id, node_arc, pos) = at.ok_or_else(|| {
+        let (id, node_arc, res) = at.ok_or_else(|| {
             StorageError::InvalidOperation("No node reached".to_string())
         })?;
 
         let mut updated_node = Arc::unwrap_or_clone(node_arc);
 
-        match updated_node.keys.get(pos) {
-            Some(existing_key) if existing_key == key => {
-                let existing_data =
-                    updated_node.values.get(pos).ok_or_else(|| {
-                        StorageError::InvalidOperation(format!(
-                            "Value index {} out of bounds (len {})",
-                            pos,
-                            updated_node.values.len()
-                        ))
-                    })?;
-                let merged_data = NodeData::new(
-                    data.value.or_else(|| existing_data.value.clone()),
-                    existing_data.has_descendants || data.has_descendants,
-                );
-                let values_len = updated_node.values.len();
+        match res {
+            Ok(pos) => {
+                let len = updated_node.values.len();
                 *updated_node.values.get_mut(pos).ok_or_else(|| {
                     StorageError::InvalidOperation(format!(
                         "Value index {} out of bounds for mutation (len {})",
-                        pos, values_len
+                        pos, len
                     ))
-                })? = Arc::new(merged_data);
+                })? = Arc::new(value);
             }
-            _ => {
+            Err(pos) => {
                 updated_node.keys.insert(pos, key.clone());
-                updated_node.values.insert(pos, Arc::new(data));
+                updated_node.values.insert(pos, Arc::new(value));
             }
         }
+
+        // Only a new entry changes the key count; a replaced value does not
+        update_stats!(self, |stats| {
+            stats.key_count += usize::from(res.is_err());
+        });
 
         self.save_node(id, updated_node).await
-    }
-
-    /// Updates the `has_descendants` flag for an existing key. Fails if the
-    /// key doesn't exist.
-    async fn update_descendants_flag(
-        &self,
-        root: NodeId,
-        key: &Key,
-        flag: bool,
-    ) -> Result<()> {
-        // Find the node containing this key and update directly.
-        // We can't use `set_at_node()` because its OR merge semantics prevent
-        // setting `has_descendants` to `false`.
-        self.update_flag_in_node(root, key, flag).await
-    }
-
-    /// Recursively finds and updates the `has_descendants` flag for a key.
-    async fn update_flag_in_node(
-        &self,
-        node_id: NodeId,
-        key: &Key,
-        flag: bool,
-    ) -> Result<()> {
-        let mut cur = Some(node_id);
-
-        while let Some(id) = cur.take() {
-            let node = self.load_node(id).await?;
-            let pos = node.keys.binary_search(key).unwrap_or_else(|p| p);
-
-            match node.keys.get(pos) {
-                Some(k) if k == key => self.nodes.try_modify(id, |n| {
-                    let old = n.values.get(pos).ok_or_else(|| {
-                        StorageError::InvalidOperation(format!(
-                            "Value index {} out of bounds",
-                            pos
-                        ))
-                    })?;
-                    let updated = NodeData::new(old.value.clone(), flag);
-                    *n.values.get_mut(pos).ok_or_else(|| {
-                        StorageError::InvalidOperation(format!(
-                            "Value index {} out of bounds for mutation",
-                            pos
-                        ))
-                    })? = Arc::new(updated);
-                    Ok(())
-                })?,
-                _ if node.is_leaf => Err(StorageError::InvalidOperation(
-                    format!("Key {:?} not found for flag update", key),
-                ))?,
-                _ => {
-                    cur = Some(*node.children.get(pos).ok_or_else(|| {
-                        StorageError::InvalidOperation(format!(
-                            "Child index {} out of bounds",
-                            pos
-                        ))
-                    })?);
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Ensures all ancestor keys exist with `has_descendants = true`.
-    ///
-    /// This method is called before inserting a new key to maintain the
-    /// hierarchical structure. For each ancestor that doesn't exist, it
-    /// creates an intermediate node (no value, only descendants).
-    ///
-    /// Returns the (possibly new) root `NodeId`. The root may change if
-    /// ancestors are created and cause tree growth.
-    ///
-    /// # Thread Safety
-    ///
-    /// This method is safe for concurrent execution. If multiple operations
-    /// try to create the same ancestor, `set_at_node()` will merge the
-    /// `NodeData` using OR semantics on `has_descendants`, making the operation
-    /// idempotent.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// // Before inserting Key([1, 2, 3])
-    /// let root = ensure_ancestors(root, &key![1, 2, 3]).await?;
-    /// // Creates: Key([1]) and Key([1, 2]) with has_descendants=true
-    /// ```
-    async fn ensure_ancestors(
-        &self,
-        root: NodeId,
-        key: &Key,
-    ) -> Result<NodeId> {
-        let ancestors = key.ancestors();
-
-        // Process each ancestor from root to leaf sequentially
-        // Use fold to track root changes through ancestor creation
-        futures::stream::iter(
-            ancestors
-                .into_iter()
-                .map(Ok::<_, crate::error::StorageError>),
-        )
-        .try_fold(root, |cur_root, ancestor_key| async move {
-            match self.get_internal(cur_root, &ancestor_key).await? {
-                Some(node_data) => {
-                    // Ancestor exists - update has_descendants if needed
-                    if !node_data.has_descendants {
-                        self.update_descendants_flag(
-                            cur_root,
-                            &ancestor_key,
-                            true,
-                        )
-                        .await?;
-                    }
-                    Ok(cur_root)
-                }
-                None => {
-                    // Ancestor doesn't exist - create intermediate node
-                    // Use set_at_node to avoid recursive ensure_ancestors call
-                    self.set_at_node(
-                        cur_root,
-                        &ancestor_key,
-                        NodeData::with_descendants(),
-                    )
-                    .await
-                }
-            }
-        })
-        .await
     }
 }

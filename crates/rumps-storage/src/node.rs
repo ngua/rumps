@@ -4,7 +4,9 @@
 //! persistent B-tree storage. The primary types are:
 //! - [`NodeId`]: Reference to a node (either on-disk page or in-memory index)
 //! - [`Node`]: B-tree node structure with complete keys, children, and values
-//! - [`NodeData`]: Data stored at each key in the tree
+//!
+//! A key has an entry in the tree if and only if it has a value; a key that
+//! only has descendants has no entry of its own.
 //!
 //! # Storage Model
 //!
@@ -25,16 +27,16 @@
 //!     Key([123, "NAME"]),
 //!     Key([124, "NAME"]),
 //!   ],
-//!   values: [ ... corresponding NodeData ... ],
+//!   values: [ ... the `Value` of each key ... ],
 //! }
 //! ```
 //!
 //! This allows reading many entries in a single disk operation rather than
 //! requiring one I/O per hierarchy level as a trie would.
 
+use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
-use std::{fmt, iter};
 
 use rumps_types::{Key, Value};
 use serde::de::{self, Deserializer, Visitor};
@@ -50,7 +52,7 @@ const INLINE_CAP: usize = 8;
 pub(crate) type KeyVec = SmallVec<[Key; INLINE_CAP]>;
 
 /// Values stored in a B-tree node; inlined up to [`Node::INLINE_CAP`].
-pub(crate) type ValueVec = SmallVec<[Arc<NodeData>; INLINE_CAP]>;
+pub(crate) type ValueVec = SmallVec<[Arc<Value>; INLINE_CAP]>;
 
 /// Child pointers in a B-tree node; `children = keys + 1`.
 pub(crate) type ChildVec = SmallVec<[NodeId; INLINE_CAP + 1]>;
@@ -139,20 +141,19 @@ impl fmt::Display for NodeId {
 
 /// Runtime representation of a B-tree node with `Arc`-wrapped values.
 ///
-/// Values are wrapped in `Arc<NodeData>` for efficient hierarchy navigation.
-/// MUMPS operations like `$DATA`, `$ORDER`, and internal ancestor maintenance
-/// frequently check the `has_descendants` flag without needing ownership.
-/// Using `Arc` makes these checks cheap; just a reference count increment.
+/// Values are wrapped in `Arc<Value>` so that cloning a node, or an entry
+/// out of it, shares its values rather than copying them.
 ///
 /// Serialization works directly on the `SmallVec` and `Arc` fields with no
-/// intermediate allocation.
+/// intermediate allocation; each value is encoded as the `Value` itself, with
+/// no tag byte.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Node {
     /// Complete key paths (sorted) stored in this node
     pub(crate) keys: KeyVec,
     /// References to child nodes (empty for leaf nodes)
     pub(crate) children: ChildVec,
-    /// Data associated with each key, wrapped in `Arc` for cheap cloning.
+    /// The value of each key, wrapped in `Arc` for cheap cloning.
     pub(crate) values: ValueVec,
     /// Whether this is a leaf node (no children)
     pub(crate) is_leaf: bool,
@@ -206,7 +207,7 @@ impl<'de> Deserialize<'de> for Node {
                 let children = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::missing_field("children"))?;
-                let raw: SmallVec<[NodeData; INLINE_CAP]> = seq
+                let raw: SmallVec<[Value; INLINE_CAP]> = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::missing_field("values"))?;
                 let is_leaf = seq
@@ -280,13 +281,13 @@ impl Node {
     /// # Examples
     ///
     /// ```ignore
-    /// use rumps_storage::node::{Node, NodeData};
+    /// use rumps_storage::node::Node;
     /// use rumps_types::{Key, Value};
     /// use std::sync::Arc;
     ///
     /// let mut node = Node::new_leaf();
     /// node.keys.push(key!["A"]);
-    /// node.values.push(Arc::new(NodeData::with_value(Value::Integer(1))));
+    /// node.values.push(Arc::new(Value::Integer(1)));
     ///
     /// assert_eq!(node.len(), 1);
     /// ```
@@ -309,538 +310,12 @@ impl Node {
     }
 }
 
-/// Data stored at a node in the RUMPS tree.
-///
-/// A node can be in one of four states:
-/// 1. **Empty**: No value, no descendants (represents deleted/empty node)
-/// 2. **Intermediate**: No value, has descendants (internal tree node)
-/// 3. **Leaf**: Has value, no descendants (pure data node)
-/// 4. **Both**: Has value, has descendants (data node with children)
-///
-/// # Examples
-///
-/// ```ignore
-/// use rumps_storage::node::NodeData;
-/// use rumps_types::Value;
-///
-/// // Create a leaf node with a value
-/// let leaf = NodeData::with_value(Value::Integer(42));
-/// assert!(leaf.has_only_value());
-///
-/// // Create an intermediate node with descendants
-/// let intermediate = NodeData::with_descendants();
-/// assert!(intermediate.has_only_descendants());
-///
-/// // Create a node with both value and descendants
-/// let both = NodeData::new(Some(Value::String("root".into())), true);
-/// assert!(both.has_value() && both.has_descendants);
-///
-/// // Create an empty node
-/// let empty = NodeData::empty();
-/// assert!(empty.is_empty());
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NodeData {
-    /// Optional value stored at this node
-    pub(crate) value: Option<Value>,
-    /// Flag indicating whether this node has descendants
-    pub(crate) has_descendants: bool,
-}
-
-/// Tag byte for compact binary encoding of NodeData
-#[repr(u8)]
-enum NodeDataTag {
-    /// No value, no descendants
-    Empty = 0x00,
-    /// No value, has descendants
-    Intermediate = 0x01,
-    /// Has value, no descendants
-    Leaf = 0x02,
-    /// Has value, has descendants
-    Both = 0x03,
-}
-
-impl NodeData {
-    /// Creates new NodeData with given value and descendants flag.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use rumps_storage::node::NodeData;
-    /// use rumps_types::Value;
-    ///
-    /// let node = NodeData::new(Some(Value::Integer(42)), false);
-    /// assert_eq!(node.value, Some(Value::Integer(42)));
-    /// assert_eq!(node.has_descendants, false);
-    /// ```
-    pub(crate) fn new(value: Option<Value>, has_descendants: bool) -> Self {
-        Self {
-            value,
-            has_descendants,
-        }
-    }
-
-    /// Creates NodeData with value, no descendants (pure leaf).
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use rumps_storage::node::NodeData;
-    /// use rumps_types::Value;
-    ///
-    /// let leaf = NodeData::with_value(Value::String("hello".into()));
-    /// assert!(leaf.has_only_value());
-    /// ```
-    pub(crate) fn with_value(value: Value) -> Self {
-        Self {
-            value: Some(value),
-            has_descendants: false,
-        }
-    }
-
-    /// Creates NodeData with no value, has descendants (intermediate).
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use rumps_storage::node::NodeData;
-    ///
-    /// let intermediate = NodeData::with_descendants();
-    /// assert!(intermediate.has_only_descendants());
-    /// ```
-    pub(crate) fn with_descendants() -> Self {
-        Self {
-            value: None,
-            has_descendants: true,
-        }
-    }
-
-    /// Creates an empty NodeData (no value, no descendants).
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use rumps_storage::node::NodeData;
-    ///
-    /// let empty = NodeData::empty();
-    /// assert!(empty.is_empty());
-    /// ```
-    pub(crate) fn empty() -> Self {
-        Self {
-            value: None,
-            has_descendants: false,
-        }
-    }
-
-    /// Returns `true` if no value and no descendants.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use rumps_storage::node::NodeData;
-    ///
-    /// let empty = NodeData::empty();
-    /// assert!(empty.is_empty());
-    ///
-    /// let leaf = NodeData::with_value(42);
-    /// assert!(!leaf.is_empty());
-    /// ```
-    pub(crate) fn is_empty(&self) -> bool {
-        self.value.is_none() && !self.has_descendants
-    }
-
-    /// Returns `true` if has a value.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use rumps_storage::node::NodeData;
-    /// use rumps_types::Value;
-    ///
-    /// let leaf = NodeData::with_value(Value::Boolean(true));
-    /// assert!(leaf.has_value());
-    ///
-    /// let intermediate = NodeData::with_descendants();
-    /// assert!(!intermediate.has_value());
-    /// ```
-    pub(crate) fn has_value(&self) -> bool {
-        self.value.is_some()
-    }
-
-    /// Returns `true` if has value but no descendants (pure leaf).
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use rumps_storage::node::NodeData;
-    /// use rumps_types::Value;
-    ///
-    /// let leaf = NodeData::with_value(Value::Integer(42));
-    /// assert!(leaf.has_only_value());
-    ///
-    /// let both = NodeData::new(Some(Value::Integer(42)), true);
-    /// assert!(!both.has_only_value());
-    /// ```
-    pub(crate) fn has_only_value(&self) -> bool {
-        self.value.is_some() && !self.has_descendants
-    }
-
-    /// Returns `true` if has descendants but no value (pure intermediate).
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use rumps_storage::node::NodeData;
-    /// use rumps_types::Value;
-    ///
-    /// let intermediate = NodeData::with_descendants();
-    /// assert!(intermediate.has_only_descendants());
-    ///
-    /// let both = NodeData::new(Some(Value::Integer(42)), true);
-    /// assert!(!both.has_only_descendants());
-    /// ```
-    pub(crate) fn has_only_descendants(&self) -> bool {
-        self.value.is_none() && self.has_descendants
-    }
-}
-
-impl Serialize for NodeData {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let bytes = match (&self.value, self.has_descendants) {
-            (None, false) => vec![NodeDataTag::Empty as u8],
-            (None, true) => vec![NodeDataTag::Intermediate as u8],
-            (Some(value), false) => {
-                let mut bytes = vec![NodeDataTag::Leaf as u8];
-                let value_bytes = bincode::serialize(value).map_err(|e| {
-                    serde::ser::Error::custom(format!(
-                        "Failed to serialize value: {}",
-                        e
-                    ))
-                })?;
-                bytes.extend_from_slice(&value_bytes);
-                bytes
-            }
-            (Some(value), true) => {
-                let mut bytes = vec![NodeDataTag::Both as u8];
-                let value_bytes = bincode::serialize(value).map_err(|e| {
-                    serde::ser::Error::custom(format!(
-                        "Failed to serialize value: {}",
-                        e
-                    ))
-                })?;
-                bytes.extend_from_slice(&value_bytes);
-                bytes
-            }
-        };
-        serializer.serialize_bytes(&bytes)
-    }
-}
-
-impl<'de> Deserialize<'de> for NodeData {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct NodeDataVisitor;
-
-        impl<'de> Visitor<'de> for NodeDataVisitor {
-            type Value = NodeData;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("a compact-encoded NodeData")
-            }
-
-            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                let tag_byte = *v
-                    .first()
-                    .ok_or_else(|| E::custom("empty NodeData bytes"))?;
-
-                match tag_byte {
-                    tag if tag == NodeDataTag::Empty as u8 => {
-                        Ok(NodeData::new(None, false))
-                    }
-                    tag if tag == NodeDataTag::Intermediate as u8 => {
-                        Ok(NodeData::new(None, true))
-                    }
-                    tag if tag == NodeDataTag::Leaf as u8 => v
-                        .len()
-                        .checked_sub(2)
-                        .ok_or_else(|| {
-                            E::custom("leaf NodeData requires value bytes")
-                        })
-                        .and_then(|_| {
-                            bincode::deserialize(&v[1..])
-                                .map_err(|e| {
-                                    E::custom(format!(
-                                        "Failed to deserialize value: {}",
-                                        e
-                                    ))
-                                })
-                                .map(|value| NodeData::new(Some(value), false))
-                        }),
-                    tag if tag == NodeDataTag::Both as u8 => v
-                        .len()
-                        .checked_sub(2)
-                        .ok_or_else(|| {
-                            E::custom("both NodeData requires value bytes")
-                        })
-                        .and_then(|_| {
-                            bincode::deserialize(&v[1..])
-                                .map_err(|e| {
-                                    E::custom(format!(
-                                        "Failed to deserialize value: {}",
-                                        e
-                                    ))
-                                })
-                                .map(|value| NodeData::new(Some(value), true))
-                        }),
-                    tag => Err(E::custom(format!(
-                        "unknown NodeData tag: 0x{:02x}",
-                        tag
-                    ))),
-                }
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: de::SeqAccess<'de>,
-            {
-                let bytes =
-                    iter::from_fn(|| seq.next_element::<u8>().transpose())
-                        .collect::<Result<Vec<u8>, _>>()?;
-                self.visit_bytes(&bytes)
-            }
-        }
-
-        deserializer.deserialize_bytes(NodeDataVisitor)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use rumps_types::{key, value};
     use smallvec::smallvec;
 
     use super::*;
-
-    // Creation Tests
-
-    #[test]
-    fn test_node_data_empty() {
-        let node = NodeData::empty();
-        assert_eq!(node.value, None);
-        assert!(!node.has_descendants);
-    }
-
-    #[test]
-    fn test_node_data_with_value() {
-        let node = NodeData::with_value(value!(42));
-        assert_eq!(node.value, Some(value!(42)));
-        assert!(!node.has_descendants);
-    }
-
-    #[test]
-    fn test_node_data_with_descendants() {
-        let node = NodeData::with_descendants();
-        assert_eq!(node.value, None);
-        assert!(node.has_descendants);
-    }
-
-    #[test]
-    fn test_node_data_new() {
-        // Empty
-        let empty = NodeData::new(None, false);
-        assert_eq!(empty.value, None);
-        assert!(!empty.has_descendants);
-
-        // Intermediate
-        let intermediate = NodeData::new(None, true);
-        assert_eq!(intermediate.value, None);
-        assert!(intermediate.has_descendants);
-
-        // Leaf
-        let leaf = NodeData::new(Some(value!("test")), false);
-        assert_eq!(leaf.value, Some(value!("test")));
-        assert!(!leaf.has_descendants);
-
-        // Both
-        let both = NodeData::new(Some(value!(true)), true);
-        assert_eq!(both.value, Some(value!(true)));
-        assert!(both.has_descendants);
-    }
-
-    // Accessor Tests
-
-    #[test]
-    fn test_node_data_is_empty() {
-        assert!(NodeData::empty().is_empty());
-        assert!(!NodeData::with_value(value!(1)).is_empty());
-        assert!(!NodeData::with_descendants().is_empty());
-        assert!(!NodeData::new(Some(value!(1)), true).is_empty());
-    }
-
-    #[test]
-    fn test_node_data_has_value() {
-        assert!(!NodeData::empty().has_value());
-        assert!(NodeData::with_value(value!(1)).has_value());
-        assert!(!NodeData::with_descendants().has_value());
-        assert!(NodeData::new(Some(value!(1)), true).has_value());
-    }
-
-    #[test]
-    fn test_node_data_has_only_value() {
-        assert!(!NodeData::empty().has_only_value());
-        assert!(NodeData::with_value(value!(1)).has_only_value());
-        assert!(!NodeData::with_descendants().has_only_value());
-        assert!(!NodeData::new(Some(value!(1)), true).has_only_value());
-    }
-
-    #[test]
-    fn test_node_data_has_only_descendants() {
-        assert!(!NodeData::empty().has_only_descendants());
-        assert!(!NodeData::with_value(value!(1)).has_only_descendants());
-        assert!(NodeData::with_descendants().has_only_descendants());
-        assert!(!NodeData::new(Some(value!(1)), true).has_only_descendants());
-    }
-
-    // Serialization Tests
-
-    #[test]
-    fn test_node_data_serialization_empty() {
-        let node = NodeData::empty();
-        let bytes = bincode::serialize(&node).unwrap();
-        assert_eq!(bytes.len(), 9); // 8 bytes length prefix + 1 byte tag
-        assert_eq!(bytes[8], NodeDataTag::Empty as u8);
-    }
-
-    #[test]
-    fn test_node_data_serialization_intermediate() {
-        let node = NodeData::with_descendants();
-        let bytes = bincode::serialize(&node).unwrap();
-        assert_eq!(bytes.len(), 9); // 8 bytes length prefix + 1 byte tag
-        assert_eq!(bytes[8], NodeDataTag::Intermediate as u8);
-    }
-
-    #[test]
-    fn test_node_data_serialization_leaf() {
-        let node = NodeData::with_value(value!(42));
-        let bytes = bincode::serialize(&node).unwrap();
-        // 8 bytes length prefix + 1 byte tag + encoded value
-        assert!(bytes.len() > 9);
-        assert_eq!(bytes[8], NodeDataTag::Leaf as u8);
-    }
-
-    #[test]
-    fn test_node_data_serialization_both() {
-        let node = NodeData::new(Some(value!("test")), true);
-        let bytes = bincode::serialize(&node).unwrap();
-        // 8 bytes length prefix + 1 byte tag + encoded value
-        assert!(bytes.len() > 9);
-        assert_eq!(bytes[8], NodeDataTag::Both as u8);
-    }
-
-    #[test]
-    fn test_node_data_roundtrip() {
-        let test_cases = vec![
-            NodeData::empty(),
-            NodeData::with_descendants(),
-            NodeData::with_value(value!(true)),
-            NodeData::with_value(value!(42)),
-            NodeData::with_value(value!(3.14)),
-            NodeData::with_value(value!('x')),
-            NodeData::with_value(value!("hello")),
-            NodeData::with_value(value!(serde_json::json!({"key": "value"}))),
-            NodeData::new(Some(value!(99)), true),
-        ];
-
-        test_cases.into_iter().for_each(|original| {
-            let bytes = bincode::serialize(&original).unwrap();
-            let deserialized: NodeData = bincode::deserialize(&bytes).unwrap();
-            assert_eq!(original, deserialized);
-        });
-    }
-
-    #[test]
-    fn test_node_data_serialization_size() {
-        // Empty node: 8 bytes length + 1 byte tag = 9 bytes total
-        let empty = NodeData::empty();
-        let empty_bytes = bincode::serialize(&empty).unwrap();
-        assert_eq!(empty_bytes.len(), 9);
-
-        // Intermediate node: 8 bytes length + 1 byte tag = 9 bytes total
-        let intermediate = NodeData::with_descendants();
-        let intermediate_bytes = bincode::serialize(&intermediate).unwrap();
-        assert_eq!(intermediate_bytes.len(), 9);
-
-        // Leaf and Both nodes will be larger due to Value encoding
-        let leaf = NodeData::with_value(value!(1));
-        let leaf_bytes = bincode::serialize(&leaf).unwrap();
-        assert!(leaf_bytes.len() > 9);
-
-        let both = NodeData::new(Some(value!(1)), true);
-        let both_bytes = bincode::serialize(&both).unwrap();
-        assert!(both_bytes.len() > 9);
-    }
-
-    // Edge Cases
-
-    #[test]
-    fn test_node_data_empty_string() {
-        let node = NodeData::with_value(value!(""));
-        let bytes = bincode::serialize(&node).unwrap();
-        let deserialized: NodeData = bincode::deserialize(&bytes).unwrap();
-        assert_eq!(node, deserialized);
-    }
-
-    #[test]
-    fn test_node_data_all_value_types() {
-        let value_types = vec![
-            value!(false),
-            value!(true),
-            value!(i64::MIN),
-            value!(i64::MAX),
-            value!(0.0),
-            value!(-0.0),
-            value!('\0'),
-            value!('🦀'),
-            value!(""),
-            value!("multi\nline\tstring"),
-            value!(serde_json::json!(null)),
-            value!(serde_json::json!({"nested": {"data": [1, 2, 3]}})),
-        ];
-
-        value_types.into_iter().for_each(|value| {
-            let node = NodeData::with_value(value.clone());
-            let bytes = bincode::serialize(&node).unwrap();
-            let deserialized: NodeData = bincode::deserialize(&bytes).unwrap();
-            assert_eq!(node, deserialized);
-        });
-    }
-
-    #[test]
-    fn test_node_data_large_values() {
-        // Large string
-        let large_string = "x".repeat(10000);
-        let node = NodeData::with_value(value!(large_string.clone()));
-        let bytes = bincode::serialize(&node).unwrap();
-        let deserialized: NodeData = bincode::deserialize(&bytes).unwrap();
-        assert_eq!(node, deserialized);
-
-        // Large JSON
-        let large_json = serde_json::json!({
-            "data": vec![0; 1000],
-        });
-        let node = NodeData::with_value(value!(large_json.clone()));
-        let bytes = bincode::serialize(&node).unwrap();
-        let deserialized: NodeData = bincode::deserialize(&bytes).unwrap();
-        assert_eq!(node, deserialized);
-    }
 
     // Node Tests
 
@@ -889,8 +364,8 @@ mod tests {
                 keys: smallvec![key![123, "NAME"], key![124, "DOB"]],
                 children: smallvec![],
                 values: smallvec![
-                    Arc::new(NodeData::with_value(value!("John"))),
-                    Arc::new(NodeData::with_value(value!("1980"))),
+                    Arc::new(value!("John")),
+                    Arc::new(value!("1980")),
                 ],
                 is_leaf: true,
             };
@@ -910,9 +385,9 @@ mod tests {
                     NodeId::from(40u64),
                 ],
                 values: smallvec![
-                    Arc::new(NodeData::with_descendants()),
-                    Arc::new(NodeData::with_descendants()),
-                    Arc::new(NodeData::with_descendants()),
+                    Arc::new(value!("sep")),
+                    Arc::new(value!("sep")),
+                    Arc::new(value!("sep")),
                 ],
                 is_leaf: false,
             };
@@ -934,37 +409,12 @@ mod tests {
                 ],
                 children: smallvec![],
                 values: smallvec![
-                    Arc::new(NodeData::with_value(value!(true))),
-                    Arc::new(NodeData::with_value(value!(-42))),
-                    Arc::new(NodeData::with_value(value!(3.14159))),
-                    Arc::new(NodeData::with_value(value!('🦀'))),
-                    Arc::new(NodeData::with_value(value!("hello"))),
-                    Arc::new(NodeData::with_value(value!(
-                        serde_json::json!({"nested": [1, 2, 3]})
-                    ))),
-                ],
-                is_leaf: true,
-            };
-            let bytes = bincode::serialize(&node).unwrap();
-            let restored: Node = bincode::deserialize(&bytes).unwrap();
-            assert_eq!(node, restored);
-        }
-
-        #[test]
-        fn roundtrip_all_nodedata_states() {
-            let node = Node {
-                keys: smallvec![
-                    key!["empty"],
-                    key!["intermediate"],
-                    key!["leaf"],
-                    key!["both"],
-                ],
-                children: smallvec![],
-                values: smallvec![
-                    Arc::new(NodeData::empty()),
-                    Arc::new(NodeData::with_descendants()),
-                    Arc::new(NodeData::with_value(value!(1))),
-                    Arc::new(NodeData::new(Some(value!(2)), true)),
+                    Arc::new(value!(true)),
+                    Arc::new(value!(-42)),
+                    Arc::new(value!(3.14159)),
+                    Arc::new(value!('🦀')),
+                    Arc::new(value!("hello")),
+                    Arc::new(value!(serde_json::json!({"nested": [1, 2, 3]}))),
                 ],
                 is_leaf: true,
             };
@@ -982,14 +432,30 @@ mod tests {
                 ],
                 children: smallvec![],
                 values: smallvec![
-                    Arc::new(NodeData::with_value(value!("deep"))),
-                    Arc::new(NodeData::with_value(value!(12345))),
+                    Arc::new(value!("deep")),
+                    Arc::new(value!(12345)),
                 ],
                 is_leaf: true,
             };
             let bytes = bincode::serialize(&node).unwrap();
             let restored: Node = bincode::deserialize(&bytes).unwrap();
             assert_eq!(node, restored);
+        }
+
+        #[test]
+        fn values_have_no_tag_byte() {
+            let (k, v) = (key![1, "a"], value!("x"));
+            let node = Node {
+                keys: smallvec![k.clone()],
+                children: smallvec![],
+                values: smallvec![Arc::new(v.clone())],
+                is_leaf: true,
+            };
+            let plain = (vec![k], Vec::<NodeId>::new(), vec![v], true);
+            assert_eq!(
+                bincode::serialize(&node).unwrap(),
+                bincode::serialize(&plain).unwrap()
+            );
         }
 
         #[test]
@@ -1010,7 +476,7 @@ mod tests {
             let node = Node {
                 keys: smallvec![key!["test"]],
                 children: smallvec![],
-                values: smallvec![Arc::new(NodeData::with_value(value!(42)))],
+                values: smallvec![Arc::new(value!(42))],
                 is_leaf: true,
             };
             let bytes = bincode::serialize(&node).unwrap();

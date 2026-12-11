@@ -60,7 +60,7 @@ use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
 use crate::database::Database;
 use crate::error::StorageError;
-use crate::node::{NodeData, NodeId};
+use crate::node::NodeId;
 use crate::wal::WalRecord;
 
 /// One stream of snapshot entries, with the next entry peeked.
@@ -1081,7 +1081,7 @@ impl fmt::Debug for TransactionBuilder {
 #[derive(Debug, Clone)]
 pub(crate) enum WriteOp {
     /// SET operation with new value.
-    Set(NodeData),
+    Set(Value),
     /// DELETE single key.
     Delete,
     /// KILL entire subtree.
@@ -1094,8 +1094,7 @@ impl WriteOp {
     /// Returns the value this write leaves at its own key.
     fn value(&self) -> Option<Value> {
         match self {
-            Self::Set(d) => d.value.clone(),
-            Self::KillSet(v) => Some(v.clone()),
+            Self::Set(v) | Self::KillSet(v) => Some(v.clone()),
             Self::Delete | Self::KillSubtree => None,
         }
     }
@@ -1138,14 +1137,12 @@ impl Writes {
                     WriteOp::KillSubtree | WriteOp::KillSet(_) => {
                         WriteOp::KillSet(val)
                     }
-                    WriteOp::Set(_) | WriteOp::Delete => {
-                        WriteOp::Set(NodeData::with_value(val))
-                    }
+                    WriteOp::Set(_) | WriteOp::Delete => WriteOp::Set(val),
                 };
                 e.insert(op);
             }
             btree_map::Entry::Vacant(e) => {
-                e.insert(WriteOp::Set(NodeData::with_value(val)));
+                e.insert(WriteOp::Set(val));
             }
         }
     }
@@ -1757,16 +1754,9 @@ impl Transaction {
             .sum::<usize>();
         let wrote_global = n_recs > 0;
         let buf = Vec::with_capacity(n_recs + usize::from(wrote_global));
-        let mut recs = global_ops().try_fold(buf, |mut recs, (n, k, op)| {
+        let mut recs = global_ops().fold(buf, |mut recs, (n, k, op)| {
             let (kill, val) = match op {
-                WriteOp::Set(data) => {
-                    let val = data.value.clone().ok_or_else(|| {
-                        StorageError::InvalidConfiguration(
-                            "Set operation has no value".into(),
-                        )
-                    })?;
-                    (false, Some(val))
-                }
+                WriteOp::Set(val) => (false, Some(val.clone())),
                 WriteOp::KillSubtree | WriteOp::Delete => (true, None),
                 WriteOp::KillSet(val) => (true, Some(val.clone())),
             };
@@ -1781,8 +1771,8 @@ impl Transaction {
                 key: k.clone(),
                 value,
             }));
-            Ok::<_, StorageError>(recs)
-        })?;
+            recs
+        });
         recs.extend(wrote_global.then_some(WalRecord::TxnCommit { txn_id }));
         self.db.wal_append_batch(recs).await?;
 
@@ -1799,25 +1789,29 @@ impl Transaction {
                             let name = Arc::clone(&name);
                             async move {
                                 match write_op {
-                                    WriteOp::Set(data) => {
-                                        let val = data.value.ok_or_else(|| {
-                                            StorageError::InvalidConfiguration(
-                                                "Set operation has no value".into(),
-                                            )
-                                        })?;
-                                        db.set_with_txn(&name, &key, val, txn_id, start_ts)
-                                            .await
+                                    WriteOp::Set(val) => {
+                                        db.set_with_txn(
+                                            &name, &key, val, txn_id, start_ts,
+                                        )
+                                        .await
                                     }
                                     WriteOp::KillSubtree | WriteOp::Delete => {
-                                        db.kill_with_txn(&name, &key, txn_id, start_ts).await
+                                        db.kill_with_txn(
+                                            &name, &key, txn_id, start_ts,
+                                        )
+                                        .await
                                     }
                                     // The kill first, then the value it
                                     // leaves at its own key
                                     WriteOp::KillSet(val) => {
-                                        db.kill_with_txn(&name, &key, txn_id, start_ts)
-                                            .await?;
-                                        db.set_with_txn(&name, &key, val, txn_id, start_ts)
-                                            .await
+                                        db.kill_with_txn(
+                                            &name, &key, txn_id, start_ts,
+                                        )
+                                        .await?;
+                                        db.set_with_txn(
+                                            &name, &key, val, txn_id, start_ts,
+                                        )
+                                        .await
                                     }
                                 }
                             }

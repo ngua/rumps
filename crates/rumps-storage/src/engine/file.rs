@@ -1681,7 +1681,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::node::NodeData;
 
     // Test Helpers
 
@@ -1725,9 +1724,7 @@ mod tests {
             keys: (0..n).map(|i| key![i as i64, "NAME"]).collect(),
             children: smallvec![],
             values: (0..n)
-                .map(|i| {
-                    Arc::new(NodeData::with_value(value!(format!("{pad}{i}"))))
-                })
+                .map(|i| Arc::new(value!(format!("{pad}{i}"))))
                 .collect(),
             is_leaf: true,
         }

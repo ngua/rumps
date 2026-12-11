@@ -1018,7 +1018,7 @@ impl Database {
             Some(root) => self
                 .btree
                 .collect_at(root, scan.into(), None)
-                .map(|r| r.map(|(k, data)| (k, data.value)).map_err(Into::into))
+                .map(|r| r.map(|(k, v)| (k, Some(v))).map_err(Into::into))
                 .boxed(),
             None => stream::empty().boxed(),
         };
@@ -1043,7 +1043,7 @@ impl Database {
             Some(root) => self
                 .btree
                 .collect_past_at(root, key, end)
-                .map(|r| r.map(|(k, data)| (k, data.value)).map_err(Into::into))
+                .map(|r| r.map(|(k, v)| (k, Some(v))).map_err(Into::into))
                 .boxed(),
             None => stream::empty().boxed(),
         };
@@ -1344,7 +1344,7 @@ impl Database {
             Some(root) => self
                 .btree
                 .collect_prefix_at(root, prefix, dir)
-                .map(|r| r.map(|(k, data)| (k, data.value)).map_err(Into::into))
+                .map(|r| r.map(|(k, v)| (k, Some(v))).map_err(Into::into))
                 .boxed(),
             None => stream::empty().boxed(),
         };
