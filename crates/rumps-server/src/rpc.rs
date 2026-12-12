@@ -1241,6 +1241,37 @@ mod tests {
             assert!(lines.is_empty());
         }
 
+        /// `[100]` has a descendant but no value, so it gets no line; the
+        /// only line is that of `[100, "NAME"]`, with its value
+        #[tokio::test]
+        async fn global_collect_streams_only_keys_with_a_value() {
+            let state = test_state().await;
+            let sess = create_session(&state);
+
+            seed_global(
+                &state,
+                &sess,
+                "TREE",
+                &[(json!([100, "NAME"]), json!("Alice"))],
+            )
+            .await;
+
+            let lines = collect_lines(
+                rpc(
+                    &state,
+                    &sess,
+                    json!({"op": "global.collect", "name": "TREE"}),
+                )
+                .await,
+            )
+            .await;
+
+            assert_eq!(
+                lines,
+                vec![json!({"key": [100.0, "NAME"], "value": "Alice"})]
+            );
+        }
+
         #[tokio::test]
         async fn global_collect_bounded_scan() {
             let state = test_state().await;

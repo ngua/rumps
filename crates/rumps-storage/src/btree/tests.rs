@@ -1,6 +1,6 @@
 #[cfg(test)]
 #[allow(clippy::module_inception, reason = "`btree::tests` is a test file")]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use futures::{StreamExt, TryStreamExt, future};
@@ -10,6 +10,41 @@ mod tests {
 
     use crate::btree::*;
     use crate::error::StorageError;
+
+    /// Asserts the B-tree invariants of the tree at `root`; every node but
+    /// the root holds `min_degree - 1` to `2 * min_degree - 1` keys, the
+    /// root holds at most that many and holds a key unless it is a leaf,
+    /// every internal node has one more child than keys, and every leaf is
+    /// at the same depth. `at` names the case for a failure message.
+    pub(crate) async fn assert_valid(bt: &BTree, root: NodeId, at: &str) {
+        let (min, max) = (bt.min_degree() - 1, 2 * bt.min_degree() - 1);
+        let mut stack = vec![(root, 0usize)];
+        let mut depths = Vec::new();
+
+        while let Some((id, d)) = stack.pop() {
+            let n = bt.load_node(id).await.unwrap();
+            let len = n.keys.len();
+            assert!(
+                if id == root {
+                    (n.is_leaf || len > 0) && len <= max
+                } else {
+                    (min..=max).contains(&len)
+                },
+                "{id:?} at depth `{d}` holds `{len}` keys; {at}",
+            );
+            if n.is_leaf {
+                depths.push(d);
+            } else {
+                assert_eq!(n.children.len(), len + 1, "{id:?}; {at}");
+                stack.extend(n.children.iter().map(|&c| (c, d + 1)));
+            }
+        }
+
+        assert!(
+            depths.iter().all(|d| Some(d) == depths.first()),
+            "leaves at depths `{depths:?}`; {at}"
+        );
+    }
 
     #[test]
     fn test_btree_new() {
@@ -1059,6 +1094,107 @@ mod tests {
             assert_all_gone(&btree, r, (1..=depth).map(mk)).await;
             assert_all_present(&btree, r, [key![2]]).await;
         }
+
+        /// Killing every key of an internal node's subtree used to merge its
+        /// two emptied boundary leaves into one empty leaf under a keyless
+        /// node; rebalancing that node at its parent left the empty leaf in
+        /// place, so `query` from the start found nothing
+        #[tokio::test]
+        async fn kill_leaves_no_empty_leaf() {
+            let bt = BTreeBuilder::default().min_degree(2).build().unwrap();
+            let root = bt.create_tree().await.unwrap();
+
+            let r = bulk_insert(
+                &bt,
+                root,
+                (0..3i64)
+                    .map(|i| key![0, i])
+                    .chain((0..6i64).map(|i| key![1, i]))
+                    .map(|k| (k, value!(1))),
+            )
+            .await;
+            let r = bt.kill_internal(r, &key![0]).await.unwrap().unwrap();
+
+            assert_valid(&bt, r, "killing `{0}` of `{0,0}..{1,5}`").await;
+            assert_eq!(
+                bt.query_at(r, None, None).await.unwrap(),
+                Some(key![1, 0])
+            );
+            let want: Vec<Key> = (0..6i64).map(|i| key![1, i]).collect();
+            let fwd: Vec<Key> = bt
+                .collect_at(r, Scan::forward(..), None)
+                .map_ok(|(k, _)| k)
+                .try_collect()
+                .await
+                .unwrap();
+            let rev: Vec<Key> = bt
+                .collect_at(r, Scan::reverse(..), None)
+                .map_ok(|(k, _)| k)
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(fwd, want);
+            assert_eq!(rev, want.into_iter().rev().collect::<Vec<_>>());
+        }
+
+        /// Every kill of a whole first, middle or last group of keys from
+        /// small trees of every shape that three groups of `1` to `29` and
+        /// `1` to `11` keys build, at `min_degree` `2` and `3`, leaves a
+        /// valid tree holding exactly the other groups
+        #[tokio::test]
+        async fn kill_keeps_invariants() {
+            let cases = [2usize, 3].into_iter().flat_map(|t| {
+                (1..30i64).flat_map(move |n| {
+                    (1..12i64)
+                        .flat_map(move |m| (0..3i64).map(move |g| (t, n, m, g)))
+                })
+            });
+
+            futures::stream::iter(cases)
+                .for_each(|(t, n, m, g)| async move {
+                    let bt =
+                        BTreeBuilder::default().min_degree(t).build().unwrap();
+                    let root = bt.create_tree().await.unwrap();
+                    let all: Vec<Key> = [n, m, m]
+                        .into_iter()
+                        .zip(0i64..)
+                        .flat_map(|(len, h)| (0..len).map(move |i| key![h, i]))
+                        .collect();
+
+                    let r = bulk_insert(
+                        &bt,
+                        root,
+                        all.iter().map(|k| (k.clone(), value!(1))),
+                    )
+                    .await;
+                    let r = bt.kill_internal(r, &key![g]).await.unwrap();
+                    let r = r.unwrap();
+
+                    let at = format!("`{t}`, `{n}`, `{m}`, killing `{g}`");
+                    assert_valid(&bt, r, &at).await;
+                    let want: Vec<Key> = all
+                        .into_iter()
+                        .filter(|k| !k.starts_with(&key![g]))
+                        .collect();
+                    let got: Vec<Key> = bt
+                        .collect_at(r, Scan::reverse(..), None)
+                        .map_ok(|(k, _)| k)
+                        .try_collect()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        got,
+                        want.iter().rev().cloned().collect::<Vec<_>>(),
+                        "{at}"
+                    );
+                    assert_eq!(
+                        bt.query_at(r, None, None).await.unwrap().as_ref(),
+                        want.first(),
+                        "{at}"
+                    );
+                })
+                .await;
+        }
     }
 
     #[cfg(test)]
@@ -2016,13 +2152,18 @@ mod tests {
             let vals: Vec<i64> = (1..=20).collect();
             let root = build(&bt, &vals).await;
 
-            // Find the smallest key in the tree whose predecessor
-            // must come from an ancestor node. We pick `4` since with
-            // `min_degree=2` it is likely at the start of a leaf whose
-            // predecessor `3` sits in an ancestor.
-            let res = bt.find_predecessor_entry(root, &key![4]).await.unwrap();
-            let (k, _) = res.unwrap();
-            assert_eq!(k, key![3]);
+            // The key after the root's first separator is the first key of
+            // a leaf, so its predecessor is that separator in the root
+            let top = bt.find_node(root).await.unwrap();
+            assert!(!top.is_leaf);
+            let sep = top.keys.first().unwrap().clone();
+            let v = vals.iter().copied().find(|&v| key![v] == sep).unwrap();
+
+            let res =
+                bt.find_predecessor_entry(root, &key![v + 1]).await.unwrap();
+            let (k, d) = res.unwrap();
+            assert_eq!(k, sep);
+            assert_eq!(*d, value!(v));
         }
 
         #[tokio::test]

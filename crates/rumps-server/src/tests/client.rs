@@ -477,6 +477,40 @@ async fn txn_collect_with_limit() {
     c.close().await.unwrap();
 }
 
+/// `[1]..=[1]` holds no key with a value, although `[1]` has a descendant
+#[tokio::test]
+async fn txn_collect_nothing_in_range() {
+    let url = serve().await;
+    let c = Client::connect(&url).await.unwrap();
+
+    let txn = c.txn().await.unwrap();
+    txn.set("DATA", &key![1, "a"], Value::Integer(10))
+        .await
+        .unwrap();
+    txn.set("DATA", &key![3], Value::Integer(30)).await.unwrap();
+    txn.commit().await.unwrap();
+
+    let txn = c.txn().await.unwrap();
+    let scans = [
+        Scan::forward(key![1]..=key![1]),
+        Scan::reverse(key![1]..=key![1]),
+        Scan::forward(key![4]..),
+    ];
+    futures::stream::iter(scans)
+        .for_each(|s| {
+            let txn = &txn;
+            async move {
+                let stream = txn.collect("DATA", s, None).await.unwrap();
+                let entries: Vec<_> = stream.try_collect().await.unwrap();
+                assert!(entries.is_empty());
+            }
+        })
+        .await;
+
+    txn.commit().await.unwrap();
+    c.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn convenience_collect() {
     let url = serve().await;
@@ -672,10 +706,10 @@ mod ndjson {
 
     use axum::http;
     use bytes::Bytes;
-    use futures::TryStreamExt;
+    use futures::{StreamExt, TryStreamExt};
     use rumps_types::{Key, Value, key};
 
-    use crate::client::RpcHandle;
+    use crate::client::{Error, RpcHandle};
 
     fn mock_resp(chunks: Vec<&[u8]>) -> reqwest::Response {
         let owned: Vec<Bytes> =
@@ -740,6 +774,29 @@ mod ndjson {
         let entries = collect(resp).await;
 
         assert!(entries.is_empty());
+    }
+
+    /// Only keys that have a value are streamed, so a line whose value is
+    /// `null` or missing is malformed; the line before it still parses
+    #[tokio::test]
+    async fn line_without_a_value() {
+        let bad: [&[u8]; 2] =
+            [b"{\"key\":[100],\"value\":null}\n", b"{\"key\":[100]}\n"];
+        futures::stream::iter(bad)
+            .for_each(|l| async move {
+                let resp =
+                    mock_resp(vec![b"{\"key\":[1.0],\"value\":10}\n", l]);
+                let got: Vec<_> = RpcHandle::ndjson(resp).collect().await;
+                match got.as_slice() {
+                    [Ok(e), Err(Error::Parse(_))] => {
+                        assert_eq!(*e, (key![1.0], Value::Integer(10)));
+                    }
+                    other => {
+                        panic!("expected an entry and an error: {other:?}")
+                    }
+                }
+            })
+            .await;
     }
 
     #[tokio::test]

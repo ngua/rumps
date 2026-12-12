@@ -98,7 +98,7 @@ impl NodeCache {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Statistics tracking for B-tree operations.
 ///
@@ -1285,6 +1285,15 @@ impl BTree {
     ///   separators were just removed, leaving them adjacent with no key between
     ///   them) via `merge_boundary_pair`. Then rebalances the merged child if
     ///   it ended up underfull.
+    ///
+    /// After its `Fixup`, a node's subtree is valid except along a chain from
+    /// the node down: the node may be underfull, and when it has no keys, so
+    /// may its one child, and so on. Rebalancing a keyless child fills it
+    /// from a sibling, or merges it into one, but leaves its one child where
+    /// it was, so the rebalancing continues down the chain; the keyless child
+    /// gets one key more than the minimum, so that a merge below it cannot
+    /// leave it short. A node with no keys to rebalance with leaves its chain
+    /// to its parent, and the root's to `shrink_root_chain`.
     async fn remove_prefix_range(
         &self,
         node_id: NodeId,
@@ -1422,17 +1431,55 @@ impl BTree {
                         total += n_match;
                     }
 
-                    // The merged (or sole boundary) child at `start` may be
-                    // underfull after losing its prefix-matching keys. Fix it
-                    // now so the invariant holds when our caller inspects us.
-                    let parent = self.load_node(id).await?;
-                    if let Some(&cid) = parent.children.get(start) {
-                        let underfull = self.load_node(cid).await?.keys.len()
-                            < self.min_degree - 1;
-                        let has_keys = !parent.keys.is_empty();
-                        drop(parent);
-                        if underfull && has_keys {
-                            self.fix_underfull_node(id, start).await?;
+                    // The merged (or sole boundary) child at `start` heads a
+                    // chain that may be underfull after losing its prefix
+                    // matching keys. Fix it now, down to the first node that
+                    // keeps a key, so the invariant holds when our caller
+                    // inspects us.
+                    let min = self.min_degree - 1;
+                    let mut at = self
+                        .load_node(id)
+                        .await?
+                        .children
+                        .get(start)
+                        .map(|&c| (id, c));
+
+                    while let Some((p, c)) = at.take() {
+                        let pn = self.load_node(p).await?;
+                        let cn = self.load_node(c).await?;
+                        // A keyless child has one child, which stays a child
+                        // of `c` unless `c` merges into `sib`. Fixing that
+                        // one may merge it, taking a key from its parent,
+                        // so `c` gets one more than the minimum first
+                        let next = cn
+                            .keys
+                            .is_empty()
+                            .then(|| cn.children.first().copied())
+                            .flatten();
+                        let want = min + usize::from(next.is_some());
+                        if cn.keys.len() < want && !pn.keys.is_empty() {
+                            let i = pn
+                                .children
+                                .iter()
+                                .position(|&x| x == c)
+                                .ok_or_else(|| {
+                                    StorageError::InvalidOperation(
+                                        "Underfull child missing".into(),
+                                    )
+                                })?;
+                            let sib = i
+                                .checked_sub(1)
+                                .and_then(|j| pn.children.get(j).copied());
+                            let need = want - cn.keys.len();
+                            // Unshared, so the rebalance mutates in place
+                            drop(pn);
+                            drop(cn);
+
+                            let merged =
+                                self.fix_underfull_node(p, i, need).await?;
+                            at = next.map(|g| {
+                                (sib.filter(|_| merged).unwrap_or(c), g)
+                            });
                         }
                     }
                 }
@@ -2468,129 +2515,106 @@ impl BTree {
         Ok(new_root)
     }
 
-    /// Fixes an underfull node by borrowing from sibling or merging.
+    /// Gives the child at `child_idx` of `parent_id` the `need` keys it
+    /// lacks: it borrows them all from one sibling that can spare them, the
+    /// left one first, or else merges with a sibling, the left one first. A
+    /// kill can leave a child any number of keys short, so one borrow at a
+    /// time is not enough.
+    ///
+    /// A merge only happens when the sibling holds fewer than `min + need`
+    /// keys, and the caller never asks for more than `min + 1` keys in all,
+    /// so the merged node holds at most `2 * min_degree - 1` keys and never
+    /// has to split.
     ///
     /// Returns `true` if a merge was performed (parent lost a key).
     async fn fix_underfull_node(
         &self,
         parent_id: NodeId,
         child_idx: usize,
+        need: usize,
     ) -> Result<bool> {
         let parent = self.load_node(parent_id).await?;
-        let min_keys = self.min_degree - 1;
+        let min = self.min_degree - 1;
         let err = |i| {
             StorageError::InvalidOperation(format!("Index {} out of bounds", i))
         };
 
-        // Check if we can borrow from left sibling
-        let borrow_left = if child_idx > 0 {
-            let left_id = *parent
-                .children
-                .get(child_idx - 1)
-                .ok_or_else(|| err(child_idx - 1))?;
-            let left = self.load_node(left_id).await?;
-            left.keys.len() > min_keys
-        } else {
-            false
-        };
+        let child_id = *parent
+            .children
+            .get(child_idx)
+            .ok_or_else(|| err(child_idx))?;
+        let left = child_idx
+            .checked_sub(1)
+            .and_then(|i| parent.children.get(i).copied());
+        let right = parent.children.get(child_idx + 1).copied();
 
-        // Check if we can borrow from right sibling
-        let borrow_right = if !borrow_left
-            && child_idx < parent.children.len().saturating_sub(1)
-        {
-            let right_id = *parent
-                .children
-                .get(child_idx + 1)
-                .ok_or_else(|| err(child_idx + 1))?;
-            let right = self.load_node(right_id).await?;
-            right.keys.len() > min_keys
+        // Every sibling can spare nothing, so the lookups below would find
+        // one and then ask it for no key at all
+        if need == 0 {
+            Ok(false)
         } else {
-            false
-        };
-
-        if borrow_left {
-            // Borrow from left sibling
-            let left_id = *parent
-                .children
-                .get(child_idx - 1)
-                .ok_or_else(|| err(child_idx - 1))?;
-            drop(parent);
-            self.borrow_from_sibling(
-                parent_id,
-                child_idx,
-                left_id,
-                BorrowDir::Left,
-            )
-            .await?;
-            Ok(false) // No merge, parent unchanged
-        } else if borrow_right {
-            // Borrow from right sibling
-            let right_id = *parent
-                .children
-                .get(child_idx + 1)
-                .ok_or_else(|| err(child_idx + 1))?;
-            drop(parent);
-            self.borrow_from_sibling(
-                parent_id,
-                child_idx,
-                right_id,
-                BorrowDir::Right,
-            )
-            .await?;
-            Ok(false) // No merge, parent unchanged
-        } else {
-            // Must merge - prefer left sibling
-            let (left_id, right_id, sep_idx) = if child_idx > 0 {
-                (
-                    *parent
-                        .children
-                        .get(child_idx - 1)
-                        .ok_or_else(|| err(child_idx - 1))?,
-                    *parent
-                        .children
-                        .get(child_idx)
-                        .ok_or_else(|| err(child_idx))?,
-                    child_idx - 1,
-                )
-            } else {
-                (
-                    *parent
-                        .children
-                        .get(child_idx)
-                        .ok_or_else(|| err(child_idx))?,
-                    *parent
-                        .children
-                        .get(child_idx + 1)
-                        .ok_or_else(|| err(child_idx + 1))?,
-                    child_idx,
-                )
+            let spares = async |s: NodeId| -> Result<bool> {
+                self.load_node(s).await.map(|n| n.keys.len() >= min + need)
             };
-            let sep_key = parent
-                .keys
-                .get(sep_idx)
-                .ok_or_else(|| err(sep_idx))?
-                .clone();
-            let sep_val = Arc::clone(
-                parent.values.get(sep_idx).ok_or_else(|| err(sep_idx))?,
-            );
-            drop(parent);
+            let src = match (left, right) {
+                (Some(l), _) if spares(l).await? => Some((l, BorrowDir::Left)),
+                (_, Some(r)) if spares(r).await? => Some((r, BorrowDir::Right)),
+                _ => None,
+            };
 
-            self.merge_nodes(left_id, sep_key, sep_val, right_id)
-                .await?;
-            self.remove_separator_from_parent(parent_id, sep_idx)
-                .await?;
+            match src {
+                Some((sib, dir)) => {
+                    drop(parent);
+                    self.borrow_from_sibling(
+                        parent_id, child_idx, sib, dir, need,
+                    )
+                    .await?;
+                    Ok(false)
+                }
+                None => {
+                    let (left_id, right_id, sep_idx) = match left {
+                        Some(l) => (l, child_id, child_idx - 1),
+                        None => (
+                            child_id,
+                            right.ok_or_else(|| err(child_idx + 1))?,
+                            child_idx,
+                        ),
+                    };
+                    let sep_key = parent
+                        .keys
+                        .get(sep_idx)
+                        .ok_or_else(|| err(sep_idx))?
+                        .clone();
+                    let sep_val = Arc::clone(
+                        parent
+                            .values
+                            .get(sep_idx)
+                            .ok_or_else(|| err(sep_idx))?,
+                    );
+                    drop(parent);
 
-            Ok(true) // Merged, parent lost a key
+                    self.merge_nodes(left_id, sep_key, sep_val, right_id)
+                        .await?;
+                    self.remove_separator_from_parent(parent_id, sep_idx)
+                        .await?;
+
+                    Ok(true)
+                }
+            }
         }
     }
 
-    /// Borrows a key from a sibling.
+    /// Moves `n` keys from a sibling into the child at `child_idx` through
+    /// their separator: the separator and the `n - 1` keys nearest the child
+    /// go into it, along with the sibling's `n` children nearest it, and the
+    /// next key of the sibling becomes the separator.
     async fn borrow_from_sibling(
         &self,
         parent_id: NodeId,
         child_idx: usize,
         sib_id: NodeId,
         dir: BorrowDir,
+        n: usize,
     ) -> Result<()> {
         let err = |i| {
             StorageError::InvalidOperation(format!("Index {} out of bounds", i))
@@ -2614,48 +2638,74 @@ impl BTree {
         let sep_val =
             Arc::clone(parent.values.get(sep_idx).ok_or_else(|| err(sep_idx))?);
 
-        // Extract from sibling (pop from end if left, drain first if right)
-        let (new_sep_key, new_sep_val, borrowed_child) =
+        // Take the `n` keys nearest the child from the sibling, the farthest
+        // of which becomes the separator, and its `n` nearest children
+        let (new_sep_key, new_sep_val, keys, vals, kids) =
             self.nodes.try_modify(sib_id, |sib| {
-                let empty =
-                    || StorageError::InvalidOperation("Empty sibling".into());
+                let short = || {
+                    StorageError::InvalidOperation(format!(
+                        "Sibling cannot lend {} keys",
+                        n
+                    ))
+                };
+                let len = sib.keys.len();
+                let at =
+                    len.checked_sub(n).filter(|_| n > 0).ok_or_else(short)?;
+                let leaf = sib.is_leaf;
                 match dir {
-                    BorrowDir::Left => Ok((
-                        sib.keys.pop().ok_or_else(empty)?,
-                        sib.values.pop().ok_or_else(empty)?,
-                        if sib.is_leaf {
-                            None
+                    BorrowDir::Left => {
+                        let keys: KeyVec = sib.keys.drain(at + 1..).collect();
+                        let vals: ValueVec =
+                            sib.values.drain(at + 1..).collect();
+                        let kids: ChildVec = if leaf {
+                            ChildVec::new()
                         } else {
-                            sib.children.pop()
-                        },
-                    )),
-                    BorrowDir::Right => Ok((
-                        sib.keys.drain(..1).next().ok_or_else(empty)?,
-                        sib.values.drain(..1).next().ok_or_else(empty)?,
-                        if sib.is_leaf {
-                            None
+                            sib.children.drain(at + 1..).collect()
+                        };
+                        Ok((
+                            sib.keys.pop().ok_or_else(short)?,
+                            sib.values.pop().ok_or_else(short)?,
+                            keys,
+                            vals,
+                            kids,
+                        ))
+                    }
+                    BorrowDir::Right => {
+                        let mut keys: KeyVec = sib.keys.drain(..n).collect();
+                        let mut vals: ValueVec =
+                            sib.values.drain(..n).collect();
+                        let kids: ChildVec = if leaf {
+                            ChildVec::new()
                         } else {
-                            sib.children.drain(..1).next()
-                        },
-                    )),
+                            sib.children.drain(..n).collect()
+                        };
+                        Ok((
+                            keys.pop().ok_or_else(short)?,
+                            vals.pop().ok_or_else(short)?,
+                            keys,
+                            vals,
+                            kids,
+                        ))
+                    }
                 }
             })?;
 
-        // Insert separator into child (front if left, end if right)
+        // The separator and the taken keys go in on the sibling's side of
+        // the child, in order, and so do the taken children
         self.nodes.modify(child_id, |child| match dir {
             BorrowDir::Left => {
-                child.keys.insert(0, sep_key);
-                child.values.insert(0, sep_val);
-                borrowed_child
-                    .into_iter()
-                    .for_each(|c| child.children.insert(0, c));
+                child.keys.insert_many(0, keys.into_iter().chain([sep_key]));
+                child
+                    .values
+                    .insert_many(0, vals.into_iter().chain([sep_val]));
+                child.children.insert_many(0, kids);
             }
             BorrowDir::Right => {
                 child.keys.push(sep_key);
+                child.keys.extend(keys);
                 child.values.push(sep_val);
-                borrowed_child
-                    .into_iter()
-                    .for_each(|c| child.children.push(c));
+                child.values.extend(vals);
+                child.children.extend(kids);
             }
         })?;
 

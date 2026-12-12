@@ -4212,14 +4212,15 @@ mod tests {
             .await
             .unwrap();
 
-            // Counted only under the `debug` feature, and always `0` without
-            // it; the subtree walk the kill used to log its entries read
-            // every one of them through a cursor
+            // Only the `debug` feature counts entries read; the subtree walk
+            // the kill used to log read every one of them through a cursor
+            #[cfg(feature = "debug")]
             let read = db.debug().await.btree.entries_read;
             let n = name.clone();
             db.transaction(|txn| async move { txn.kill(&n, &key![1]).await })
                 .await
                 .unwrap();
+            #[cfg(feature = "debug")]
             assert_eq!(db.debug().await.btree.entries_read, read);
 
             assert_eq!(
@@ -4381,6 +4382,521 @@ mod tests {
             );
             assert_eq!(db.get(&keep, &key![1]).await.unwrap(), Some(value!(3)));
             db.close().await.unwrap();
+        }
+    }
+
+    mod value_entries {
+        use std::iter;
+
+        use rumps_types::{Dir, key, value};
+        use serde_json::json;
+
+        use super::*;
+        use crate::btree::tests::tests::assert_valid;
+
+        /// A database whose global `^A` holds `pairs`, committed in one
+        /// transaction
+        async fn seeded(pairs: Vec<(Key, Value)>) -> Database {
+            let db = Database::in_memory().unwrap();
+            db.transaction(|txn| async move {
+                txn.set_many(&global!("A"), &pairs).await
+            })
+            .await
+            .unwrap();
+            db
+        }
+
+        /// Kills `key` of `^A` in a transaction of its own
+        async fn kill(db: &Database, k: Key) {
+            db.transaction(
+                |txn| async move { txn.kill(&global!("A"), &k).await },
+            )
+            .await
+            .unwrap();
+        }
+
+        /// Every committed entry of `name` over `scan`
+        async fn entries(
+            db: &Database,
+            name: &Name,
+            scan: Scan,
+        ) -> Vec<(Key, Value)> {
+            db.collect(name, scan)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap()
+        }
+
+        /// Every entry of `name` that `txn` sees over `scan`
+        async fn txn_entries(
+            txn: &Transaction,
+            name: &Name,
+            scan: Scan,
+        ) -> Vec<(Key, Value)> {
+            txn.collect(name, scan)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn set_creates_no_prefix_entries() {
+            let db = seeded(vec![(key![1, 2, 3], value!("x"))]).await;
+            let a = global!("A");
+
+            // Every stored entry has a value, so `collect` yields them all
+            assert_eq!(
+                entries(&db, &a, Scan::forward(..)).await,
+                vec![(key![1, 2, 3], value!("x"))]
+            );
+            assert_eq!(db.get(&a, &key![1]).await.unwrap(), None);
+            assert_eq!(db.get(&a, &key![1, 2]).await.unwrap(), None);
+        }
+
+        #[tokio::test]
+        async fn descendants_are_derived() {
+            let db = seeded(vec![(key![1, 2, 3], value!("x"))]).await;
+            let a = global!("A");
+
+            assert_eq!(
+                db.data(&a, &key![1]).await.unwrap(),
+                DataStatus::HasDescendants
+            );
+            assert_eq!(
+                db.data(&a, &key![1, 2]).await.unwrap(),
+                DataStatus::HasDescendants
+            );
+            assert_eq!(
+                db.data(&a, &key![1, 2, 3]).await.unwrap(),
+                DataStatus::HasValue
+            );
+            assert_eq!(
+                db.data(&a, &key![2]).await.unwrap(),
+                DataStatus::NoData
+            );
+        }
+
+        #[tokio::test]
+        async fn value_and_descendants() {
+            let db =
+                seeded(vec![(key![1], value!("a")), (key![1, 2], value!("b"))])
+                    .await;
+
+            assert_eq!(
+                db.data(&global!("A"), &key![1]).await.unwrap(),
+                DataStatus::Both
+            );
+        }
+
+        #[tokio::test]
+        async fn successor_that_is_not_a_descendant() {
+            let db =
+                seeded(vec![(key![1], value!("a")), (key![2, 5], value!("b"))])
+                    .await;
+
+            assert_eq!(
+                db.data(&global!("A"), &key![1]).await.unwrap(),
+                DataStatus::HasValue
+            );
+        }
+
+        /// The entry beside the killed range keeps the very `Arc` it held,
+        /// so the kill did not rewrite its value; no entry appears at the
+        /// shared ancestor `{1}`; and no cursor reads an entry, which only
+        /// the `debug` feature counts
+        #[tokio::test]
+        async fn kill_touches_nothing_outside_its_range() {
+            let db = seeded(vec![
+                (key![1, 2, 3], value!(1)),
+                (key![1, 4], value!(2)),
+            ])
+            .await;
+            let a = global!("A");
+
+            let root = db.get_root(&a).await.unwrap().unwrap();
+            let kept = db
+                .btree
+                .get_internal(root, &key![1, 4])
+                .await
+                .unwrap()
+                .unwrap();
+            #[cfg(feature = "debug")]
+            let read = db.debug().await.btree.entries_read;
+
+            kill(&db, key![1, 2]).await;
+
+            #[cfg(feature = "debug")]
+            assert_eq!(db.debug().await.btree.entries_read, read);
+            let root = db.get_root(&a).await.unwrap().unwrap();
+            let after = db
+                .btree
+                .get_internal(root, &key![1, 4])
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(Arc::ptr_eq(&kept, &after), "`{{1,4}}` was rewritten");
+
+            assert_eq!(
+                entries(&db, &a, Scan::forward(..)).await,
+                vec![(key![1, 4], value!(2))]
+            );
+            assert_eq!(db.get(&a, &key![1]).await.unwrap(), None);
+            assert_eq!(
+                db.data(&a, &key![1]).await.unwrap(),
+                DataStatus::HasDescendants
+            );
+        }
+
+        /// `true` and JSON have no successor, so `prefix_upper_bound` of
+        /// either key reaches past `{1}` and would take its siblings too
+        #[tokio::test]
+        async fn kill_of_a_key_whose_last_subscript_has_no_successor() {
+            let db = seeded(vec![
+                (key![1, true], value!(1)),
+                (key![1, true, "a"], value!(2)),
+                (key![1, 5], value!(3)),
+                (key![1, "s"], value!(4)),
+                (key![1, json!({"k": 1})], value!(5)),
+            ])
+            .await;
+
+            kill(&db, key![1, true]).await;
+            kill(&db, key![1, json!({"k": 1})]).await;
+
+            assert_eq!(
+                entries(&db, &global!("A"), Scan::forward(..)).await,
+                vec![(key![1, 5], value!(3)), (key![1, "s"], value!(4))]
+            );
+        }
+
+        #[tokio::test]
+        async fn killing_the_last_descendant() {
+            let db = seeded(vec![(key![1, 4], value!(1))]).await;
+            let a = global!("A");
+
+            kill(&db, key![1, 4]).await;
+
+            assert!(entries(&db, &a, Scan::forward(..)).await.is_empty());
+            assert_eq!(
+                db.data(&a, &key![1]).await.unwrap(),
+                DataStatus::NoData
+            );
+        }
+
+        #[tokio::test]
+        async fn collect_yields_only_keys_with_a_value() {
+            let a = global!("A");
+            let want = vec![(key![1, 2, 3], value!("x"))];
+
+            let db = seeded(want.clone()).await;
+            assert_eq!(entries(&db, &a, Scan::forward(..)).await, want);
+            assert_eq!(entries(&db, &a, Scan::reverse(..)).await, want);
+
+            // A transaction that set the key itself, against an empty `^A`
+            let db = Database::in_memory().unwrap();
+            let txn = db.txn().await.unwrap();
+            txn.set(&a, &key![1, 2, 3], value!("x")).await.unwrap();
+            assert_eq!(txn_entries(&txn, &a, Scan::forward(..)).await, want);
+            assert_eq!(txn_entries(&txn, &a, Scan::reverse(..)).await, want);
+            txn.rollback().await.unwrap();
+        }
+
+        /// `{1}..={1}` holds no stored key even though `{1}` has a
+        /// descendant, and `^B` does not exist
+        #[tokio::test]
+        async fn nothing_in_range() {
+            let db = seeded(vec![(key![1, 2, 3], value!("x"))]).await;
+            let (a, b) = (global!("A"), global!("B"));
+            let scans = [
+                (a.clone(), Scan::forward(key![1]..=key![1])),
+                (a.clone(), Scan::reverse(key![1]..=key![1])),
+                (a.clone(), Scan::forward(key![2]..)),
+                (a.clone(), Scan::reverse(..key![1, 2, 3])),
+                (b.clone(), Scan::forward(..)),
+                (b, Scan::reverse(..)),
+            ];
+
+            let txn = db.txn().await.unwrap();
+            stream::iter(scans)
+                .for_each(|(n, s)| {
+                    let (db, txn) = (&db, &txn);
+                    async move {
+                        assert!(
+                            entries(db, &n, s.clone()).await.is_empty(),
+                            "`Database::collect` of `{n}` over `{s:?}`"
+                        );
+                        assert!(
+                            txn_entries(txn, &n, s.clone()).await.is_empty(),
+                            "`Transaction::collect` of `{n}` over `{s:?}`"
+                        );
+                    }
+                })
+                .await;
+            txn.rollback().await.unwrap();
+        }
+
+        /// A deterministic `xorshift64` generator, so a failing run replays
+        /// from its seed
+        struct Rng(u64);
+
+        impl Rng {
+            fn step(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+
+            /// A number in `0..n`
+            fn below(&mut self, n: usize) -> usize {
+                usize::try_from(self.step() % n as u64).unwrap()
+            }
+        }
+
+        /// What a variable should hold, as a map of the keys that have a
+        /// value; a key has descendants when the first key after it in the
+        /// map starts with it
+        #[derive(Default)]
+        struct Model(BTreeMap<Key, Value>);
+
+        impl Model {
+            fn kill(&mut self, k: &Key) {
+                self.0.retain(|m, _| !m.starts_with(k));
+            }
+
+            fn data(&self, k: &Key) -> DataStatus {
+                let desc = self
+                    .0
+                    .range((Bound::Excluded(k), Bound::Unbounded))
+                    .next()
+                    .is_some_and(|(n, _)| n.starts_with(k));
+                match (self.0.contains_key(k), desc) {
+                    (false, false) => DataStatus::NoData,
+                    (true, false) => DataStatus::HasValue,
+                    (false, true) => DataStatus::HasDescendants,
+                    (true, true) => DataStatus::Both,
+                }
+            }
+
+            fn query(&self, after: Option<&Key>) -> Option<Key> {
+                let lo = after.map_or(Bound::Unbounded, Bound::Excluded);
+                self.0
+                    .range((lo, Bound::Unbounded))
+                    .next()
+                    .map(|(k, _)| k.clone())
+            }
+
+            /// The subscripts at `prefix.len()` of the keys under `prefix`
+            /// come in order, so the first one past `after` is the next
+            fn order(
+                &self,
+                prefix: &Key,
+                after: Option<&Subscript>,
+            ) -> Option<Subscript> {
+                self.0
+                    .range(prefix..)
+                    .map(|(k, _)| k)
+                    .take_while(|k| k.starts_with(prefix))
+                    .filter_map(|k| k.get(prefix.len()))
+                    .find(|s| after.is_none_or(|a| *s > a))
+                    .cloned()
+            }
+
+            fn collect(&self, scan: &Scan) -> Vec<(Key, Value)> {
+                let it = self
+                    .0
+                    .iter()
+                    .filter(|(k, _)| scan.bounds().contains(k))
+                    .map(|(k, v)| (k.clone(), v.clone()));
+                match scan.dir() {
+                    Dir::Forward => it.collect(),
+                    Dir::Reverse => it.rev().collect(),
+                }
+            }
+        }
+
+        /// Applies random sets and kills to a local of a database of
+        /// `min_degree` `deg` and to a `Model`, and every `50` steps checks
+        /// that `get`, `data`, `order`, `query` and `collect` read what the
+        /// model holds. Sets are of every key of depth `1` to `3` over seven
+        /// subscripts covering every type, of which `true` and the JSON have
+        /// no successor; kills are as deep, and now and then of the whole
+        /// variable
+        async fn agree_with_model(deg: usize, seed: u64) {
+            let db = Database::builder().min_degree(deg).in_memory().unwrap();
+            let name = local!("M");
+            let subs = [
+                Subscript::Boolean(false),
+                Subscript::Boolean(true),
+                Subscript::from(1),
+                Subscript::from(2),
+                Subscript::from("a"),
+                Subscript::Char('c'),
+                Subscript::Json(json!({"k": 1})),
+            ];
+            // Every key of depth `0` to `3`, by depth
+            let levels: Vec<Vec<Key>> =
+                iter::successors(Some(vec![Key::new()]), |ks: &Vec<Key>| {
+                    Some(
+                        ks.iter()
+                            .flat_map(|k| {
+                                subs.iter().map(|s| {
+                                    k.iter()
+                                        .chain(iter::once(s))
+                                        .cloned()
+                                        .collect()
+                                })
+                            })
+                            .collect(),
+                    )
+                })
+                .take(4)
+                .collect();
+            let keys: Vec<&Key> = levels.iter().flatten().collect();
+            let orders: Vec<(&Key, Option<&Subscript>)> = levels
+                .iter()
+                .take(3)
+                .flatten()
+                .flat_map(|p| {
+                    iter::once(None)
+                        .chain(subs.iter().map(Some))
+                        .map(move |s| (p, s))
+                })
+                .collect();
+
+            let (db, name, levels, keys, orders) =
+                (&db, &name, &levels, &keys, &orders);
+            let pick = |rng: &mut Rng, d: usize| -> Key {
+                let lvl = levels.get(d).unwrap();
+                lvl.get(rng.below(lvl.len())).unwrap().clone()
+            };
+            let bound = |rng: &mut Rng| -> Bound<Key> {
+                let k = keys.get(rng.below(keys.len())).unwrap();
+                match rng.below(3) {
+                    0 => Bound::Unbounded,
+                    1 => Bound::Included((*k).clone()),
+                    _ => Bound::Excluded((*k).clone()),
+                }
+            };
+
+            stream::iter(1..=1500_usize)
+                .fold(
+                    (Model::default(), Rng(seed)),
+                    |(mut m, mut rng), i| async move {
+                        if rng.below(5) == 0 {
+                            let d = if rng.below(64) == 0 {
+                                0
+                            } else {
+                                1 + rng.below(3)
+                            };
+                            let k = pick(&mut rng, d);
+                            db.kill(name, &k).await.unwrap();
+                            m.kill(&k);
+                        } else {
+                            let d = 1 + rng.below(3);
+                            let k = pick(&mut rng, d);
+                            let v = Value::Integer(i64::try_from(i).unwrap());
+                            db.set(name, &k, v.clone()).await.unwrap();
+                            m.0.insert(k, v);
+                        }
+
+                        if i % 50 == 0 {
+                            let at = format!(
+                                "degree `{deg}`, seed `{seed}`, step `{i}`"
+                            );
+
+                            // A tree that reads right can still be invalid
+                            if let Some(r) = db.get_root(name).await.unwrap() {
+                                assert_valid(&db.btree, r, &at).await;
+                            }
+
+                            let got: Vec<_> = stream::iter(keys.iter())
+                                .then(|k| async move {
+                                    (
+                                        db.get(name, k).await.unwrap(),
+                                        db.data(name, k).await.unwrap(),
+                                        db.query(name, Some(k)).await.unwrap(),
+                                    )
+                                })
+                                .collect()
+                                .await;
+                            let want: Vec<_> = keys
+                                .iter()
+                                .map(|k| {
+                                    (
+                                        m.0.get(*k).cloned(),
+                                        m.data(k),
+                                        m.query(Some(k)),
+                                    )
+                                })
+                                .collect();
+                            assert_eq!(
+                                got, want,
+                                "`get`, `data`, `query` at {at}"
+                            );
+                            assert_eq!(
+                                db.query(name, None).await.unwrap(),
+                                m.query(None),
+                                "first `query` at {at}"
+                            );
+
+                            let got: Vec<_> = stream::iter(orders.iter())
+                                .then(|(p, s)| async move {
+                                    db.order(name, p, *s).await.unwrap()
+                                })
+                                .collect()
+                                .await;
+                            let want: Vec<_> = orders
+                                .iter()
+                                .map(|(p, s)| m.order(p, *s))
+                                .collect();
+                            assert_eq!(got, want, "`order` at {at}");
+
+                            let scans: Vec<Scan> =
+                                iter::once(Scan::forward(..))
+                                    .chain(iter::once(Scan::reverse(..)))
+                                    .chain(iter::repeat_with(|| {
+                                        let dir = if rng.below(2) == 0 {
+                                            Dir::Forward
+                                        } else {
+                                            Dir::Reverse
+                                        };
+                                        let lo = bound(&mut rng);
+                                        Scan::new((lo, bound(&mut rng)), dir)
+                                    }))
+                                    .take(10)
+                                    .collect();
+                            let got: Vec<_> = stream::iter(scans.iter())
+                                .then(|s| entries(db, name, s.clone()))
+                                .collect()
+                                .await;
+                            let want: Vec<_> =
+                                scans.iter().map(|s| m.collect(s)).collect();
+                            assert_eq!(
+                                got, want,
+                                "`collect` over `{scans:?}` at {at}"
+                            );
+                        }
+
+                        (m, rng)
+                    },
+                )
+                .await;
+        }
+
+        #[tokio::test]
+        async fn reads_agree_with_a_model() {
+            stream::iter([
+                (2, 0x9e37_79b9_7f4a_7c15),
+                (3, 1),
+                (8, 0xdead_beef),
+            ])
+            .for_each(|(d, s)| agree_with_model(d, s))
+            .await;
         }
     }
 }
