@@ -30,8 +30,8 @@ This group deletes the prefix entries and every function that maintains them, be
 
 ## 4. Copy-on-write B-tree
 
-- [ ] 4.1 Add `ApplyCtx` (`owned: HashMap<NodeId, Node>`, `retired`, `freed`) and `Garbage` (`Node`, `Subtree`) to `btree.rs`
-- [ ] 4.2 Add the shadowing primitives to `ApplyCtx`: own the root; own a child of an owned parent (clone into `owned` under a fresh `NodeId`, rewrite the parent's child pointer, retire the original); reads that check `owned` before the cache; `modify` that fails for a node that is not owned; on finish, move every owned node into the cache
+- [x] 4.1 Add `ApplyCtx` (`owned: HashMap<NodeId, Node>`, `retired`, `freed`) and `Garbage` (`Node`, `Subtree`) to `btree.rs`
+- [x] 4.2 Add the shadowing primitives to `ApplyCtx`: own the root; own a child of an owned parent (clone into `owned` under a fresh `NodeId`, rewrite the parent's child pointer, retire the original); reads that check `owned` before the cache; `modify` that fails for a node that is not owned; on finish, move every owned node into the cache
 - [ ] 4.3 Convert the insert path to `ApplyCtx`: `set_at_node`, `insert_non_full` and `split_child`. The prefix entry functions (`ensure_ancestors`, `update_descendants_flag`, `insert_non_full_with_data`) no longer exist after task `3.2`, so there is nothing else to convert
 - [ ] 4.4 Convert the kill path to `ApplyCtx`: `remove_prefix_range`, `merge_boundary_pair`, `merge_inner_boundary`, `fix_underfull_node`, `merge_nodes` and `shrink_root_chain` (`update_ancestors_after_kill` no longer exists after task `3.3`; neither does `rebalance_with_ancestors`, whose only caller was the single-key delete path that task `3.3` left unreachable); retire unlinked subtrees (walking only their owned part) instead of calling `delete_subtree`
 - [ ] 4.5 Free owned nodes discarded within the same apply immediately; retire unowned ones

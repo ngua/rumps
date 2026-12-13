@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::future;
-use std::ops::{Bound, ControlFlow};
+use std::ops::{Bound, ControlFlow, Deref};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,6 +15,9 @@ use tokio::sync::RwLock;
 use crate::engine;
 use crate::error::{Result, StorageError};
 use crate::node::{ChildVec, KeyVec, Node, NodeId, ValueVec};
+
+#[cfg(test)]
+pub(crate) mod tests;
 
 /// Conditionally updates B-tree statistics when the `debug` feature is enabled.
 ///
@@ -97,8 +101,139 @@ impl NodeCache {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests;
+/// A node that a commit removed from a published tree; it stays allocated
+/// until no reader can reach it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Garbage {
+    /// A single node: a shadowed original, a merged away sibling or a
+    /// collapsed root.
+    Node(NodeId),
+    /// The root of a subtree that a kill unlinked; the subtree is not walked
+    /// until it is reclaimed.
+    Subtree(NodeId),
+}
+
+/// The state of one apply: the nodes it owns, and the nodes it removed.
+///
+/// A write never mutates a node a published version can reach. Descending
+/// for a write, each node on the path is shadowed: when the apply does not
+/// own it, it is cloned into `owned` under a fresh `NodeId`, its parent's
+/// child pointer is rewritten to the copy, and the original is retired. A
+/// node is shadowed only after its parent, so the owned nodes always form a
+/// connected top part of the tree.
+///
+/// Owned nodes stay out of the node cache until `finish`, so the cache only
+/// ever holds nodes that can no longer be mutated.
+#[derive(Debug, Default)]
+pub(crate) struct ApplyCtx {
+    /// The nodes this apply created or shadowed, which it may mutate.
+    owned: HashMap<NodeId, Node>,
+    /// The published nodes and subtrees this apply removed.
+    retired: Vec<Garbage>,
+    /// Owned nodes this apply discarded, which no reader has seen.
+    ///
+    /// Nothing fills this yet; task `4.5` of the `mvcc-parallel-transactions`
+    /// change, which frees these nodes, has to free each one where it is
+    /// discarded rather than draining this vector at the end: the allocator
+    /// can hand a freed page back to a later `own_root` of the same apply,
+    /// so a `NodeId` recorded here can also name a live entry of `owned`.
+    freed: Vec<NodeId>,
+}
+
+/// A node read during an apply; borrowed from the `ApplyCtx` when it owns
+/// the node, and shared with the node cache otherwise.
+enum NodeRef<'a> {
+    Owned(&'a Node),
+    Shared(Arc<Node>),
+}
+
+impl Deref for NodeRef<'_> {
+    type Target = Node;
+
+    fn deref(&self) -> &Node {
+        match self {
+            Self::Owned(n) => n,
+            Self::Shared(n) => n,
+        }
+    }
+}
+
+impl ApplyCtx {
+    /// Owns the node `id`, shadowing it when the apply does not own it yet,
+    /// and returns the `NodeId` of the owned copy, which takes the place of
+    /// `id` in the tree: the apply reports it as the tree's new root when
+    /// `id` was the root, and `own_child` writes it into the parent's child
+    /// pointer otherwise.
+    async fn own_root(&mut self, tree: &BTree, id: NodeId) -> Result<NodeId> {
+        if self.owned.contains_key(&id) {
+            Ok(id)
+        } else {
+            // The copy is unconditional because `id` stays readable through
+            // every version that can still reach it; `Arc::unwrap_or_clone`
+            // would move the node out when it holds the only reference, so a
+            // retired original that no checkpoint has written yet would have
+            // nothing left to read it from
+            let node = (*tree.load_node(id).await?).clone();
+            let copy = tree.allocator.allocate().await?;
+            self.owned.insert(copy, node);
+            self.retired.push(Garbage::Node(id));
+            Ok(copy)
+        }
+    }
+
+    /// Owns the child at `idx` of the owned node `parent`, shadowing it when
+    /// the apply does not own it yet, and returns the `NodeId` of the owned
+    /// child. Fails, changing nothing, when `parent` is not owned.
+    async fn own_child(
+        &mut self,
+        tree: &BTree,
+        parent: NodeId,
+        idx: usize,
+    ) -> Result<NodeId> {
+        let oob = || {
+            StorageError::InvalidOperation(format!(
+                "Child index {idx} out of bounds in {parent}"
+            ))
+        };
+        let child = *self.modify(parent)?.children.get(idx).ok_or_else(oob)?;
+
+        // The child is shadowed like a root, and its parent then points to
+        // the copy in its place
+        let id = self.own_root(tree, child).await?;
+        *self.modify(parent)?.children.get_mut(idx).ok_or_else(oob)? = id;
+        Ok(id)
+    }
+
+    /// Reads the node `id`, from the apply when it owns the node, and from
+    /// the node cache otherwise.
+    async fn read(&self, tree: &BTree, id: NodeId) -> Result<NodeRef<'_>> {
+        match self.owned.get(&id) {
+            Some(n) => Ok(NodeRef::Owned(n)),
+            None => tree.load_node(id).await.map(NodeRef::Shared),
+        }
+    }
+
+    /// Returns the owned node `id` for mutation; fails when the apply does
+    /// not own it, since a node it does not own may be published.
+    fn modify(&mut self, id: NodeId) -> Result<&mut Node> {
+        self.owned.get_mut(&id).ok_or_else(|| {
+            StorageError::InvalidOperation(format!(
+                "{id} is not owned by the apply"
+            ))
+        })
+    }
+
+    /// Ends the apply: every owned node enters the node cache as a dirty
+    /// node, never to be mutated again. Returns the garbage the apply
+    /// retired.
+    async fn finish(self, tree: &BTree) -> Result<Vec<Garbage>> {
+        futures::stream::iter(self.owned)
+            .map(Ok)
+            .try_for_each(|(id, n)| tree.save_node(id, n))
+            .await?;
+        Ok(self.retired)
+    }
+}
 
 /// Statistics tracking for B-tree operations.
 ///
