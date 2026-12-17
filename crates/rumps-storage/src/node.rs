@@ -44,6 +44,8 @@ use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
+use crate::error::{Result, StorageError};
+
 /// Inline capacity for node vectors. For `min_degree=3`, max keys = `2*3-1 = 5`.
 /// Use `8` for headroom with larger degrees. Re-exported as [`Node::INLINE_CAP`].
 const INLINE_CAP: usize = 8;
@@ -160,7 +162,10 @@ pub(crate) struct Node {
 }
 
 impl Serialize for Node {
-    fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(
+        &self,
+        ser: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::{SerializeSeq, SerializeStruct};
         let mut s = ser.serialize_struct("Node", 4)?;
         s.serialize_field("keys", &self.keys)?;
@@ -171,7 +176,7 @@ impl Serialize for Node {
             fn serialize<S: Serializer>(
                 &self,
                 ser: S,
-            ) -> Result<S::Ok, S::Error> {
+            ) -> std::result::Result<S::Ok, S::Error> {
                 let mut seq = ser.serialize_seq(Some(self.0.len()))?;
                 self.0
                     .iter()
@@ -187,7 +192,9 @@ impl Serialize for Node {
 }
 
 impl<'de> Deserialize<'de> for Node {
-    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(
+        de: D,
+    ) -> std::result::Result<Self, D::Error> {
         struct NodeVisitor;
 
         impl<'de> Visitor<'de> for NodeVisitor {
@@ -200,7 +207,7 @@ impl<'de> Deserialize<'de> for Node {
             fn visit_seq<A: de::SeqAccess<'de>>(
                 self,
                 mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
+            ) -> std::result::Result<Self::Value, A::Error> {
                 let keys = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::missing_field("keys"))?;
@@ -307,6 +314,67 @@ impl Node {
     /// ```
     pub(crate) fn is_empty(&self) -> bool {
         self.keys.is_empty()
+    }
+
+    /// Splits the node at its median entry. The node keeps the entries
+    /// before the median, the returned node takes the entries after it, and
+    /// for an internal node each half keeps the children on its side.
+    /// Returns the median entry, which the caller promotes to the parent,
+    /// and the right half.
+    ///
+    /// # Design Note: B-tree vs B+-tree Semantics
+    ///
+    /// This follows **B-tree semantics**, not B+-tree semantics: the median
+    /// entry, value included, moves up into the parent, so data can live in
+    /// both internal and leaf nodes. This is an **intentional divergence**
+    /// from MUMPS, which keeps all data in the leaves of a B+-tree; it
+    /// simplifies the implementation with the same asymptotic performance.
+    ///
+    /// # Example
+    ///
+    /// Splitting `[10, 20, 30, 40, 50]` (`min_degree = 3`) leaves `[10, 20]`
+    /// in the node, promotes `30`, and returns `[40, 50]`:
+    /// ```text
+    /// Left:   [10, 20]
+    /// Median: 30
+    /// Right:  [40, 50]
+    /// ```
+    pub(crate) fn split(&mut self) -> Result<(Key, Arc<Value>, Self)> {
+        let mid = self.keys.len() / 2;
+
+        match (self.keys.get(mid), self.values.get(mid)) {
+            (Some(_), Some(_)) => {
+                // The median leaves the node before anything else moves, so
+                // `keys = [..mid, mid + 1..]` and the right half then starts
+                // at `mid`
+                let k = self.keys.remove(mid);
+                let v = self.values.remove(mid);
+                let keys: KeyVec = self.keys.drain(mid..).collect();
+                let values: ValueVec = self.values.drain(mid..).collect();
+
+                // For `n` keys an internal node has `n + 1` children, so the
+                // left half keeps `..=mid` and the right half takes the rest
+                let children = if self.is_leaf {
+                    ChildVec::new()
+                } else {
+                    self.children.drain(mid + 1..).collect()
+                };
+
+                Ok((
+                    k,
+                    v,
+                    Self {
+                        keys,
+                        children,
+                        values,
+                        is_leaf: self.is_leaf,
+                    },
+                ))
+            }
+            _ => Err(StorageError::InvalidOperation(
+                "Node has insufficient keys for splitting".to_string(),
+            )),
+        }
     }
 }
 
@@ -460,14 +528,14 @@ mod tests {
 
         #[test]
         fn empty_bytes_error() {
-            let result: Result<Node, _> = bincode::deserialize(&[]);
+            let result = bincode::deserialize::<Node>(&[]);
             assert!(result.is_err());
         }
 
         #[test]
         fn malformed_bytes_error() {
             let garbage = vec![0xFF, 0xFE, 0xFD, 0xFC];
-            let result: Result<Node, _> = bincode::deserialize(&garbage);
+            let result = bincode::deserialize::<Node>(&garbage);
             assert!(result.is_err());
         }
 
@@ -481,7 +549,7 @@ mod tests {
             };
             let bytes = bincode::serialize(&node).unwrap();
             let truncated = &bytes[..bytes.len() / 2];
-            let result: Result<Node, _> = bincode::deserialize(truncated);
+            let result = bincode::deserialize::<Node>(truncated);
             assert!(result.is_err());
         }
     }

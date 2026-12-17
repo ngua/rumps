@@ -104,7 +104,7 @@ impl NodeCache {
 /// A node that a commit removed from a published tree; it stays allocated
 /// until no reader can reach it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Garbage {
+enum Garbage {
     /// A single node: a shadowed original, a merged away sibling or a
     /// collapsed root.
     Node(NodeId),
@@ -125,7 +125,7 @@ pub(crate) enum Garbage {
 /// Owned nodes stay out of the node cache until `finish`, so the cache only
 /// ever holds nodes that can no longer be mutated.
 #[derive(Debug, Default)]
-pub(crate) struct ApplyCtx {
+struct ApplyCtx {
     /// The nodes this apply created or shadowed, which it may mutate.
     owned: HashMap<NodeId, Node>,
     /// The published nodes and subtrees this apply removed.
@@ -174,11 +174,18 @@ impl ApplyCtx {
             // retired original that no checkpoint has written yet would have
             // nothing left to read it from
             let node = (*tree.load_node(id).await?).clone();
-            let copy = tree.allocator.allocate().await?;
-            self.owned.insert(copy, node);
+            let copy = self.create(tree, node).await?;
             self.retired.push(Garbage::Node(id));
             Ok(copy)
         }
+    }
+
+    /// Adds `node` to the apply as a new owned node under a fresh `NodeId`,
+    /// which it returns.
+    async fn create(&mut self, tree: &BTree, node: Node) -> Result<NodeId> {
+        let id = tree.allocator.allocate().await?;
+        self.owned.insert(id, node);
+        Ok(id)
     }
 
     /// Owns the child at `idx` of the owned node `parent`, shadowing it when
@@ -504,10 +511,12 @@ impl BTreeBuilder {
 /// Root-based API - All operations take a `root: NodeId` parameter.
 /// Write operations may return a new root if the tree structure changes.
 impl BTree {
-    /// Sets a value at the specified key in the tree rooted at `root`.
+    /// Sets a value at the specified key in the tree rooted at `root`, in an
+    /// apply of its own.
     ///
-    /// Returns the (possibly new) root `NodeId`. The root may change if
-    /// the tree grows due to node splitting.
+    /// Returns the new root `NodeId`. The set copies every node on its path
+    /// instead of modifying it, so the root always changes, and the tree at
+    /// `root` keeps its old contents.
     ///
     /// **Requires a transaction context.** All writes to globals must
     /// occur within transactions.
@@ -516,10 +525,8 @@ impl BTree {
     ///
     /// ```ignore
     /// let new_root = btree.set_at(root, &key, "John Doe".into(), &ctx).await?;
-    /// // Update the root in the Database layer if it changed
-    /// if new_root != root {
-    ///     db.update_root(&name, new_root).await;
-    /// }
+    /// // The root always changes, so the Database layer always updates it
+    /// db.update_root(&name, new_root).await;
     /// ```
     pub(crate) async fn set_at(
         &self,
@@ -531,7 +538,12 @@ impl BTree {
         // NOTE: BTree doesn't implement transaction logic. Snapshot isolation happens
         // at the Transaction layer (write buffering + read-from-buffer-first).
         // Context is accepted for metadata only (stores `txn_id` for future MVCC).
-        self.set_at_node(root, key, value).await
+        let mut ctx = ApplyCtx::default();
+        let r = self.set_at_node(&mut ctx, root, key, value).await?;
+
+        // The retired garbage is dropped, which leaves its nodes allocated:
+        // readers still read from the live root, so one may be walking them
+        ctx.finish(self).await.map(|_| r)
     }
 
     /// Gets a value from the tree rooted at `root`.
@@ -2305,132 +2317,79 @@ impl BTree {
         self.load_node(id).await
     }
 
-    /// Splits a full node into two nodes.
+    /// Splits the node `id` in place with `Node::split`; `id` keeps the left
+    /// half and the right half goes to a new node. Returns
+    /// `(median_key, median_value, right_node_id)`.
     ///
-    /// This operation is used when a node reaches maximum capacity
-    /// (`2*min_degree - 1` keys). The node is split at the median:
-    /// - Left half: `keys[0..mid]` remain in the original node
-    /// - Median key: returned to be promoted to parent
-    /// - Right half: `keys[mid+1..]` moved to new node
-    ///
-    /// For internal nodes, children are also split appropriately:
-    /// - Left node gets `children[0..=mid]`
-    /// - Right node gets `children[mid+1..]`
-    ///
-    /// # Design Note: B-tree vs B+-tree Semantics
-    ///
-    /// This implementation follows **B-tree semantics**, not B+-tree semantics.
-    /// The median key-value pair is promoted to the parent node, meaning data
-    /// can exist in both internal and leaf nodes.
-    ///
-    /// This is an **intentional divergence** from the original MUMPS implementation,
-    /// which uses B+-tree semantics (all data in leaves, internal nodes contain
-    /// only keys for navigation). The B-tree approach simplifies implementation
-    /// while maintaining the same asymptotic performance characteristics.
-    ///
-    /// # B-tree Split Example
-    ///
-    /// Before split (`min_degree=3`, node has 5 keys):
-    /// ```text
-    /// Node: [10, 20, 30, 40, 50]
-    /// ```
-    ///
-    /// After split:
-    /// ```text
-    /// Left:  [10, 20]
-    /// Median: 30 (to be promoted to parent)
-    /// Right: [40, 50]
-    /// ```
-    ///
-    /// Returns `(median_key, median_data, right_node_id)`. The original
-    /// node is modified in place to contain only the left half.
+    /// Only the kill path calls this, mutating published nodes, until task
+    /// `4.4` of the `mvcc-parallel-transactions` change converts it to
+    /// `ApplyCtx`; the insert path splits with `split_child`.
     async fn split_node(
         &self,
         id: NodeId,
     ) -> Result<(Key, Arc<Value>, NodeId)> {
-        // Find the node to split and take ownership
-        let node = Arc::unwrap_or_clone(self.load_node(id).await?);
+        let mut node = Arc::unwrap_or_clone(self.load_node(id).await?);
+        let (k, v, right) = node.split()?;
+        let rid = self.allocator.allocate().await?;
 
-        // Calculate the median index
-        let mid = node.keys.len() / 2;
+        self.save_node(id, node).await?;
+        self.save_node(rid, right).await?;
 
-        // Verify we have enough keys to split
-        match node.keys.get(mid) {
-            None => Err(StorageError::InvalidOperation(
-                "Node has insufficient keys for splitting".to_string(),
-            )),
-            Some(_) => {
-                // Destructure to take ownership of the node's components
-                let Node {
-                    mut keys,
-                    mut children,
-                    mut values,
-                    is_leaf,
-                } = node;
+        update_stats!(self, |stats| {
+            stats.splits += 1;
+            stats.node_count += 1;
+        });
 
-                // Allocate ID for the new right node
-                let right_id = self.allocator.allocate().await?;
+        Ok((k, v, rid))
+    }
 
-                // Split keys using drain (SmallVec equivalent of split_off)
-                // keys = [0..mid, mid, mid+1..end]
-                // After drain: keys = [0..mid, mid], right_keys = [mid+1..end]
-                let right_keys: smallvec::SmallVec<_> =
-                    keys.drain(mid + 1..).collect();
-                // Pop the median from left side: keys = [0..mid]
-                let med_key = keys.pop().ok_or_else(|| {
-                    StorageError::InvalidOperation(
-                        "Failed to extract median key".to_string(),
-                    )
-                })?;
+    /// Splits the full node `child`, the child at `idx` of the owned node
+    /// `parent`, with `Node::split`. The median entry moves into `parent` at
+    /// `idx` and the new right half becomes its child at `idx + 1`. The
+    /// caller owns `child` already, since it had to read its key count to
+    /// know that it is full.
+    ///
+    /// Fails, changing nothing, when either node is not owned, when `parent`
+    /// does not hold `child` at `idx`, or when `parent` is full and so has
+    /// no room for the median.
+    async fn split_child(
+        &self,
+        ctx: &mut ApplyCtx,
+        parent: NodeId,
+        idx: usize,
+        child: NodeId,
+    ) -> Result<()> {
+        let max = 2 * self.min_degree - 1;
+        let p = ctx.modify(parent)?;
 
-                // Split values the same way and extract median value
-                let right_vals: smallvec::SmallVec<_> =
-                    values.drain(mid + 1..).collect();
-                let med_val = values.pop().ok_or_else(|| {
-                    StorageError::InvalidOperation(
-                        "Failed to extract median value".to_string(),
-                    )
-                })?;
+        if p.children.get(idx) != Some(&child) {
+            Err(StorageError::InvalidOperation(format!(
+                "{child} is not the child at index {idx} of {parent}"
+            )))
+        } else if p.keys.len() >= max {
+            Err(StorageError::InvalidOperation(format!(
+                "{parent} is full, so the median of {child} has nowhere to go"
+            )))
+        } else {
+            Ok(())
+        }?;
 
-                // Split children for internal nodes
-                // For n keys, there are n+1 children
-                // Left node (mid keys) needs mid+1 children: [0..=mid]
-                // Right node needs remaining children: [mid+1..end]
-                let right_children: smallvec::SmallVec<_> = if is_leaf {
-                    smallvec::SmallVec::new()
-                } else {
-                    children.drain(mid + 1..).collect()
-                };
+        let (k, v, right) = ctx.modify(child)?.split()?;
+        let rid = ctx.create(self, right).await?;
 
-                // Create the right node
-                let right_node = Node {
-                    keys: right_keys,
-                    children: right_children,
-                    values: right_vals,
-                    is_leaf,
-                };
+        // `idx` indexes a child of `parent`, so it is at most its key count
+        // and `idx + 1` at most its child count; neither insert can panic
+        let p = ctx.modify(parent)?;
+        p.keys.insert(idx, k);
+        p.values.insert(idx, v);
+        p.children.insert(idx + 1, rid);
 
-                // Create the left node (reusing the split vectors)
-                let left_node = Node {
-                    keys,
-                    children,
-                    values,
-                    is_leaf,
-                };
+        update_stats!(self, |stats| {
+            stats.splits += 1;
+            stats.node_count += 1;
+        });
 
-                // Write both nodes to storage
-                self.save_node(id, left_node).await?;
-                self.save_node(right_id, right_node).await?;
-
-                // Update statistics
-                update_stats!(self, |stats| {
-                    stats.splits += 1;
-                    stats.node_count += 1;
-                });
-
-                Ok((med_key, med_val, right_id))
-            }
-        }
+        Ok(())
     }
 
     /// Merges two underfull sibling nodes into one node.
@@ -2606,46 +2565,42 @@ impl BTree {
     /// the tree rooted at `root`. No other entry is looked up, created,
     /// modified or removed.
     ///
-    /// Returns the (possibly new) root `NodeId`. The root may change if the
-    /// tree grows due to node splitting.
+    /// Every node on the path to `key` is owned by `ctx`, shadowing the ones
+    /// it does not own yet, so the tree at `root` is never modified. Returns
+    /// the root of the new tree: the owned copy of `root`, or a new root
+    /// above it when the root was full and had to split.
     async fn set_at_node(
         &self,
+        ctx: &mut ApplyCtx,
         root: NodeId,
         key: &Key,
         value: Value,
     ) -> Result<NodeId> {
-        // Check if root is full and needs splitting
-        let root_node = self.load_node(root).await?;
-        let max_keys = 2 * self.min_degree - 1;
+        let max = 2 * self.min_degree - 1;
+        let r = ctx.own_root(self, root).await?;
+        let full = ctx.read(self, r).await?.keys.len() >= max;
 
-        let new_root = if root_node.keys.len() == max_keys {
-            // Root is full, split it and create a new root
-            let (med_key, med_val, right_id) = self.split_node(root).await?;
-
-            // Create new root with the median
-            let new_root_id = self.allocator.allocate().await?;
-            let new_root_node = Node {
-                keys: smallvec::smallvec![med_key],
-                children: smallvec::smallvec![root, right_id],
-                values: smallvec::smallvec![Arc::clone(&med_val)],
-                is_leaf: false,
+        let new_root = if full {
+            // The root is full, so a new root takes it as its only child and
+            // splits it, and the tree grows by one level
+            let node = Node {
+                children: smallvec::smallvec![r],
+                ..Node::new_internal()
             };
+            let nr = ctx.create(self, node).await?;
+            self.split_child(ctx, nr, 0, r).await?;
 
-            // Insert new root
-            self.save_node(new_root_id, new_root_node).await?;
-
-            // Update height
             update_stats!(self, |stats| {
                 stats.height += 1;
                 stats.node_count += 1;
             });
 
-            new_root_id
+            nr
         } else {
-            root
+            r
         };
 
-        self.insert_non_full(new_root, key, value).await?;
+        self.insert_non_full(ctx, new_root, key, value).await?;
 
         Ok(new_root)
     }
@@ -2876,8 +2831,12 @@ impl BTree {
         Ok(())
     }
 
-    /// Inserts the entry at `key` into the subtree rooted at the non-full
-    /// node `node_id`, or replaces its value when the entry exists.
+    /// Inserts the entry at `key` into the subtree rooted at the owned,
+    /// non-full node `node_id`, or replaces its value when the entry exists.
+    ///
+    /// The descent owns each child before stepping into it, shadowing it
+    /// when `ctx` does not own it yet, and splits a full child before
+    /// stepping into it, so every node it reaches is owned and not full.
     ///
     /// The descent stops at whichever node already holds `key`, leaf or
     /// internal. Stepping past a key held by an internal node would insert
@@ -2886,78 +2845,50 @@ impl BTree {
     /// which `get` finds first and so still reports the old value.
     async fn insert_non_full(
         &self,
+        ctx: &mut ApplyCtx,
         node_id: NodeId,
         key: &Key,
         value: Value,
     ) -> Result<()> {
-        let max_keys = 2 * self.min_degree - 1;
+        let max = 2 * self.min_degree - 1;
         let mut cur = Some(node_id);
         let mut at = None;
 
         while let Some(id) = cur.take() {
-            let node_arc = self.load_node(id).await?;
+            let node = ctx.modify(id)?;
 
-            match node_arc.keys.binary_search(key) {
-                Ok(pos) => at = Some((id, node_arc, Ok(pos))),
-                Err(pos) if node_arc.is_leaf => {
-                    at = Some((id, node_arc, Err(pos)));
-                }
+            match node.keys.binary_search(key) {
+                Ok(pos) => at = Some((id, Ok(pos))),
+                Err(pos) if node.is_leaf => at = Some((id, Err(pos))),
                 Err(pos) => {
-                    let child_id =
-                        *node_arc.children.get(pos).ok_or_else(|| {
-                            StorageError::InvalidOperation(format!(
-                                "Child index {} out of bounds (len {})",
-                                pos,
-                                node_arc.children.len()
-                            ))
-                        })?;
-
-                    let child = self.load_node(child_id).await?;
+                    let c = ctx.own_child(self, id, pos).await?;
+                    let full = ctx.read(self, c).await?.keys.len() >= max;
 
                     cur = Some(
-                        if child.keys.len() == max_keys {
-                            let (median_key, median_value, new_child_id) =
-                                self.split_node(child_id).await?;
-
-                            let mut updated_node =
-                                Arc::unwrap_or_clone(node_arc);
-                            updated_node.keys.insert(pos, median_key.clone());
-                            updated_node
-                                .values
-                                .insert(pos, Arc::clone(&median_value));
-                            updated_node.children.insert(pos + 1, new_child_id);
-
-                            self.save_node(id, updated_node).await?;
-
-                            if *key > median_key {
-                                new_child_id
-                            } else if *key == median_key {
-                                // The median is in this node now, so the
-                                // key is here rather than below it
-                                id
-                            } else {
-                                child_id
-                            }
+                        if full {
+                            // The median moves up into this node, which is
+                            // searched again to find `key` there or the half
+                            // below it that holds `key`
+                            self.split_child(ctx, id, pos, c).await?;
+                            id
                         } else {
-                            drop(child);
-                            drop(node_arc);
-                            child_id
+                            c
                         },
                     );
                 }
             }
         }
 
-        let (id, node_arc, res) = at.ok_or_else(|| {
+        let (id, res) = at.ok_or_else(|| {
             StorageError::InvalidOperation("No node reached".to_string())
         })?;
 
-        let mut updated_node = Arc::unwrap_or_clone(node_arc);
+        let node = ctx.modify(id)?;
 
         match res {
             Ok(pos) => {
-                let len = updated_node.values.len();
-                *updated_node.values.get_mut(pos).ok_or_else(|| {
+                let len = node.values.len();
+                *node.values.get_mut(pos).ok_or_else(|| {
                     StorageError::InvalidOperation(format!(
                         "Value index {} out of bounds for mutation (len {})",
                         pos, len
@@ -2965,8 +2896,8 @@ impl BTree {
                 })? = Arc::new(value);
             }
             Err(pos) => {
-                updated_node.keys.insert(pos, key.clone());
-                updated_node.values.insert(pos, Arc::new(value));
+                node.keys.insert(pos, key.clone());
+                node.values.insert(pos, Arc::new(value));
             }
         }
 
@@ -2975,6 +2906,6 @@ impl BTree {
             stats.key_count += usize::from(res.is_err());
         });
 
-        self.save_node(id, updated_node).await
+        Ok(())
     }
 }

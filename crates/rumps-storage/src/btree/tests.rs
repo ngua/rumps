@@ -10,6 +10,26 @@ pub(crate) mod tests {
 
     use crate::btree::*;
     use crate::error::StorageError;
+    use crate::transaction::{
+        TransactionContext, TransactionId, TransactionTimestamp,
+    };
+
+    impl BTree {
+        /// Sets `key` to `value` in the tree at `root`, in an apply of its
+        /// own, and returns the new root.
+        async fn set(
+            &self,
+            root: NodeId,
+            key: &Key,
+            value: Value,
+        ) -> Result<NodeId> {
+            let ctx = TransactionContext::new(
+                TransactionId::IMPLICIT,
+                TransactionTimestamp::from(0),
+            );
+            self.set_at(root, key, value, &ctx).await
+        }
+    }
 
     /// Asserts the B-tree invariants of the tree at `root`; every node but
     /// the root holds `min_degree - 1` to `2 * min_degree - 1` keys, the
@@ -205,15 +225,17 @@ pub(crate) mod tests {
 
         // Insert some data to create more nodes
         let mut r = root;
-        r = btree.set_at_node(r, &key![1], value!(1)).await.unwrap();
-        r = btree.set_at_node(r, &key![2], value!(2)).await.unwrap();
+        r = btree.set(r, &key![1], value!(1)).await.unwrap();
+        r = btree.set(r, &key![2], value!(2)).await.unwrap();
 
         let node_count_before = btree.node_count();
         assert!(node_count_before >= 1);
 
+        // Each set retired the root it shadowed, and retired nodes stay in
+        // the cache, so only the nodes of the tree at `r` are freed
         let freed = btree.delete_tree(r).await.unwrap();
         assert!(freed >= 1);
-        assert_eq!(btree.node_count(), 0);
+        assert_eq!(btree.node_count(), node_count_before - freed);
     }
 
     #[tokio::test]
@@ -356,10 +378,8 @@ pub(crate) mod tests {
             let root = btree.create_tree().await.unwrap();
             let value = value!("test");
 
-            let root = btree
-                .set_at_node(root, &key![123], value.clone())
-                .await
-                .unwrap();
+            let root =
+                btree.set(root, &key![123], value.clone()).await.unwrap();
 
             let result = btree.get_internal(root, &key![123]).await.unwrap();
             assert!(result.is_some());
@@ -371,14 +391,8 @@ pub(crate) mod tests {
             let btree = BTreeBuilder::default().build().unwrap();
             let root = btree.create_tree().await.unwrap();
 
-            let root = btree
-                .set_at_node(root, &key![100], value!(1))
-                .await
-                .unwrap();
-            let root = btree
-                .set_at_node(root, &key![200], value!(2))
-                .await
-                .unwrap();
+            let root = btree.set(root, &key![100], value!(1)).await.unwrap();
+            let root = btree.set(root, &key![200], value!(2)).await.unwrap();
 
             // Key between existing keys
             assert!(
@@ -407,12 +421,9 @@ pub(crate) mod tests {
             let btree = BTreeBuilder::default().build().unwrap();
             let root = btree.create_tree().await.unwrap();
 
-            let root =
-                btree.set_at_node(root, &key![1], value!(1)).await.unwrap();
-            let root =
-                btree.set_at_node(root, &key![2], value!(2)).await.unwrap();
-            let root =
-                btree.set_at_node(root, &key![3], value!(3)).await.unwrap();
+            let root = btree.set(root, &key![1], value!(1)).await.unwrap();
+            let root = btree.set(root, &key![2], value!(2)).await.unwrap();
+            let root = btree.set(root, &key![3], value!(3)).await.unwrap();
 
             assert_eq!(
                 btree
@@ -449,7 +460,7 @@ pub(crate) mod tests {
             let root = btree.create_tree().await.unwrap();
 
             let root = btree
-                .set_at_node(root, &key![1, 2, 3], value!("nested"))
+                .set(root, &key![1, 2, 3], value!("nested"))
                 .await
                 .unwrap();
 
@@ -473,14 +484,15 @@ pub(crate) mod tests {
             let root = btree.create_tree().await.unwrap();
 
             let keys_to_insert = [10i64, 20, 30, 40, 50, 60, 70, 80];
-            let r = futures::stream::iter(keys_to_insert.iter())
-                .fold(root, |acc, &i| {
-                    let bt = Arc::clone(&btree);
-                    async move {
-                        bt.set_at_node(acc, &key![i], value!(i)).await.unwrap()
-                    }
-                })
-                .await;
+            let r =
+                futures::stream::iter(keys_to_insert.iter())
+                    .fold(root, |acc, &i| {
+                        let bt = Arc::clone(&btree);
+                        async move {
+                            bt.set(acc, &key![i], value!(i)).await.unwrap()
+                        }
+                    })
+                    .await;
 
             // Verify keys are retrievable after splits
             assert_eq!(
@@ -514,7 +526,7 @@ pub(crate) mod tests {
             let root = btree.create_tree().await.unwrap();
 
             let root = btree
-                .set_at_node(root, &key![1, 2, 3], value!("leaf"))
+                .set(root, &key![1, 2, 3], value!("leaf"))
                 .await
                 .unwrap();
 
@@ -570,15 +582,13 @@ pub(crate) mod tests {
             let root = futures::stream::iter(keys.iter())
                 .map(Ok::<_, StorageError>)
                 .try_fold(root, |r, k| async move {
-                    bt.set_at_node(r, k, value!("old")).await
+                    bt.set(r, k, value!("old")).await
                 })
                 .await
                 .unwrap();
 
-            let root = btree
-                .set_at_node(root, &key![1, "b"], value!("new"))
-                .await
-                .unwrap();
+            let root =
+                btree.set(root, &key![1, "b"], value!("new")).await.unwrap();
 
             assert_eq!(
                 btree
@@ -621,13 +631,12 @@ pub(crate) mod tests {
             let root = futures::stream::iter(1..=7i64)
                 .map(Ok::<_, StorageError>)
                 .try_fold(root, |r, i| async move {
-                    bt.set_at_node(r, &key![i], value!(i)).await
+                    bt.set(r, &key![i], value!(i)).await
                 })
                 .await
                 .unwrap();
 
-            let root =
-                btree.set_at_node(root, &key![6], value!(60)).await.unwrap();
+            let root = btree.set(root, &key![6], value!(60)).await.unwrap();
 
             let found: Vec<(Key, Value)> = btree
                 .collect_at(root, Scan::forward(..), None)
@@ -651,7 +660,7 @@ pub(crate) mod tests {
             let root = futures::stream::iter(0..200i64)
                 .map(Ok::<_, StorageError>)
                 .try_fold(root, |r, i| async move {
-                    bt.set_at_node(r, &key![i], value!(i)).await
+                    bt.set(r, &key![i], value!(i)).await
                 })
                 .await
                 .unwrap();
@@ -659,7 +668,7 @@ pub(crate) mod tests {
             let root = futures::stream::iter(0..200i64)
                 .map(Ok::<_, StorageError>)
                 .try_fold(root, |r, i| async move {
-                    bt.set_at_node(r, &key![i], value!(i + 1000)).await
+                    bt.set(r, &key![i], value!(i + 1000)).await
                 })
                 .await
                 .unwrap();
@@ -679,15 +688,9 @@ pub(crate) mod tests {
             let btree = BTreeBuilder::default().build().unwrap();
             let root = btree.create_tree().await.unwrap();
 
-            let root = btree
-                .set_at_node(root, &key![1], value!(100))
-                .await
-                .unwrap();
+            let root = btree.set(root, &key![1], value!(100)).await.unwrap();
 
-            let root = btree
-                .set_at_node(root, &key![1], value!(200))
-                .await
-                .unwrap();
+            let root = btree.set(root, &key![1], value!(200)).await.unwrap();
 
             let result =
                 btree.get_internal(root, &key![1]).await.unwrap().unwrap();
@@ -700,10 +703,7 @@ pub(crate) mod tests {
             let root = btree.create_tree().await.unwrap();
 
             // Create a node with descendants
-            let root = btree
-                .set_at_node(root, &key![1, 2], value!(12))
-                .await
-                .unwrap();
+            let root = btree.set(root, &key![1, 2], value!(12)).await.unwrap();
 
             assert_eq!(
                 btree.data_at(root, &key![1], None).await.unwrap(),
@@ -711,8 +711,7 @@ pub(crate) mod tests {
             );
 
             // Set a value on parent
-            let root =
-                btree.set_at_node(root, &key![1], value!(1)).await.unwrap();
+            let root = btree.set(root, &key![1], value!(1)).await.unwrap();
 
             // The parent has the new value and still has its descendant
             assert_eq!(
@@ -740,14 +739,15 @@ pub(crate) mod tests {
             let initial_height = btree.stats().await.height;
 
             // Insert many keys to cause splits
-            let r = futures::stream::iter(0..20i64)
-                .fold(root, |acc, i| {
-                    let bt = Arc::clone(&btree);
-                    async move {
-                        bt.set_at_node(acc, &key![i], value!(i)).await.unwrap()
-                    }
-                })
-                .await;
+            let r =
+                futures::stream::iter(0..20i64)
+                    .fold(root, |acc, i| {
+                        let bt = Arc::clone(&btree);
+                        async move {
+                            bt.set(acc, &key![i], value!(i)).await.unwrap()
+                        }
+                    })
+                    .await;
 
             #[cfg(feature = "debug")]
             {
@@ -797,8 +797,7 @@ pub(crate) mod tests {
             let btree = BTreeBuilder::default().build().unwrap();
             let root = btree.create_tree().await.unwrap();
 
-            let root =
-                btree.set_at_node(root, &key![1], value!(1)).await.unwrap();
+            let root = btree.set(root, &key![1], value!(1)).await.unwrap();
 
             let result = btree.kill_internal(root, &key![1]).await.unwrap();
 
@@ -825,16 +824,10 @@ pub(crate) mod tests {
             let root = btree.create_tree().await.unwrap();
 
             // Create: [1], [1,2], [1,2,3]
+            let root = btree.set(root, &key![1], value!(1)).await.unwrap();
+            let root = btree.set(root, &key![1, 2], value!(12)).await.unwrap();
             let root =
-                btree.set_at_node(root, &key![1], value!(1)).await.unwrap();
-            let root = btree
-                .set_at_node(root, &key![1, 2], value!(12))
-                .await
-                .unwrap();
-            let root = btree
-                .set_at_node(root, &key![1, 2, 3], value!(123))
-                .await
-                .unwrap();
+                btree.set(root, &key![1, 2, 3], value!(123)).await.unwrap();
 
             // Kill [1] should remove [1], [1,2], and [1,2,3]
             let result = btree.kill_internal(root, &key![1]).await.unwrap();
@@ -874,8 +867,7 @@ pub(crate) mod tests {
             let btree = BTreeBuilder::default().build().unwrap();
             let root = btree.create_tree().await.unwrap();
 
-            let root =
-                btree.set_at_node(root, &key![1], value!(1)).await.unwrap();
+            let root = btree.set(root, &key![1], value!(1)).await.unwrap();
 
             // Kill nonexistent key should not affect existing data
             let result = btree.kill_internal(root, &key![999]).await.unwrap();
@@ -892,9 +884,10 @@ pub(crate) mod tests {
             keys: impl IntoIterator<Item = (rumps_types::Key, Value)>,
         ) -> NodeId {
             futures::stream::iter(keys.into_iter().map(Ok::<_, StorageError>))
-                .try_fold(root, |r, (k, v)| async move {
-                    bt.set_at_node(r, &k, v).await
-                })
+                .try_fold(
+                    root,
+                    |r, (k, v)| async move { bt.set(r, &k, v).await },
+                )
                 .await
                 .unwrap()
         }
@@ -944,14 +937,8 @@ pub(crate) mod tests {
                 (0..10i64).map(|i| (key![1, i], value!(i))),
             )
             .await;
-            let r = btree
-                .set_at_node(r, &key![0], value!("before"))
-                .await
-                .unwrap();
-            let r = btree
-                .set_at_node(r, &key![2], value!("after"))
-                .await
-                .unwrap();
+            let r = btree.set(r, &key![0], value!("before")).await.unwrap();
+            let r = btree.set(r, &key![2], value!("after")).await.unwrap();
 
             eprintln!("=== BEFORE KILL ===");
             dump_tree(&btree, r, 0).await;
@@ -993,14 +980,8 @@ pub(crate) mod tests {
                 (0..50).map(|i| (key![1, i], value!(i))),
             )
             .await;
-            let r = btree
-                .set_at_node(r, &key![0], value!("before"))
-                .await
-                .unwrap();
-            let r = btree
-                .set_at_node(r, &key![2], value!("after"))
-                .await
-                .unwrap();
+            let r = btree.set(r, &key![0], value!("before")).await.unwrap();
+            let r = btree.set(r, &key![2], value!("after")).await.unwrap();
 
             let result = btree.kill_internal(r, &key![1]).await.unwrap();
             let r = result.unwrap();
@@ -1021,10 +1002,7 @@ pub(crate) mod tests {
                 (0..20).map(|i| (key![1, i], value!(i))),
             )
             .await;
-            let r = btree
-                .set_at_node(r, &key![1], value!("root"))
-                .await
-                .unwrap();
+            let r = btree.set(r, &key![1], value!("root")).await.unwrap();
 
             let result = btree.kill_internal(r, &key![1]).await.unwrap();
             assert!(result.is_none(), "tree should be empty");
@@ -1083,10 +1061,7 @@ pub(crate) mod tests {
                 (1..=depth).map(|d| (mk(d), value!(d as i64))),
             )
             .await;
-            let r = btree
-                .set_at_node(r, &key![2], value!("other"))
-                .await
-                .unwrap();
+            let r = btree.set(r, &key![2], value!("other")).await.unwrap();
 
             let result = btree.kill_internal(r, &key![1]).await.unwrap();
             let r = result.unwrap();
@@ -1217,8 +1192,7 @@ pub(crate) mod tests {
             let btree = BTreeBuilder::default().build().unwrap();
             let root = btree.create_tree().await.unwrap();
 
-            let root =
-                btree.set_at_node(root, &key![1], value!(1)).await.unwrap();
+            let root = btree.set(root, &key![1], value!(1)).await.unwrap();
 
             let status = btree.data_internal(root, &key![1]).await.unwrap();
             assert_eq!(status, DataStatus::HasValue);
@@ -1230,10 +1204,7 @@ pub(crate) mod tests {
             let root = btree.create_tree().await.unwrap();
 
             // Create child; the parent has descendants but no value
-            let root = btree
-                .set_at_node(root, &key![1, 2], value!(12))
-                .await
-                .unwrap();
+            let root = btree.set(root, &key![1, 2], value!(12)).await.unwrap();
 
             let status = btree.data_internal(root, &key![1]).await.unwrap();
             assert_eq!(status, DataStatus::HasDescendants);
@@ -1245,14 +1216,10 @@ pub(crate) mod tests {
             let root = btree.create_tree().await.unwrap();
 
             // Create child first
-            let root = btree
-                .set_at_node(root, &key![1, 2], value!(12))
-                .await
-                .unwrap();
+            let root = btree.set(root, &key![1, 2], value!(12)).await.unwrap();
 
             // Set value on parent
-            let root =
-                btree.set_at_node(root, &key![1], value!(1)).await.unwrap();
+            let root = btree.set(root, &key![1], value!(1)).await.unwrap();
 
             let status = btree.data_internal(root, &key![1]).await.unwrap();
             assert_eq!(status, DataStatus::Both);
@@ -1265,14 +1232,8 @@ pub(crate) mod tests {
             let btree = BTreeBuilder::default().build().unwrap();
             let root = btree.create_tree().await.unwrap();
 
-            let root = btree
-                .set_at_node(root, &key![1], value!("a"))
-                .await
-                .unwrap();
-            let root = btree
-                .set_at_node(root, &key![2, 5], value!("b"))
-                .await
-                .unwrap();
+            let root = btree.set(root, &key![1], value!("a")).await.unwrap();
+            let root = btree.set(root, &key![2, 5], value!("b")).await.unwrap();
 
             assert_eq!(
                 btree.data_internal(root, &key![1]).await.unwrap(),
@@ -1308,14 +1269,8 @@ pub(crate) mod tests {
             let btree = BTreeBuilder::default().build().unwrap();
             let root = btree.create_tree().await.unwrap();
 
-            let root = btree
-                .set_at_node(root, &key![10], value!(10))
-                .await
-                .unwrap();
-            let root = btree
-                .set_at_node(root, &key![20], value!(20))
-                .await
-                .unwrap();
+            let root = btree.set(root, &key![10], value!(10)).await.unwrap();
+            let root = btree.set(root, &key![20], value!(20)).await.unwrap();
 
             let result = btree.query_internal(root, None).await.unwrap();
             assert_eq!(result, Some(key![10]));
@@ -1326,18 +1281,9 @@ pub(crate) mod tests {
             let btree = BTreeBuilder::default().build().unwrap();
             let root = btree.create_tree().await.unwrap();
 
-            let root = btree
-                .set_at_node(root, &key![10], value!(10))
-                .await
-                .unwrap();
-            let root = btree
-                .set_at_node(root, &key![20], value!(20))
-                .await
-                .unwrap();
-            let root = btree
-                .set_at_node(root, &key![30], value!(30))
-                .await
-                .unwrap();
+            let root = btree.set(root, &key![10], value!(10)).await.unwrap();
+            let root = btree.set(root, &key![20], value!(20)).await.unwrap();
+            let root = btree.set(root, &key![30], value!(30)).await.unwrap();
 
             let result =
                 btree.query_internal(root, Some(&key![10])).await.unwrap();
@@ -1353,10 +1299,7 @@ pub(crate) mod tests {
             let btree = BTreeBuilder::default().build().unwrap();
             let root = btree.create_tree().await.unwrap();
 
-            let root = btree
-                .set_at_node(root, &key![10], value!(10))
-                .await
-                .unwrap();
+            let root = btree.set(root, &key![10], value!(10)).await.unwrap();
 
             let result =
                 btree.query_internal(root, Some(&key![10])).await.unwrap();
@@ -1369,14 +1312,15 @@ pub(crate) mod tests {
             let root = btree.create_tree().await.unwrap();
 
             let keys = [5i64, 15, 25, 35, 45];
-            let r = futures::stream::iter(keys.iter())
-                .fold(root, |acc, &i| {
-                    let bt = Arc::clone(&btree);
-                    async move {
-                        bt.set_at_node(acc, &key![i], value!(i)).await.unwrap()
-                    }
-                })
-                .await;
+            let r =
+                futures::stream::iter(keys.iter())
+                    .fold(root, |acc, &i| {
+                        let bt = Arc::clone(&btree);
+                        async move {
+                            bt.set(acc, &key![i], value!(i)).await.unwrap()
+                        }
+                    })
+                    .await;
 
             // Iterate and collect all keys
             let mut collected = Vec::new();
@@ -1432,16 +1376,14 @@ pub(crate) mod tests {
             let root = btree.create_tree().await.unwrap();
 
             // Insert nested keys; `[1]` and `[2]` only have descendants
+            let root =
+                btree.set(root, &key![1, "age"], value!(30)).await.unwrap();
             let root = btree
-                .set_at_node(root, &key![1, "age"], value!(30))
+                .set(root, &key![1, "name"], value!("Alice"))
                 .await
                 .unwrap();
             let root = btree
-                .set_at_node(root, &key![1, "name"], value!("Alice"))
-                .await
-                .unwrap();
-            let root = btree
-                .set_at_node(root, &key![2, "name"], value!("Bob"))
+                .set(root, &key![2, "name"], value!("Bob"))
                 .await
                 .unwrap();
 
@@ -1465,7 +1407,7 @@ pub(crate) mod tests {
 
             // Insert only nested keys, so `[1]` has no value
             let root = btree
-                .set_at_node(root, &key![1, "data"], value!("value"))
+                .set(root, &key![1, "data"], value!("value"))
                 .await
                 .unwrap();
 
@@ -1486,7 +1428,7 @@ pub(crate) mod tests {
 
             // Deep nesting: `[1]`, `[1, 2]` and `[1, 2, 3]` have no value
             let root = btree
-                .set_at_node(root, &key![1, 2, 3, "leaf"], value!("deep"))
+                .set(root, &key![1, 2, 3, "leaf"], value!("deep"))
                 .await
                 .unwrap();
 
@@ -1517,14 +1459,8 @@ pub(crate) mod tests {
             let btree = BTreeBuilder::default().build().unwrap();
             let root = btree.create_tree().await.unwrap();
 
-            let root = btree
-                .set_at_node(root, &key![1, "A"], value!(1))
-                .await
-                .unwrap();
-            let root = btree
-                .set_at_node(root, &key![2, "B"], value!(2))
-                .await
-                .unwrap();
+            let root = btree.set(root, &key![1, "A"], value!(1)).await.unwrap();
+            let root = btree.set(root, &key![2, "B"], value!(2)).await.unwrap();
 
             let result =
                 btree.order_internal(root, &key![], None).await.unwrap();
@@ -1536,14 +1472,8 @@ pub(crate) mod tests {
             let btree = BTreeBuilder::default().build().unwrap();
             let root = btree.create_tree().await.unwrap();
 
-            let root = btree
-                .set_at_node(root, &key![1, "A"], value!(1))
-                .await
-                .unwrap();
-            let root = btree
-                .set_at_node(root, &key![2, "B"], value!(2))
-                .await
-                .unwrap();
+            let root = btree.set(root, &key![1, "A"], value!(1)).await.unwrap();
+            let root = btree.set(root, &key![2, "B"], value!(2)).await.unwrap();
 
             let result = btree
                 .order_internal(root, &key![], Some(&Subscript::from(1)))
@@ -1557,18 +1487,9 @@ pub(crate) mod tests {
             let btree = BTreeBuilder::default().build().unwrap();
             let root = btree.create_tree().await.unwrap();
 
-            let root = btree
-                .set_at_node(root, &key![1, "A"], value!(1))
-                .await
-                .unwrap();
-            let root = btree
-                .set_at_node(root, &key![1, "B"], value!(2))
-                .await
-                .unwrap();
-            let root = btree
-                .set_at_node(root, &key![2, "C"], value!(3))
-                .await
-                .unwrap();
+            let root = btree.set(root, &key![1, "A"], value!(1)).await.unwrap();
+            let root = btree.set(root, &key![1, "B"], value!(2)).await.unwrap();
+            let root = btree.set(root, &key![2, "C"], value!(3)).await.unwrap();
 
             // First subscript under [1]
             let result =
@@ -1595,10 +1516,7 @@ pub(crate) mod tests {
             let btree = BTreeBuilder::default().build().unwrap();
             let root = btree.create_tree().await.unwrap();
 
-            let root = btree
-                .set_at_node(root, &key![1, "A"], value!(1))
-                .await
-                .unwrap();
+            let root = btree.set(root, &key![1, "A"], value!(1)).await.unwrap();
 
             // No keys under [2]
             let result =
@@ -1631,14 +1549,15 @@ pub(crate) mod tests {
             let btree = Arc::new(BTreeBuilder::default().build().unwrap());
             let root = btree.create_tree().await.unwrap();
 
-            let r = futures::stream::iter(1..=5i64)
-                .fold(root, |acc, i| {
-                    let bt = Arc::clone(&btree);
-                    async move {
-                        bt.set_at_node(acc, &key![i], value!(i)).await.unwrap()
-                    }
-                })
-                .await;
+            let r =
+                futures::stream::iter(1..=5i64)
+                    .fold(root, |acc, i| {
+                        let bt = Arc::clone(&btree);
+                        async move {
+                            bt.set(acc, &key![i], value!(i)).await.unwrap()
+                        }
+                    })
+                    .await;
 
             let results: Vec<Value> = btree
                 .collect_at(r, Scan::from(None), None)
@@ -1655,14 +1574,15 @@ pub(crate) mod tests {
             let btree = Arc::new(BTreeBuilder::default().build().unwrap());
             let root = btree.create_tree().await.unwrap();
 
-            let r = futures::stream::iter(1..=10i64)
-                .fold(root, |acc, i| {
-                    let bt = Arc::clone(&btree);
-                    async move {
-                        bt.set_at_node(acc, &key![i], value!(i)).await.unwrap()
-                    }
-                })
-                .await;
+            let r =
+                futures::stream::iter(1..=10i64)
+                    .fold(root, |acc, i| {
+                        let bt = Arc::clone(&btree);
+                        async move {
+                            bt.set(acc, &key![i], value!(i)).await.unwrap()
+                        }
+                    })
+                    .await;
 
             // Only collect even numbers
             let results: Vec<i64> = btree
@@ -1693,9 +1613,7 @@ pub(crate) mod tests {
         let r = futures::stream::iter(0..num_keys)
             .fold(root, |acc, i| {
                 let bt = Arc::clone(&btree);
-                async move {
-                    bt.set_at_node(acc, &key![i], value!(i)).await.unwrap()
-                }
+                async move { bt.set(acc, &key![i], value!(i)).await.unwrap() }
             })
             .await;
 
@@ -1728,7 +1646,7 @@ pub(crate) mod tests {
             .fold(root, |acc, i| {
                 let bt = Arc::clone(&btree);
                 async move {
-                    bt.set_at_node(acc, &key![i, i * 10, i * 100], value!(i))
+                    bt.set(acc, &key![i, i * 10, i * 100], value!(i))
                         .await
                         .unwrap()
                 }
@@ -1758,16 +1676,10 @@ pub(crate) mod tests {
         let root2 = btree.create_tree().await.unwrap();
 
         // Insert into tree1
-        let root1 = btree
-            .set_at_node(root1, &key![1], value!("tree1"))
-            .await
-            .unwrap();
+        let root1 = btree.set(root1, &key![1], value!("tree1")).await.unwrap();
 
         // Insert into tree2
-        let root2 = btree
-            .set_at_node(root2, &key![1], value!("tree2"))
-            .await
-            .unwrap();
+        let root2 = btree.set(root2, &key![1], value!("tree2")).await.unwrap();
 
         // Each tree has its own data
         let val1 = btree.get_internal(root1, &key![1]).await.unwrap().unwrap();
@@ -1787,7 +1699,7 @@ pub(crate) mod tests {
             let mut r = bt.create_tree().await.unwrap();
             let mut it = vals.iter();
             while let Some(&v) = it.next() {
-                r = bt.set_at_node(r, &key![v], value!(v)).await.unwrap();
+                r = bt.set(r, &key![v], value!(v)).await.unwrap();
             }
             r
         }
@@ -2038,7 +1950,7 @@ pub(crate) mod tests {
             let mut r = bt.create_tree().await.unwrap();
             let mut it = keys.iter();
             while let Some(k) = it.next() {
-                r = bt.set_at_node(r, k, value!(1)).await.unwrap();
+                r = bt.set(r, k, value!(1)).await.unwrap();
             }
 
             let first_past = async |k: Key| {
@@ -2130,7 +2042,7 @@ pub(crate) mod tests {
             let mut r = bt.create_tree().await.unwrap();
             let mut it = vals.iter();
             while let Some(&v) = it.next() {
-                r = bt.set_at_node(r, &key![v], value!(v)).await.unwrap();
+                r = bt.set(r, &key![v], value!(v)).await.unwrap();
             }
             r
         }
@@ -2226,7 +2138,7 @@ pub(crate) mod tests {
             let mut r = bt.create_tree().await.unwrap();
             let mut it = vals.iter();
             while let Some(&v) = it.next() {
-                r = bt.set_at_node(r, &key![v], value!(v)).await.unwrap();
+                r = bt.set(r, &key![v], value!(v)).await.unwrap();
             }
             r
         }
@@ -2426,7 +2338,7 @@ pub(crate) mod tests {
             ];
             let mut it = keys.iter();
             while let Some(k) = it.next() {
-                r = bt.set_at_node(r, k, value!("v")).await.unwrap();
+                r = bt.set(r, k, value!("v")).await.unwrap();
             }
             r
         }
@@ -2502,7 +2414,7 @@ pub(crate) mod tests {
             let keys = [key![1, "X"], key![1, "Y"], ub.clone(), key![5]];
             let mut it = keys.iter();
             while let Some(k) = it.next() {
-                r = bt.set_at_node(r, k, value!("v")).await.unwrap();
+                r = bt.set(r, k, value!("v")).await.unwrap();
             }
 
             let result =
@@ -2534,7 +2446,7 @@ pub(crate) mod tests {
             let keys = [k1.clone(), k2.clone()];
             let mut it = keys.iter();
             while let Some(k) = it.next() {
-                r = bt.set_at_node(r, k, value!("v")).await.unwrap();
+                r = bt.set(r, k, value!("v")).await.unwrap();
             }
 
             let result =
@@ -2563,7 +2475,7 @@ pub(crate) mod tests {
             let keys = [k1.clone(), k2.clone()];
             let mut it = keys.iter();
             while let Some(k) = it.next() {
-                r = bt.set_at_node(r, k, value!("v")).await.unwrap();
+                r = bt.set(r, k, value!("v")).await.unwrap();
             }
 
             let result =
