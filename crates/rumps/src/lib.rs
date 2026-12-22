@@ -52,7 +52,7 @@ pub use rumps_storage::{
     Database,
     DatabaseBuilder,
     DatabaseStats,
-    // Storage engine
+    // Metadata + debugging: storage engine, etc...
     DirtyPageStats,
     // Error handling
     Error,
@@ -69,7 +69,7 @@ pub use rumps_storage::{
 };
 // Re-export types from rumps-types
 pub use rumps_types::{
-    // Core types
+    // Core types + traits
     DataStatus,
     FromValue,
     Key,
