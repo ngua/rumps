@@ -124,8 +124,8 @@ use tokio::sync::RwLock;
 
 use crate::btree::{BTree, BTreeBuilder, BTreeStats};
 use crate::engine::{
-    FileStorageEngine, MetadataPage, SafeReconfiguration, StorageConfig,
-    StorageMetadata, Superblock,
+    Disk, MetadataPage, SafeReconfiguration, StorageConfig, StorageMetadata,
+    Superblock,
 };
 use crate::error::StorageError;
 use crate::node::NodeId;
@@ -169,11 +169,12 @@ pub struct Database {
     /// The underlying B-tree (operates on `NodeId`s only).
     btree: Arc<BTree>,
 
-    /// Optional storage engine for persistence.
+    /// The `Disk` that persists globals, or `None` for an in-memory
+    /// database.
     ///
     /// When `Some`, globals are persisted to disk and lazy-loaded from
-    /// the registry. When `None`, all data is in-memory only.
-    storage: Option<Arc<crate::engine::FileStorageEngine>>,
+    /// the registry.
+    storage: Option<Arc<Disk>>,
 
     /// Transaction manager for coordinating concurrent transactions.
     pub(crate) txn_manager: Arc<TransactionManager>,
@@ -276,9 +277,8 @@ impl Database {
     pub async fn create(path: impl AsRef<Path>) -> Result<Self> {
         let cfg = StorageConfig::default();
         let deg = 3u16; // default min_degree
-        let storage = Arc::new(
-            FileStorageEngine::create(path.as_ref(), cfg, deg, None).await?,
-        );
+        let storage =
+            Arc::new(Disk::create(path.as_ref(), cfg, deg, None).await?);
 
         let btree = Arc::new(
             BTreeBuilder::default()
@@ -1086,18 +1086,18 @@ impl Database {
         let mut ar = tar::Builder::new(out);
 
         ar.append_path_with_name(
-            src.join(FileStorageEngine::DATA_FILE_NAME),
-            FileStorageEngine::DATA_FILE_NAME,
+            src.join(Disk::DATA_FILE_NAME),
+            Disk::DATA_FILE_NAME,
         )
         .map_err(|e| StorageError::Io {
             op: "archive data file".into(),
-            path: src.join(FileStorageEngine::DATA_FILE_NAME),
+            path: src.join(Disk::DATA_FILE_NAME),
             source: e,
         })?;
 
-        let wal_dir = src.join(FileStorageEngine::WAL_DIR_NAME);
+        let wal_dir = src.join(Disk::WAL_DIR_NAME);
         if wal_dir.is_dir() {
-            ar.append_dir_all(FileStorageEngine::WAL_DIR_NAME, &wal_dir)
+            ar.append_dir_all(Disk::WAL_DIR_NAME, &wal_dir)
                 .map_err(|e| StorageError::Io {
                     op: "archive wal directory".into(),
                     path: wal_dir,
@@ -1747,7 +1747,7 @@ impl DatabaseBuilder {
     pub async fn create(self, path: impl AsRef<Path>) -> Result<Database> {
         let deg = self.min_degree.unwrap_or(3) as u16;
         let storage = Arc::new(
-            FileStorageEngine::create(
+            Disk::create(
                 path.as_ref(),
                 self.storage_config,
                 deg,
@@ -1833,10 +1833,8 @@ impl DatabaseOverride {
     /// Reads stored config from metadata, applies overrides, then opens.
     /// Overrides are NOT persisted.
     pub async fn open(self) -> Result<Database> {
-        let storage = Arc::new(
-            FileStorageEngine::open_with_overrides(&self.path, self.config)
-                .await?,
-        );
+        let storage =
+            Arc::new(Disk::open_with_overrides(&self.path, self.config).await?);
 
         let deg = storage.min_degree().await as usize;
         let mut builder = BTreeBuilder::default()
@@ -4194,7 +4192,7 @@ mod tests {
             assert_eq!(db.get(&name, &key![2]).await.unwrap(), Some(value!(2)));
             db.close().await.unwrap();
 
-            let wal_dir = path.join(FileStorageEngine::WAL_DIR_NAME);
+            let wal_dir = path.join(Disk::WAL_DIR_NAME);
             let (res, _) = WalReader::open(&wal_dir)
                 .await
                 .unwrap()
@@ -4240,7 +4238,7 @@ mod tests {
 
             // Reading the log through first makes the writer continue its
             // sequence, so the batch replays after the sets
-            let wal_dir = path.join(FileStorageEngine::WAL_DIR_NAME);
+            let wal_dir = path.join(Disk::WAL_DIR_NAME);
             let (_, reader) = WalReader::open(&wal_dir)
                 .await
                 .unwrap()
@@ -4313,7 +4311,7 @@ mod tests {
             .unwrap();
             db.close().await.unwrap();
 
-            let wal_dir = path.join(FileStorageEngine::WAL_DIR_NAME);
+            let wal_dir = path.join(Disk::WAL_DIR_NAME);
             let (_, reader) = WalReader::open(&wal_dir)
                 .await
                 .unwrap()

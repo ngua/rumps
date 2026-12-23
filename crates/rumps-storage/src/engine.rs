@@ -1,25 +1,17 @@
-//! Async storage engine for persistent B-tree nodes.
+//! Persistent storage for B-tree nodes.
 //!
-//! This module defines the [`AsyncStorageEngine`] trait that abstracts disk
-//! operations, and [`FileStorageEngine`] which implements persistent storage
-//! backed by data files, a page cache, and write-ahead logging.
+//! [`Disk`] owns everything a disk-backed database keeps on disk: the data
+//! file of fixed-size pages, the page allocator and its bitmap pages, the
+//! superblock, the metadata page, the global registry chain and the
+//! write-ahead log. An in-memory database has no `Disk`; `BTree` and
+//! `Database` hold an `Option<Arc<Disk>>` that is `None` for it.
 //!
-//! # Design
-//!
-//! The storage engine provides a clean abstraction between the B-tree logic
-//! and physical storage details. This separation allows:
-//!
-//! - Different storage backends (file-based, memory-only for testing)
-//! - Transparent caching and write buffering
-//! - WAL-based crash recovery
-//!
-//! # Thread Safety
-//!
-//! All implementations are `Send + Sync` and designed for concurrent access.
-//! Internal synchronization uses `RwLock` for read-heavy workloads.
+//! The other types here are the on-disk page formats `Disk` reads and
+//! writes (`Superblock`, `IndirectPage`, `MetadataPage`, `GlobalRegistry`)
+//! and the configuration it is created with (`StorageConfig`).
 
 mod config;
-mod file;
+mod disk;
 mod indirect;
 mod metadata;
 mod registry;
@@ -27,7 +19,7 @@ mod superblock;
 
 pub(crate) use config::SafeReconfiguration;
 pub use config::{StorageConfig, StorageMetadata};
-pub(crate) use file::FileStorageEngine;
+pub(crate) use disk::Disk;
 pub(crate) use indirect::IndirectPage;
 pub(crate) use metadata::MetadataPage;
 pub(crate) use registry::GlobalRegistry;

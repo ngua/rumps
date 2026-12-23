@@ -327,14 +327,10 @@ pub struct BTreeStats {
 }
 
 /// Node ID allocation strategy; either in-memory (incrementing) or
-/// disk-backed (delegates to the storage engine's page allocator).
+/// disk-backed (delegates to the page allocator of the `Disk`).
 pub(crate) enum NodeAllocator {
-    InMemory {
-        next_id: AtomicU64,
-    },
-    Disk {
-        storage: Arc<engine::FileStorageEngine>,
-    },
+    InMemory { next_id: AtomicU64 },
+    Disk { storage: Arc<engine::Disk> },
 }
 
 impl NodeAllocator {
@@ -344,7 +340,7 @@ impl NodeAllocator {
         }
     }
 
-    pub(crate) fn disk(storage: Arc<engine::FileStorageEngine>) -> Self {
+    pub(crate) fn disk(storage: Arc<engine::Disk>) -> Self {
         Self::Disk { storage }
     }
 
@@ -439,12 +435,11 @@ pub(crate) struct BTree {
     /// is maintained by parent-child links and sorted keys within each node.
     nodes: NodeCache,
 
-    /// Optional storage engine for persistence.
+    /// The `Disk` that persists the tree, or `None` for an in-memory tree.
     ///
-    /// When `None`, the B-tree operates entirely in memory.
     /// When `Some`, nodes are persisted to disk and the `nodes` map
     /// becomes a page cache with lazy loading.
-    storage: Option<Arc<engine::FileStorageEngine>>,
+    storage: Option<Arc<engine::Disk>>,
 
     /// Node ID allocator strategy.
     allocator: NodeAllocator,
@@ -500,7 +495,7 @@ pub(crate) struct BTree {
 #[derive(Default)]
 pub(crate) struct BTreeBuilder {
     min_degree: Option<usize>,
-    storage: Option<Arc<engine::FileStorageEngine>>,
+    storage: Option<Arc<engine::Disk>>,
     max_memory_bytes: Option<usize>,
 }
 
@@ -520,11 +515,11 @@ impl BTreeBuilder {
         self
     }
 
-    /// Sets the storage engine for disk persistence.
+    /// Sets the `Disk` that persists the tree.
     ///
     /// When set, the tree becomes disk-backed with lazy-loading and page caching.
     /// When `None` (default), the tree operates entirely in memory.
-    pub(crate) fn storage(mut self, s: Arc<engine::FileStorageEngine>) -> Self {
+    pub(crate) fn storage(mut self, s: Arc<engine::Disk>) -> Self {
         self.storage = Some(s);
         self
     }
@@ -565,7 +560,8 @@ impl BTreeBuilder {
     }
 }
 
-/// MUMPS primitive operations (`SET`, `GET`, `KILL`, `DATA`, `ORDER`).
+/// Equivalents of MUMPS primitive operations (e.g. `SET`, `GET`, `KILL`, `DATA`,
+/// `ORDER`, etc...).
 ///
 /// Root-based API - All operations take a `root: NodeId` parameter.
 /// Write operations may return a new root if the tree structure changes.
@@ -900,7 +896,7 @@ impl BTree {
     /// **BTree is purely in-memory**; it does NOT write to disk directly.
     /// Disk writes happen during checkpoint/flush at the Database layer.
     ///
-    /// For disk-backed trees, the page is marked dirty in the storage engine.
+    /// For disk-backed trees, the page is marked dirty in the `Disk`.
     /// For in-memory trees, just updates the node map.
     async fn save_node(&self, id: NodeId, node: Node) -> Result<()> {
         let node = Arc::new(node);

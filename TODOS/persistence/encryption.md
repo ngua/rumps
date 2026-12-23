@@ -27,9 +27,9 @@ This document outlines the design considerations for adding **encryption at rest
 
 ### What makes encryption tractable
 
-1. **Clean abstraction layer**: The `AsyncStorageEngine` trait (`engine.rs:52-98`) provides a natural interception point - wrap `FileStorageEngine` with an encrypting layer
+1. **One owner of all disk I/O**: there is no storage trait anymore, but `Disk` (`engine/disk.rs`) is the only type that reads or writes pages of the data file, so encryption can live inside it rather than in a wrapper
 
-2. **Centralized I/O**: Page writes funnel through `write_page_at()` and `write_page_to_disk()` (`engine/file.rs:851-887`) - single place for encryption hooks
+2. **Centralized I/O**: nodes are serialized in `Disk::encode_node` and parsed in `Disk::decode_node`, and page writes funnel through `write_page_at` and `flush_pages`; a single place for encryption hooks
 
 3. **Fixed page size**: All data pages are `PAGE_SIZE` bytes (`4096` default), works well with block ciphers like AES
 
@@ -52,11 +52,11 @@ This document outlines the design considerations for adding **encryption at rest
 
 ### Data File Encryption
 
-Create an `EncryptedStorageEngine` wrapper:
+Create an `EncryptedStorageEngine` wrapper. Note: the `AsyncStorageEngine` trait this sketch implements no longer exists; without it, the natural hooks are `Disk::encode_node` and `Disk::decode_node`:
 
 ```rust
 pub(crate) struct EncryptedStorageEngine<C: Cipher> {
-    inner: Arc<FileStorageEngine>,
+    inner: Arc<Disk>,
     cipher: C,
 }
 
@@ -180,7 +180,7 @@ use secrecy::{ExposeSecret, Secret};
 use zeroize::Zeroizing;
 
 pub struct EncryptedStorageEngine<C: Cipher> {
-    inner: Arc<FileStorageEngine>,
+    inner: Arc<Disk>,
     // Key wrapped in Secret — zeroizes on drop, won't appear in Debug/Display
     key: Secret<Zeroizing<[u8; 32]>>,
     cipher: C,

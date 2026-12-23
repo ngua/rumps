@@ -148,7 +148,7 @@ impl GlobalRegistry {
     /// Iterate over all entries in this single registry page.
     ///
     /// For iterating across a chain of registry pages, use
-    /// `FileStorageEngine::registry_entries()` instead.
+    /// `Disk::registry_entries()` instead.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, PageId)> {
         self.entries.iter().map(|e| (e.name.as_str(), e.root))
     }

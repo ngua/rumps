@@ -1,4 +1,5 @@
-//! File-based storage engine with WAL and dirty page tracking.
+//! The on-disk side of a database: the data file, its page allocator and
+//! metadata pages, and the write-ahead log.
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
@@ -7,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fmt, io, iter};
 
+use fs2::FileExt as _;
 use tokio::fs;
 use tokio::sync::RwLock;
 
@@ -25,15 +27,23 @@ struct LoadedIndirectPages {
     double: Option<(IndirectPage, Vec<IndirectPage>)>,
 }
 
-/// File-based storage engine with WAL and dirty page tracking.
+/// The on-disk side of a disk-backed database.
 ///
-/// `FileStorageEngine` persists B-tree nodes to disk using:
+/// `Disk` persists B-tree nodes and the metadata needed to find them:
 ///
-/// - **Data file**: Fixed-size pages containing serialized nodes
-/// - **Dirty tracker**: Tracks modified pages pending flush
-/// - **WAL**: Write-ahead log for crash recovery
-/// - **Page allocator**: Bitmap tracking free/allocated pages
-/// - **Superblock**: Page 0 containing metadata and bitmap page locations
+/// - **Data file**: fixed-size pages holding serialized nodes and metadata
+/// - **Dirty tracker**: the pages modified since the last flush
+/// - **WAL**: write-ahead log for crash recovery
+/// - **Page allocator**: bitmap of free and allocated pages, stored in
+///   bitmap pages reached directly from the superblock or through indirect
+///   pages
+/// - **Superblock**: page `0`, holding the page count and the locations of
+///   the bitmap, metadata and registry pages
+/// - **Metadata page**: the page size, creation time, B-tree minimum
+///   degree and stored configuration
+/// - **Registry chain**: the root page of each global
+/// - **Lock file**: held for the lifetime of the `Disk`, so that no other
+///   process opens the same directory
 ///
 /// # Construction
 ///
@@ -41,20 +51,20 @@ struct LoadedIndirectPages {
 ///
 /// ```ignore
 /// // Open existing (config restored from metadata)
-/// let engine = FileStorageEngine::open(Path::new("./data")).await?;
+/// let disk = Disk::open(Path::new("./data")).await?;
 ///
 /// // Create new (config persisted to metadata)
-/// let engine = FileStorageEngine::create(Path::new("./data"), config, 3, None).await?;
+/// let disk = Disk::create(Path::new("./data"), config, 3, None).await?;
 /// ```
 ///
 /// # Thread Safety
 ///
-/// This type is `Send + Sync` and can be shared via `Arc<FileStorageEngine>`.
+/// This type is `Send + Sync` and can be shared via `Arc<Disk>`.
 /// Internal locks ensure safe concurrent access.
 ///
 /// [`open`]: Self::open
 /// [`create`]: Self::create
-pub(crate) struct FileStorageEngine {
+pub(crate) struct Disk {
     /// Data file handle for page I/O.
     data_file: Arc<File>,
 
@@ -98,25 +108,25 @@ pub(crate) struct FileStorageEngine {
     /// Abort handle for the periodic sync task (if `SyncMode::Periodic`).
     ///
     /// When set, a background task is running that syncs the WAL at the
-    /// configured interval. Call `shutdown()` to abort it.
+    /// configured interval. Call `shutdown_sync_task` to abort it.
     sync_task_abort: Option<tokio::task::AbortHandle>,
 
-    /// Lock file handle; held for the lifetime of the engine to prevent
+    /// Lock file handle; held for the lifetime of the `Disk` to prevent
     /// concurrent access from other processes.
     #[allow(dead_code)]
-    lock_file: std::fs::File,
+    lock_file: File,
 }
 
-impl fmt::Debug for FileStorageEngine {
+impl fmt::Debug for Disk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FileStorageEngine")
+        f.debug_struct("Disk")
             .field("data_dir", &self.data_dir)
             .field("cache_size", &self.cfg.cache_size)
             .finish_non_exhaustive()
     }
 }
 
-impl FileStorageEngine {
+impl Disk {
     /// Magic bytes for identifying RUMPS data files.
     const MAGIC: [u8; 4] = *b"RUMP";
 
@@ -155,12 +165,10 @@ impl FileStorageEngine {
     /// Creates the lock file if it doesn't exist, then attempts to acquire
     /// an exclusive (non-blocking) lock. Returns the locked file handle on
     /// success; the lock is held until the file is dropped.
-    fn acquire_lock(dir: &Path) -> Result<std::fs::File> {
-        use fs2::FileExt;
-
+    fn acquire_lock(dir: &Path) -> Result<File> {
         let lock_path = dir.join(Self::LOCK_FILE_NAME);
         // Note: `fs2` requires blocking I/O for lock acquisition
-        let lock_file = std::fs::OpenOptions::new()
+        let lock_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -183,21 +191,19 @@ impl FileStorageEngine {
 
     /// Open an existing database.
     ///
-    /// Opens the data file and WAL, runs WAL recovery, and initializes
-    /// the page cache. The database directory must already exist and
-    /// contain a valid data file.
-    ///
-    /// Supports both v1 (inline bitmap in header) and v2 (superblock +
-    /// scattered bitmap pages) formats.
+    /// Locks the directory, then loads the superblock, the bitmap pages,
+    /// the metadata page and the registry chain from the data file. The
+    /// database directory must already exist and contain a valid data file.
     ///
     /// # WAL Recovery
     ///
-    /// On open, all WAL records are read and committed transactions are
-    /// replayed to bring the database to a consistent state. Uncommitted
-    /// transactions are discarded.
+    /// The WAL is read to its end, through `WalReader::recover`, only to
+    /// position the writer after the last valid record; the recovered
+    /// operations are discarded here. `Database::recover` reads the WAL
+    /// again and replays its committed transactions into the tree.
     ///
-    /// Fails if the path is not a valid database directory, or if WAL
-    /// recovery encounters corruption.
+    /// Fails if the path is not a valid database directory, or if the WAL
+    /// is corrupt.
     pub(crate) async fn open(dir: &Path) -> Result<Self> {
         Self::open_with_overrides(dir, super::SafeReconfiguration::default())
             .await
@@ -303,12 +309,9 @@ impl FileStorageEngine {
             None => Vec::new(),
         };
 
-        // Run WAL recovery
-        let (recovery, reader) =
-            WalReader::open(&wal_dir).await?.recover().await?;
-
-        // TODO: Apply recovery.committed_ops to page cache/data file
-        let _ = recovery.uncommitted_txns;
+        // Read the WAL to its end, only to position the writer after its
+        // last valid record; `Database::recover` replays it into the tree
+        let (_, reader) = WalReader::open(&wal_dir).await?.recover().await?;
 
         // Convert reader to writer using (possibly overridden) WAL config
         let wal = reader.into_writer(cfg.wal_config.clone()).await?;
@@ -341,14 +344,17 @@ impl FileStorageEngine {
 
     /// Create a new database.
     ///
-    /// Creates the data directory, initializes a fresh data file with
-    /// superblock and bitmap pages, and sets up a new WAL. Fails if the
-    /// directory already contains a database.
+    /// Creates the data directory, initializes a fresh data file with the
+    /// pages below, and sets up a new WAL. Fails if the directory already
+    /// contains a database.
     ///
     /// # Layout
     ///
-    /// - Page 0: Superblock (metadata + bitmap page IDs)
-    /// - Page 1: First bitmap page
+    /// - Page `0`: superblock (page count and the locations of the pages
+    ///   below)
+    /// - Page `1`: first bitmap page
+    /// - Page `2`: metadata page (stored configuration)
+    /// - Page `3`: first registry page
     ///
     pub(crate) async fn create(
         dir: &Path,
@@ -522,7 +528,7 @@ impl FileStorageEngine {
 
     /// Shuts down the periodic sync task if running.
     ///
-    /// Call this before dropping the engine to ensure clean shutdown.
+    /// Call this before dropping the `Disk` to ensure clean shutdown.
     pub(crate) fn shutdown_sync_task(&self) {
         if let Some(handle) = &self.sync_task_abort {
             handle.abort();
@@ -530,7 +536,7 @@ impl FileStorageEngine {
     }
 }
 
-impl FileStorageEngine {
+impl Disk {
     /// Decodes a node page from the on-disk format:
     /// `[HEADER_MAGIC (2) | data_len LE (2) | flags (1) | payload...]`.
     fn decode_node(buf: &[u8]) -> Result<Node> {
@@ -689,9 +695,7 @@ impl FileStorageEngine {
     }
 }
 
-impl FileStorageEngine {
-    // Private Helpers for open()
-
+impl Disk {
     /// Load superblock and bitmap pages (including indirect pages).
     ///
     /// Returns `(allocator, superblock, single_indirect, double_indirect)`.
@@ -847,8 +851,6 @@ impl FileStorageEngine {
             }
         }
     }
-
-    // Private Helpers for write operations
 
     /// Serialize (and compress if useful) a node into a `PAGE_SIZE` buffer.
     fn encode_node(node: &Node) -> Result<Vec<u8>> {
@@ -1183,7 +1185,7 @@ impl FileStorageEngine {
     /// Allocation priority:
     /// 1. Direct slots in superblock (up to 400)
     /// 2. Single-indirect page (up to 512)
-    /// 3. Double-indirect pages (up to 512 × 512)
+    /// 3. Double-indirect pages (up to `512 * 512`)
     async fn grow_bitmap(&self) -> Result<()> {
         let superblock = self.superblock.read().await;
         let can_use_direct = superblock.direct_bitmap_ids.len()
@@ -1419,8 +1421,6 @@ impl FileStorageEngine {
             })
     }
 
-    // Registry Chain Operations
-
     /// Look up a global's root page by name across the entire registry chain.
     pub(crate) async fn registry_get(&self, name: &str) -> Option<PageId> {
         let chain = self.registry_chain.read().await;
@@ -1634,10 +1634,10 @@ impl FileStorageEngine {
         self.wal.append_batch(recs).await
     }
 
-    /// Flush and sync the Write-Ahead Log to disk.
+    /// Flush and sync the Write-Ahead Log to disk, whatever the `SyncMode`.
     ///
-    /// This is called during transaction commit to ensure all WAL records
-    /// are durably written to disk before the commit is acknowledged.
+    /// Commits do not call this; they call `wal_sync_if_needed`, which
+    /// syncs only when the `SyncMode` requires it.
     pub(crate) async fn wal_sync(&self) -> Result<()> {
         self.wal.sync().await
     }
@@ -1682,15 +1682,13 @@ mod tests {
 
     use super::*;
 
-    // Test Helpers
-
     /// Fills the first registry page with entries until full.
     ///
     /// Inserts entries named `"G{i:03}"` with root `PageId::from(i)`.
     /// Returns the number of entries inserted.
-    async fn fill_first_registry_page(engine: &FileStorageEngine) -> usize {
+    async fn fill_first_registry_page(disk: &Disk) -> usize {
         let mut count = 0usize;
-        while let Some(()) = try_insert_registry_entry(engine, count).await {
+        while let Some(()) = try_insert_registry_entry(disk, count).await {
             count += 1;
         }
         count
@@ -1699,18 +1697,14 @@ mod tests {
     /// Tries to insert a single registry entry if the first page has space.
     ///
     /// Returns `Some(())` if inserted, `None` if page is full.
-    async fn try_insert_registry_entry(
-        engine: &FileStorageEngine,
-        i: usize,
-    ) -> Option<()> {
+    async fn try_insert_registry_entry(disk: &Disk, i: usize) -> Option<()> {
         let name = format!("G{i:03}");
         let can_fit = {
-            let chain = engine.registry_chain.read().await;
+            let chain = disk.registry_chain.read().await;
             chain.first().is_some_and(|(_, reg)| reg.can_insert(&name))
         };
         if can_fit {
-            engine
-                .registry_insert(name, PageId::from(i as u64))
+            disk.registry_insert(name, PageId::from(i as u64))
                 .await
                 .unwrap();
             Some(())
@@ -1730,15 +1724,14 @@ mod tests {
         }
     }
 
-    async fn new_engine(path: &Path) -> FileStorageEngine {
-        FileStorageEngine::create(path, StorageConfig::default(), 3, None)
+    async fn new_disk(path: &Path) -> Disk {
+        Disk::create(path, StorageConfig::default(), 3, None)
             .await
             .expect("create")
     }
 
     async fn raw_page(path: &Path, id: NodeId) -> Vec<u8> {
-        let f = File::open(path.join(FileStorageEngine::DATA_FILE_NAME))
-            .expect("open data");
+        let f = File::open(path.join(Disk::DATA_FILE_NAME)).expect("open data");
         let mut buf = vec![0u8; page::PAGE_SIZE];
         f.read_exact_at(&mut buf, PageId::from(id).byte_offset())
             .expect("read");
@@ -1753,23 +1746,22 @@ mod tests {
 
         let arc = Arc::new(node.clone());
         let id = {
-            let engine = new_engine(&path).await;
-            let id = engine.allocate().await.unwrap();
-            engine.mark_dirty(id);
+            let disk = new_disk(&path).await;
+            let id = disk.allocate().await.unwrap();
+            disk.mark_dirty(id);
             let n = Arc::clone(&arc);
-            engine
-                .flush_with_resolver(|_| Some(Arc::clone(&n)))
+            disk.flush_with_resolver(|_| Some(Arc::clone(&n)))
                 .await
                 .unwrap();
             id
         };
 
         let buf = raw_page(&path, id).await;
-        assert_eq!(buf.get(..2), Some(&FileStorageEngine::HEADER_MAGIC[..]));
-        assert_eq!(buf.get(4).copied(), Some(FileStorageEngine::FLAG_LZ4));
+        assert_eq!(buf.get(..2), Some(&Disk::HEADER_MAGIC[..]));
+        assert_eq!(buf.get(4).copied(), Some(Disk::FLAG_LZ4));
 
-        let engine = FileStorageEngine::open(&path).await.expect("open");
-        assert_eq!(*engine.read(id).await.unwrap(), node);
+        let disk = Disk::open(&path).await.expect("open");
+        assert_eq!(*disk.read(id).await.unwrap(), node);
     }
 
     #[test]
@@ -1777,16 +1769,14 @@ mod tests {
         let node = test_node(3, "raw ");
         let data = bincode::serialize(&node).unwrap();
         let mut buf = vec![0u8; page::PAGE_SIZE];
-        let (h, rest) = buf.split_at_mut(FileStorageEngine::HEADER_SIZE);
-        h.get_mut(..2)
-            .unwrap()
-            .copy_from_slice(&FileStorageEngine::HEADER_MAGIC);
+        let (h, rest) = buf.split_at_mut(Disk::HEADER_SIZE);
+        h.get_mut(..2).unwrap().copy_from_slice(&Disk::HEADER_MAGIC);
         h.get_mut(2..4)
             .unwrap()
             .copy_from_slice(&(data.len() as u16).to_le_bytes());
         rest.get_mut(..data.len()).unwrap().copy_from_slice(&data);
 
-        assert_eq!(FileStorageEngine::decode_node(&buf).unwrap(), node);
+        assert_eq!(Disk::decode_node(&buf).unwrap(), node);
     }
 
     #[tokio::test]
@@ -1807,19 +1797,18 @@ mod tests {
 
         let arc = Arc::new(node.clone());
         let id = {
-            let engine = new_engine(&path).await;
-            let id = engine.allocate().await.unwrap();
-            engine.mark_dirty(id);
+            let disk = new_disk(&path).await;
+            let id = disk.allocate().await.unwrap();
+            disk.mark_dirty(id);
             let n = Arc::clone(&arc);
-            engine
-                .flush_with_resolver(|_| Some(Arc::clone(&n)))
+            disk.flush_with_resolver(|_| Some(Arc::clone(&n)))
                 .await
                 .unwrap();
             id
         };
 
-        let engine = FileStorageEngine::open(&path).await.expect("open");
-        assert_eq!(*engine.read(id).await.unwrap(), node);
+        let disk = Disk::open(&path).await.expect("open");
+        assert_eq!(*disk.read(id).await.unwrap(), node);
     }
 
     #[tokio::test]
@@ -1827,7 +1816,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let path = dir.path().join("nonexistent");
 
-        let result = FileStorageEngine::open(&path).await;
+        let result = Disk::open(&path).await;
 
         // Should fail because data file doesn't exist
         assert!(result.is_err());
@@ -1838,7 +1827,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
 
         // Directory exists but no data.db file
-        let result = FileStorageEngine::open(dir.path()).await;
+        let result = Disk::open(dir.path()).await;
 
         assert!(result.is_err());
     }
@@ -1853,7 +1842,7 @@ mod tests {
             .await
             .expect("write file");
 
-        let result = FileStorageEngine::open(&file_path).await;
+        let result = Disk::open(&file_path).await;
 
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
@@ -1870,13 +1859,8 @@ mod tests {
             .await
             .expect("write file");
 
-        let result = FileStorageEngine::create(
-            &file_path,
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await;
+        let result =
+            Disk::create(&file_path, StorageConfig::default(), 3, None).await;
 
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
@@ -1888,21 +1872,16 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let db_path = dir.path().join("testdb");
 
-        let engine = FileStorageEngine::create(
-            &db_path,
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await
-        .expect("create should succeed");
+        let disk = Disk::create(&db_path, StorageConfig::default(), 3, None)
+            .await
+            .expect("create should succeed");
 
         // Verify files exist
         assert!(db_path.join("data.db").exists());
         assert!(db_path.join("wal").exists());
 
-        // Verify engine state
-        assert_eq!(engine.data_dir, db_path);
+        // Verify the `Disk` state
+        assert_eq!(disk.data_dir, db_path);
     }
 
     #[tokio::test]
@@ -1911,22 +1890,15 @@ mod tests {
         let db_path = dir.path().join("testdb");
 
         // Create
-        let engine = FileStorageEngine::create(
-            &db_path,
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await
-        .expect("create should succeed");
-        drop(engine);
+        let disk = Disk::create(&db_path, StorageConfig::default(), 3, None)
+            .await
+            .expect("create should succeed");
+        drop(disk);
 
         // Reopen
-        let engine = FileStorageEngine::open(&db_path)
-            .await
-            .expect("open should succeed");
+        let disk = Disk::open(&db_path).await.expect("open should succeed");
 
-        assert_eq!(engine.data_dir, db_path);
+        assert_eq!(disk.data_dir, db_path);
     }
 
     #[tokio::test]
@@ -1935,18 +1907,13 @@ mod tests {
         let db_path = dir.path().join("testdb");
 
         // Create first time
-        FileStorageEngine::create(&db_path, StorageConfig::default(), 3, None)
+        Disk::create(&db_path, StorageConfig::default(), 3, None)
             .await
             .expect("first create should succeed");
 
         // Create again should fail
-        let result = FileStorageEngine::create(
-            &db_path,
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await;
+        let result =
+            Disk::create(&db_path, StorageConfig::default(), 3, None).await;
 
         assert!(result.is_err());
     }
@@ -1956,7 +1923,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let db_path = dir.path().join("testdb");
 
-        FileStorageEngine::create(&db_path, StorageConfig::default(), 3, None)
+        Disk::create(&db_path, StorageConfig::default(), 3, None)
             .await
             .expect("create should succeed");
 
@@ -1983,27 +1950,21 @@ mod tests {
 
         // Create
         {
-            let engine = FileStorageEngine::create(
-                &db_path,
-                StorageConfig::default(),
-                3,
-                None,
-            )
-            .await
-            .expect("create should succeed");
+            let disk =
+                Disk::create(&db_path, StorageConfig::default(), 3, None)
+                    .await
+                    .expect("create should succeed");
 
-            let sb = engine.superblock.read().await;
+            let sb = disk.superblock.read().await;
             assert_eq!(sb.version, Superblock::VERSION);
             assert_eq!(sb.direct_bitmap_count, 1);
         }
 
         // Reopen
         {
-            let engine = FileStorageEngine::open(&db_path)
-                .await
-                .expect("open should succeed");
+            let disk = Disk::open(&db_path).await.expect("open should succeed");
 
-            let sb = engine.superblock.read().await;
+            let sb = disk.superblock.read().await;
             assert_eq!(sb.version, Superblock::VERSION);
             assert_eq!(sb.direct_bitmap_count, 1);
         }
@@ -2014,23 +1975,18 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let db_path = dir.path().join("testdb");
 
-        let engine = FileStorageEngine::create(
-            &db_path,
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await
-        .expect("create should succeed");
+        let disk = Disk::create(&db_path, StorageConfig::default(), 3, None)
+            .await
+            .expect("create should succeed");
 
         // Pages 0-3 should be reserved (superblock, bitmap, metadata, registry)
-        assert!(engine.page_alloc.is_reserved(0).await);
-        assert!(engine.page_alloc.is_reserved(1).await);
-        assert!(engine.page_alloc.is_reserved(2).await);
-        assert!(engine.page_alloc.is_reserved(3).await);
+        assert!(disk.page_alloc.is_reserved(0).await);
+        assert!(disk.page_alloc.is_reserved(1).await);
+        assert!(disk.page_alloc.is_reserved(2).await);
+        assert!(disk.page_alloc.is_reserved(3).await);
 
         // First allocation should be page 4
-        let node_id = engine.allocate().await.unwrap();
+        let node_id = disk.allocate().await.unwrap();
         assert_eq!(u64::from(node_id), 4);
     }
 
@@ -2039,32 +1995,28 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let db_path = dir.path().join("testdb");
 
-        // Create and drop engine
+        // Create and drop a `Disk`
         {
-            let engine = FileStorageEngine::create(
-                &db_path,
-                StorageConfig::default(),
-                3,
-                None,
-            )
-            .await
-            .expect("create");
+            let disk =
+                Disk::create(&db_path, StorageConfig::default(), 3, None)
+                    .await
+                    .expect("create");
 
             // Verify metadata was created
-            let meta = engine.metadata.read().await;
+            let meta = disk.metadata.read().await;
             assert_eq!(meta.version, 1);
             assert_eq!(meta.min_degree, 3);
             assert!(meta.created_at > 0);
         }
 
         // Reopen and verify
-        let engine = FileStorageEngine::open(&db_path).await.expect("open");
+        let disk = Disk::open(&db_path).await.expect("open");
 
-        let meta = engine.metadata.read().await;
+        let meta = disk.metadata.read().await;
         assert_eq!(meta.version, 1);
         assert_eq!(meta.min_degree, 3);
 
-        let chain = engine.registry_chain.read().await;
+        let chain = disk.registry_chain.read().await;
         assert_eq!(chain.len(), 1);
         assert!(chain.first().is_none_or(|(_, r)| r.entries.is_empty()));
     }
@@ -2077,7 +2029,7 @@ mod tests {
         sb.add_direct_bitmap_page(PageId::from_page_num(3).unwrap())
             .unwrap();
 
-        let ids = FileStorageEngine::collect_all_bitmap_ids(&sb, None, None);
+        let ids = Disk::collect_all_bitmap_ids(&sb, None, None);
 
         assert_eq!(ids.len(), 3);
         assert_eq!(ids[0].page_num(), 1);
@@ -2095,8 +2047,7 @@ mod tests {
         single.push(PageId::from_page_num(100).unwrap()).unwrap();
         single.push(PageId::from_page_num(101).unwrap()).unwrap();
 
-        let ids =
-            FileStorageEngine::collect_all_bitmap_ids(&sb, Some(&single), None);
+        let ids = Disk::collect_all_bitmap_ids(&sb, Some(&single), None);
 
         assert_eq!(ids.len(), 4);
         assert_eq!(ids[0].page_num(), 1);
@@ -2131,11 +2082,8 @@ mod tests {
 
         let double = (double_main, vec![sub1, sub2]);
 
-        let ids = FileStorageEngine::collect_all_bitmap_ids(
-            &sb,
-            Some(&single),
-            Some(&double),
-        );
+        let ids =
+            Disk::collect_all_bitmap_ids(&sb, Some(&single), Some(&double));
 
         // direct (1) + single (100) + double sub1 (200, 201) + double sub2 (300)
         assert_eq!(ids.len(), 5);
@@ -2178,14 +2126,9 @@ mod tests {
         );
 
         // Create database
-        let engine = FileStorageEngine::create(
-            &db_path,
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await
-        .expect("create");
+        let disk = Disk::create(&db_path, StorageConfig::default(), 3, None)
+            .await
+            .expect("create");
 
         let start = Instant::now();
         let mut last_report = 0usize;
@@ -2195,7 +2138,7 @@ mod tests {
         // and first bitmap page is already allocated
         let mut allocated = 0usize;
         while allocated < target_pages {
-            engine.allocate().await.expect("allocate");
+            disk.allocate().await.expect("allocate");
             allocated += 1;
 
             // Progress report every 1M pages
@@ -2223,7 +2166,7 @@ mod tests {
 
         // Verify single-indirect is now set
         {
-            let sb = engine.superblock.read().await;
+            let sb = disk.superblock.read().await;
             assert!(
                 sb.single_indirect.is_some(),
                 "single_indirect should be set after allocating {} pages",
@@ -2244,7 +2187,7 @@ mod tests {
 
         // Verify single-indirect page has entries
         {
-            let si = engine.single_indirect.read().await;
+            let si = disk.single_indirect.read().await;
             assert!(si.is_some(), "single_indirect page should exist");
             let si_len = si.as_ref().unwrap().len();
             assert!(si_len > 0, "single_indirect should have entries");
@@ -2252,16 +2195,16 @@ mod tests {
         }
 
         // Flush to disk
-        engine.flush().await.expect("flush");
-        drop(engine);
+        disk.flush().await.expect("flush");
+        drop(disk);
 
         println!("Reopening database...");
 
         // Reopen and verify
-        let engine = FileStorageEngine::open(&db_path).await.expect("reopen");
+        let disk = Disk::open(&db_path).await.expect("reopen");
 
         {
-            let sb = engine.superblock.read().await;
+            let sb = disk.superblock.read().await;
             assert!(
                 sb.single_indirect.is_some(),
                 "single_indirect should persist after reopen"
@@ -2273,7 +2216,7 @@ mod tests {
         }
 
         {
-            let si = engine.single_indirect.read().await;
+            let si = disk.single_indirect.read().await;
             assert!(si.is_some());
             println!(
                 "After reopen: single_indirect has {} entries",
@@ -2282,7 +2225,7 @@ mod tests {
         }
 
         // Verify allocated count matches
-        let reopened_count = engine.page_alloc.allocated_count().await;
+        let reopened_count = disk.page_alloc.allocated_count().await;
         // +4 for reserved pages (superblock, first bitmap, metadata, registry)
         // plus additional bitmap pages allocated during growth
         assert!(
@@ -2305,37 +2248,26 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let db_path = dir.path().join("testdb");
 
-        let engine = FileStorageEngine::create(
-            &db_path,
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await
-        .expect("create");
+        let disk = Disk::create(&db_path, StorageConfig::default(), 3, None)
+            .await
+            .expect("create");
 
         // Insert a few globals
-        engine
-            .registry_insert("PATIENT".into(), PageId::from(100))
+        disk.registry_insert("PATIENT".into(), PageId::from(100))
             .await
             .expect("insert PATIENT");
-        engine
-            .registry_insert("ORDER".into(), PageId::from(200))
+        disk.registry_insert("ORDER".into(), PageId::from(200))
             .await
             .expect("insert ORDER");
-        engine
-            .registry_insert("USER".into(), PageId::from(300))
+        disk.registry_insert("USER".into(), PageId::from(300))
             .await
             .expect("insert USER");
 
         // Verify we can get them back
-        assert_eq!(
-            engine.registry_get("PATIENT").await,
-            Some(PageId::from(100))
-        );
-        assert_eq!(engine.registry_get("ORDER").await, Some(PageId::from(200)));
-        assert_eq!(engine.registry_get("USER").await, Some(PageId::from(300)));
-        assert_eq!(engine.registry_get("NONEXISTENT").await, None);
+        assert_eq!(disk.registry_get("PATIENT").await, Some(PageId::from(100)));
+        assert_eq!(disk.registry_get("ORDER").await, Some(PageId::from(200)));
+        assert_eq!(disk.registry_get("USER").await, Some(PageId::from(300)));
+        assert_eq!(disk.registry_get("NONEXISTENT").await, None);
     }
 
     #[tokio::test]
@@ -2343,31 +2275,21 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let db_path = dir.path().join("testdb");
 
-        let engine = FileStorageEngine::create(
-            &db_path,
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await
-        .expect("create");
+        let disk = Disk::create(&db_path, StorageConfig::default(), 3, None)
+            .await
+            .expect("create");
 
-        engine
-            .registry_insert("PATIENT".into(), PageId::from(100))
+        disk.registry_insert("PATIENT".into(), PageId::from(100))
             .await
             .expect("insert");
-        engine
-            .registry_insert("PATIENT".into(), PageId::from(999))
+        disk.registry_insert("PATIENT".into(), PageId::from(999))
             .await
             .expect("update");
 
-        assert_eq!(
-            engine.registry_get("PATIENT").await,
-            Some(PageId::from(999))
-        );
+        assert_eq!(disk.registry_get("PATIENT").await, Some(PageId::from(999)));
 
         // Should still be only one entry
-        let entries = engine.registry_entries().await;
+        let entries = disk.registry_entries().await;
         assert_eq!(entries.len(), 1);
     }
 
@@ -2376,33 +2298,25 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let db_path = dir.path().join("testdb");
 
-        let engine = FileStorageEngine::create(
-            &db_path,
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await
-        .expect("create");
+        let disk = Disk::create(&db_path, StorageConfig::default(), 3, None)
+            .await
+            .expect("create");
 
-        engine
-            .registry_insert("A".into(), PageId::from(1))
+        disk.registry_insert("A".into(), PageId::from(1))
             .await
             .unwrap();
-        engine
-            .registry_insert("B".into(), PageId::from(2))
+        disk.registry_insert("B".into(), PageId::from(2))
             .await
             .unwrap();
-        engine
-            .registry_insert("C".into(), PageId::from(3))
+        disk.registry_insert("C".into(), PageId::from(3))
             .await
             .unwrap();
 
-        engine.registry_remove("B").await.unwrap();
+        disk.registry_remove("B").await.unwrap();
 
-        assert_eq!(engine.registry_get("A").await, Some(PageId::from(1)));
-        assert_eq!(engine.registry_get("B").await, None);
-        assert_eq!(engine.registry_get("C").await, Some(PageId::from(3)));
+        assert_eq!(disk.registry_get("A").await, Some(PageId::from(1)));
+        assert_eq!(disk.registry_get("B").await, None);
+        assert_eq!(disk.registry_get("C").await, Some(PageId::from(3)));
     }
 
     #[tokio::test]
@@ -2410,25 +2324,18 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let db_path = dir.path().join("testdb");
 
-        let engine = FileStorageEngine::create(
-            &db_path,
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await
-        .expect("create");
+        let disk = Disk::create(&db_path, StorageConfig::default(), 3, None)
+            .await
+            .expect("create");
 
-        engine
-            .registry_insert("PATIENT".into(), PageId::from(100))
+        disk.registry_insert("PATIENT".into(), PageId::from(100))
             .await
             .unwrap();
-        engine
-            .registry_insert("ORDER".into(), PageId::from(200))
+        disk.registry_insert("ORDER".into(), PageId::from(200))
             .await
             .unwrap();
 
-        let entries = engine.registry_entries().await;
+        let entries = disk.registry_entries().await;
         assert_eq!(entries.len(), 2);
         assert!(entries.contains(&("PATIENT".into(), PageId::from(100))));
         assert!(entries.contains(&("ORDER".into(), PageId::from(200))));
@@ -2441,37 +2348,31 @@ mod tests {
 
         // Create and populate
         {
-            let engine = FileStorageEngine::create(
-                &db_path,
-                StorageConfig::default(),
-                3,
-                None,
-            )
-            .await
-            .expect("create");
+            let disk =
+                Disk::create(&db_path, StorageConfig::default(), 3, None)
+                    .await
+                    .expect("create");
 
-            engine
-                .registry_insert("GLOBAL1".into(), PageId::from(100))
+            disk.registry_insert("GLOBAL1".into(), PageId::from(100))
                 .await
                 .unwrap();
-            engine
-                .registry_insert("GLOBAL2".into(), PageId::from(200))
+            disk.registry_insert("GLOBAL2".into(), PageId::from(200))
                 .await
                 .unwrap();
 
-            engine.flush().await.expect("flush");
+            disk.flush().await.expect("flush");
         }
 
         // Reopen and verify
         {
-            let engine = FileStorageEngine::open(&db_path).await.expect("open");
+            let disk = Disk::open(&db_path).await.expect("open");
 
             assert_eq!(
-                engine.registry_get("GLOBAL1").await,
+                disk.registry_get("GLOBAL1").await,
                 Some(PageId::from(100))
             );
             assert_eq!(
-                engine.registry_get("GLOBAL2").await,
+                disk.registry_get("GLOBAL2").await,
                 Some(PageId::from(200))
             );
         }
@@ -2482,23 +2383,18 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let db_path = dir.path().join("testdb");
 
-        let engine = FileStorageEngine::create(
-            &db_path,
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await
-        .expect("create");
+        let disk = Disk::create(&db_path, StorageConfig::default(), 3, None)
+            .await
+            .expect("create");
 
         // Fill the first page until it can't accept any more entries.
         // Each entry "G{i:03}" = 5 chars = 2 + 5 + 8 = 15 bytes.
         // MAX_ENTRIES_BYTES = 4070, so ~270 entries fit.
-        let num_first_page = fill_first_registry_page(&engine).await;
+        let num_first_page = fill_first_registry_page(&disk).await;
 
         // Verify chain has only 1 page so far
         {
-            let chain = engine.registry_chain.read().await;
+            let chain = disk.registry_chain.read().await;
             assert_eq!(
                 chain.len(),
                 1,
@@ -2507,14 +2403,13 @@ mod tests {
         }
 
         // Add one more entry - should trigger chain extension
-        engine
-            .registry_insert("OVERFLOW".into(), PageId::from(9999))
+        disk.registry_insert("OVERFLOW".into(), PageId::from(9999))
             .await
             .expect("insert overflow");
 
         // Verify chain now has 2 pages
         {
-            let chain = engine.registry_chain.read().await;
+            let chain = disk.registry_chain.read().await;
             assert_eq!(chain.len(), 2, "expected 2 pages after overflow");
 
             // Check first page has next_page set
@@ -2524,9 +2419,9 @@ mod tests {
         }
 
         // Verify we can get entries from both pages
-        assert_eq!(engine.registry_get("G000").await, Some(PageId::from(0)));
+        assert_eq!(disk.registry_get("G000").await, Some(PageId::from(0)));
         assert_eq!(
-            engine.registry_get("OVERFLOW").await,
+            disk.registry_get("OVERFLOW").await,
             Some(PageId::from(9999))
         );
     }
@@ -2538,51 +2433,43 @@ mod tests {
 
         // Create, fill, and persist
         let first_page_count = {
-            let engine = FileStorageEngine::create(
-                &db_path,
-                StorageConfig::default(),
-                3,
-                None,
-            )
-            .await
-            .expect("create");
+            let disk =
+                Disk::create(&db_path, StorageConfig::default(), 3, None)
+                    .await
+                    .expect("create");
 
             // Fill first page until it's full
-            let count = fill_first_registry_page(&engine).await;
+            let count = fill_first_registry_page(&disk).await;
 
             // Add overflow entry
-            engine
-                .registry_insert("OVERFLOW".into(), PageId::from(9999))
+            disk.registry_insert("OVERFLOW".into(), PageId::from(9999))
                 .await
                 .unwrap();
 
-            engine.flush().await.expect("flush");
+            disk.flush().await.expect("flush");
             count
         };
 
         // Reopen and verify chain is loaded correctly
         {
-            let engine = FileStorageEngine::open(&db_path).await.expect("open");
+            let disk = Disk::open(&db_path).await.expect("open");
 
             // Check chain length
             {
-                let chain = engine.registry_chain.read().await;
+                let chain = disk.registry_chain.read().await;
                 assert_eq!(chain.len(), 2, "expected 2 pages after reopen");
             }
 
             // Check entries from both pages
-            assert_eq!(
-                engine.registry_get("G000").await,
-                Some(PageId::from(0))
-            );
+            assert_eq!(disk.registry_get("G000").await, Some(PageId::from(0)));
             // Check last entry that fit in first page
             let last_name = format!("G{:03}", first_page_count - 1);
             assert_eq!(
-                engine.registry_get(&last_name).await,
+                disk.registry_get(&last_name).await,
                 Some(PageId::from(first_page_count as u64 - 1))
             );
             assert_eq!(
-                engine.registry_get("OVERFLOW").await,
+                disk.registry_get("OVERFLOW").await,
                 Some(PageId::from(9999))
             );
         }
@@ -2593,34 +2480,27 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let db_path = dir.path().join("testdb");
 
-        let engine = FileStorageEngine::create(
-            &db_path,
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await
-        .expect("create");
+        let disk = Disk::create(&db_path, StorageConfig::default(), 3, None)
+            .await
+            .expect("create");
 
         // Fill first page until it's full
-        fill_first_registry_page(&engine).await;
+        fill_first_registry_page(&disk).await;
 
         // Add entries to second page
-        engine
-            .registry_insert("OVERFLOW1".into(), PageId::from(1001))
+        disk.registry_insert("OVERFLOW1".into(), PageId::from(1001))
             .await
             .unwrap();
-        engine
-            .registry_insert("OVERFLOW2".into(), PageId::from(1002))
+        disk.registry_insert("OVERFLOW2".into(), PageId::from(1002))
             .await
             .unwrap();
 
         // Remove entry from second page
-        engine.registry_remove("OVERFLOW1").await.unwrap();
+        disk.registry_remove("OVERFLOW1").await.unwrap();
 
-        assert_eq!(engine.registry_get("OVERFLOW1").await, None);
+        assert_eq!(disk.registry_get("OVERFLOW1").await, None);
         assert_eq!(
-            engine.registry_get("OVERFLOW2").await,
+            disk.registry_get("OVERFLOW2").await,
             Some(PageId::from(1002))
         );
     }
@@ -2630,36 +2510,30 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let db_path = dir.path().join("testdb");
 
-        let engine = FileStorageEngine::create(
-            &db_path,
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await
-        .expect("create");
+        let disk = Disk::create(&db_path, StorageConfig::default(), 3, None)
+            .await
+            .expect("create");
 
         // Fill first page until it's full
-        fill_first_registry_page(&engine).await;
+        fill_first_registry_page(&disk).await;
 
         // Add single entry to second page
-        engine
-            .registry_insert("ONLY_ENTRY".into(), PageId::from(9999))
+        disk.registry_insert("ONLY_ENTRY".into(), PageId::from(9999))
             .await
             .unwrap();
 
         // Verify chain has 2 pages
         {
-            let chain = engine.registry_chain.read().await;
+            let chain = disk.registry_chain.read().await;
             assert_eq!(chain.len(), 2);
         }
 
         // Remove the only entry from second page
-        engine.registry_remove("ONLY_ENTRY").await.unwrap();
+        disk.registry_remove("ONLY_ENTRY").await.unwrap();
 
         // Page should be compacted (removed from chain)
         {
-            let chain = engine.registry_chain.read().await;
+            let chain = disk.registry_chain.read().await;
             assert_eq!(chain.len(), 1, "empty page should be compacted");
             assert!(
                 chain[0].1.next_page.is_none(),
@@ -2668,10 +2542,10 @@ mod tests {
         }
 
         // Entry should be gone
-        assert_eq!(engine.registry_get("ONLY_ENTRY").await, None);
+        assert_eq!(disk.registry_get("ONLY_ENTRY").await, None);
 
         // First page entries should still work
-        assert_eq!(engine.registry_get("G000").await, Some(PageId::from(0)));
+        assert_eq!(disk.registry_get("G000").await, Some(PageId::from(0)));
     }
 
     #[tokio::test]
@@ -2679,17 +2553,12 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let db_path = dir.path().join("testdb");
 
-        let engine = FileStorageEngine::create(
-            &db_path,
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await
-        .expect("create");
+        let disk = Disk::create(&db_path, StorageConfig::default(), 3, None)
+            .await
+            .expect("create");
 
         // Insert 1000 globals (will need ~4 pages)
-        let eng = &engine;
+        let eng = &disk;
         stream::iter(0usize..1000)
             .for_each(|i| async move {
                 let name = format!("GLOBAL_{i:04}");
@@ -2701,13 +2570,13 @@ mod tests {
 
         // Verify chain has multiple pages
         let chain_len = {
-            let chain = engine.registry_chain.read().await;
+            let chain = disk.registry_chain.read().await;
             chain.len()
         };
         assert!(chain_len >= 3, "expected at least 3 pages, got {chain_len}");
 
         // Verify we can get all entries
-        let eng = &engine;
+        let eng = &disk;
         stream::iter(0usize..1000)
             .for_each(|j| async move {
                 let name = format!("GLOBAL_{j:04}");
@@ -2721,7 +2590,7 @@ mod tests {
             .await;
 
         // Verify total entries count
-        let entries = engine.registry_entries().await;
+        let entries = disk.registry_entries().await;
         assert_eq!(entries.len(), 1000);
     }
 
@@ -2734,16 +2603,12 @@ mod tests {
 
         // Create and populate
         {
-            let engine = FileStorageEngine::create(
-                &db_path,
-                StorageConfig::default(),
-                3,
-                None,
-            )
-            .await
-            .expect("create");
+            let disk =
+                Disk::create(&db_path, StorageConfig::default(), 3, None)
+                    .await
+                    .expect("create");
 
-            let eng = &engine;
+            let eng = &disk;
             stream::iter(0..num_globals)
                 .for_each(|i| async move {
                     let name = format!("G_{i:04}");
@@ -2753,27 +2618,27 @@ mod tests {
                 })
                 .await;
 
-            engine.flush().await.expect("flush");
+            disk.flush().await.expect("flush");
         }
 
         // Reopen and verify
         {
-            let engine = FileStorageEngine::open(&db_path).await.expect("open");
+            let disk = Disk::open(&db_path).await.expect("open");
 
-            let entries = engine.registry_entries().await;
+            let entries = disk.registry_entries().await;
             assert_eq!(entries.len(), num_globals);
 
             // Spot check a few entries
             assert_eq!(
-                engine.registry_get("G_0000").await,
+                disk.registry_get("G_0000").await,
                 Some(PageId::from(0))
             );
             assert_eq!(
-                engine.registry_get("G_0250").await,
+                disk.registry_get("G_0250").await,
                 Some(PageId::from(250))
             );
             assert_eq!(
-                engine.registry_get("G_0499").await,
+                disk.registry_get("G_0499").await,
                 Some(PageId::from(499))
             );
         }
@@ -2783,18 +2648,14 @@ mod tests {
     async fn concurrent_open_fails_with_database_locked() {
         let dir = TempDir::new().expect("temp dir");
 
-        // Create and keep engine alive
-        let engine1 = FileStorageEngine::create(
-            dir.path(),
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await
-        .expect("create");
+        // Create a `Disk` and keep it alive
+        let engine1 =
+            Disk::create(dir.path(), StorageConfig::default(), 3, None)
+                .await
+                .expect("create");
 
         // Second open should fail with DatabaseLocked
-        let result = FileStorageEngine::open(dir.path()).await;
+        let result = Disk::open(dir.path()).await;
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -2810,21 +2671,17 @@ mod tests {
     async fn lock_released_after_drop() {
         let dir = TempDir::new().expect("temp dir");
 
-        // Create and drop engine
+        // Create and drop a `Disk`
         {
-            let _engine = FileStorageEngine::create(
-                dir.path(),
-                StorageConfig::default(),
-                3,
-                None,
-            )
-            .await
-            .expect("create");
+            let _disk =
+                Disk::create(dir.path(), StorageConfig::default(), 3, None)
+                    .await
+                    .expect("create");
         }
 
         // Second open should now succeed
-        let engine2 = FileStorageEngine::open(dir.path()).await;
-        assert!(engine2.is_ok(), "open failed: {:?}", engine2.unwrap_err());
+        let disk2 = Disk::open(dir.path()).await;
+        assert!(disk2.is_ok(), "open failed: {:?}", disk2.unwrap_err());
     }
 
     #[tokio::test]
@@ -2832,23 +2689,14 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
 
         // Create first, keep alive
-        let engine1 = FileStorageEngine::create(
-            dir.path(),
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await
-        .expect("create");
+        let engine1 =
+            Disk::create(dir.path(), StorageConfig::default(), 3, None)
+                .await
+                .expect("create");
 
         // Second create should fail (either with "already exists" or "locked")
-        let result = FileStorageEngine::create(
-            dir.path(),
-            StorageConfig::default(),
-            3,
-            None,
-        )
-        .await;
+        let result =
+            Disk::create(dir.path(), StorageConfig::default(), 3, None).await;
 
         assert!(result.is_err());
         // Could be either DatabaseLocked or InvalidOperation("database already exists")
