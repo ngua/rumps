@@ -19,7 +19,7 @@ mod superblock;
 
 pub(crate) use config::SafeReconfiguration;
 pub use config::{StorageConfig, StorageMetadata};
-pub(crate) use disk::Disk;
+pub(crate) use disk::{Disk, Opened};
 pub(crate) use indirect::IndirectPage;
 pub(crate) use metadata::MetadataPage;
 pub(crate) use registry::GlobalRegistry;

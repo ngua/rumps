@@ -35,7 +35,7 @@ use std::ops::Deref;
 pub(crate) use reader::WalReader;
 // Used by tests in submodules
 #[allow(unused_imports)]
-pub(crate) use recovery::{WalOp, recover_from_dir};
+pub(crate) use recovery::{CommittedOp, WalOp, recover_from_dir};
 use rumps_types::{Key, Name, Value};
 use serde::{Deserialize, Serialize};
 pub(crate) use writer::WalWriter;

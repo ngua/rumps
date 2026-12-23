@@ -13,18 +13,30 @@ use tokio::fs;
 use tokio::sync::RwLock;
 
 use super::{
-    GlobalRegistry, IndirectPage, MetadataPage, StorageConfig, StorageMetadata,
-    Superblock,
+    GlobalRegistry, IndirectPage, MetadataPage, SafeReconfiguration,
+    StorageConfig, StorageMetadata, Superblock,
 };
 use crate::error::{Result, StorageError};
 use crate::node::{Node, NodeId};
 use crate::page::{self, DirtyPages, PageAllocator, PageId};
-use crate::wal::{SyncMode, WalReader, WalRecord, WalSequence, WalWriter};
+use crate::wal::{
+    CommittedOp, SyncMode, WalReader, WalRecord, WalSequence, WalWriter,
+};
 
 /// Indirect page data loaded from disk during superblock loading.
 struct LoadedIndirectPages {
     single: Option<IndirectPage>,
     double: Option<(IndirectPage, Vec<IndirectPage>)>,
+}
+
+/// A `Disk` opened from an existing directory, with the work its WAL
+/// leaves for the caller.
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct Opened {
+    pub(crate) disk: Disk,
+    /// Committed operations to replay into the tree, in log order
+    pub(crate) redo: Vec<CommittedOp>,
 }
 
 /// The on-disk side of a disk-backed database.
@@ -50,8 +62,9 @@ struct LoadedIndirectPages {
 /// Use [`open`] for existing databases or [`create`] for new ones:
 ///
 /// ```ignore
-/// // Open existing (config restored from metadata)
-/// let disk = Disk::open(Path::new("./data")).await?;
+/// // Open existing (config restored from metadata), with the committed
+/// // operations of its WAL still to be replayed into the tree
+/// let Opened { disk, redo } = Disk::open(Path::new("./data")).await?;
 ///
 /// // Create new (config persisted to metadata)
 /// let disk = Disk::create(Path::new("./data"), config, 3, None).await?;
@@ -197,16 +210,15 @@ impl Disk {
     ///
     /// # WAL Recovery
     ///
-    /// The WAL is read to its end, through `WalReader::recover`, only to
-    /// position the writer after the last valid record; the recovered
-    /// operations are discarded here. `Database::recover` reads the WAL
-    /// again and replays its committed transactions into the tree.
+    /// The WAL is read once, to its end: its committed operations are
+    /// returned as `Opened::redo` for the caller to replay into the tree,
+    /// its uncommitted transactions are dropped, and the writer continues
+    /// after its last valid record.
     ///
     /// Fails if the path is not a valid database directory, or if the WAL
     /// is corrupt.
-    pub(crate) async fn open(dir: &Path) -> Result<Self> {
-        Self::open_with_overrides(dir, super::SafeReconfiguration::default())
-            .await
+    pub(crate) async fn open(dir: &Path) -> Result<Opened> {
+        Self::open_with_overrides(dir, SafeReconfiguration::default()).await
     }
 
     /// Open an existing database with config overrides.
@@ -218,8 +230,8 @@ impl Disk {
     /// [`open`]: Self::open
     pub(crate) async fn open_with_overrides(
         dir: &Path,
-        overrides: super::SafeReconfiguration,
-    ) -> Result<Self> {
+        overrides: SafeReconfiguration,
+    ) -> Result<Opened> {
         // Validate path is a directory
         if dir.exists() && !dir.is_dir() {
             Err(StorageError::InvalidOperation(format!(
@@ -309,9 +321,10 @@ impl Disk {
             None => Vec::new(),
         };
 
-        // Read the WAL to its end, only to position the writer after its
-        // last valid record; `Database::recover` replays it into the tree
-        let (_, reader) = WalReader::open(&wal_dir).await?.recover().await?;
+        // Read the WAL to its end, which also positions the writer after
+        // its last valid record
+        let (recovery, reader) =
+            WalReader::open(&wal_dir).await?.recover().await?;
 
         // Convert reader to writer using (possibly overridden) WAL config
         let wal = reader.into_writer(cfg.wal_config.clone()).await?;
@@ -325,7 +338,7 @@ impl Disk {
         let sync_task_abort =
             Self::maybe_spawn_sync_task(&cfg, Arc::clone(&wal));
 
-        Ok(Self {
+        let disk = Self {
             data_file: Arc::new(file),
             wal,
             dirty: Arc::new(dirty),
@@ -339,6 +352,11 @@ impl Disk {
             data_dir: dir.to_path_buf(),
             sync_task_abort,
             lock_file,
+        };
+
+        Ok(Opened {
+            disk,
+            redo: recovery.committed_ops,
         })
     }
 
@@ -1760,7 +1778,7 @@ mod tests {
         assert_eq!(buf.get(..2), Some(&Disk::HEADER_MAGIC[..]));
         assert_eq!(buf.get(4).copied(), Some(Disk::FLAG_LZ4));
 
-        let disk = Disk::open(&path).await.expect("open");
+        let disk = Disk::open(&path).await.expect("open").disk;
         assert_eq!(*disk.read(id).await.unwrap(), node);
     }
 
@@ -1807,7 +1825,7 @@ mod tests {
             id
         };
 
-        let disk = Disk::open(&path).await.expect("open");
+        let disk = Disk::open(&path).await.expect("open").disk;
         assert_eq!(*disk.read(id).await.unwrap(), node);
     }
 
@@ -1896,7 +1914,10 @@ mod tests {
         drop(disk);
 
         // Reopen
-        let disk = Disk::open(&db_path).await.expect("open should succeed");
+        let disk = Disk::open(&db_path)
+            .await
+            .expect("open should succeed")
+            .disk;
 
         assert_eq!(disk.data_dir, db_path);
     }
@@ -1962,7 +1983,10 @@ mod tests {
 
         // Reopen
         {
-            let disk = Disk::open(&db_path).await.expect("open should succeed");
+            let disk = Disk::open(&db_path)
+                .await
+                .expect("open should succeed")
+                .disk;
 
             let sb = disk.superblock.read().await;
             assert_eq!(sb.version, Superblock::VERSION);
@@ -2010,7 +2034,7 @@ mod tests {
         }
 
         // Reopen and verify
-        let disk = Disk::open(&db_path).await.expect("open");
+        let disk = Disk::open(&db_path).await.expect("open").disk;
 
         let meta = disk.metadata.read().await;
         assert_eq!(meta.version, 1);
@@ -2201,7 +2225,7 @@ mod tests {
         println!("Reopening database...");
 
         // Reopen and verify
-        let disk = Disk::open(&db_path).await.expect("reopen");
+        let disk = Disk::open(&db_path).await.expect("reopen").disk;
 
         {
             let sb = disk.superblock.read().await;
@@ -2365,7 +2389,7 @@ mod tests {
 
         // Reopen and verify
         {
-            let disk = Disk::open(&db_path).await.expect("open");
+            let disk = Disk::open(&db_path).await.expect("open").disk;
 
             assert_eq!(
                 disk.registry_get("GLOBAL1").await,
@@ -2452,7 +2476,7 @@ mod tests {
 
         // Reopen and verify chain is loaded correctly
         {
-            let disk = Disk::open(&db_path).await.expect("open");
+            let disk = Disk::open(&db_path).await.expect("open").disk;
 
             // Check chain length
             {
@@ -2623,7 +2647,7 @@ mod tests {
 
         // Reopen and verify
         {
-            let disk = Disk::open(&db_path).await.expect("open");
+            let disk = Disk::open(&db_path).await.expect("open").disk;
 
             let entries = disk.registry_entries().await;
             assert_eq!(entries.len(), num_globals);

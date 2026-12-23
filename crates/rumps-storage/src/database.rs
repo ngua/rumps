@@ -124,14 +124,14 @@ use tokio::sync::RwLock;
 
 use crate::btree::{BTree, BTreeBuilder, BTreeStats};
 use crate::engine::{
-    Disk, MetadataPage, SafeReconfiguration, StorageConfig, StorageMetadata,
-    Superblock,
+    Disk, MetadataPage, Opened, SafeReconfiguration, StorageConfig,
+    StorageMetadata, Superblock,
 };
 use crate::error::StorageError;
 use crate::node::NodeId;
 use crate::page::{self, DirtyPageStats};
 use crate::transaction::{Transaction, TransactionBuilder, TransactionManager};
-use crate::wal::{SyncMode, WalOp, WalReader, WalRecord};
+use crate::wal::{CommittedOp, SyncMode, WalOp, WalRecord};
 
 /// Database providing namespace management over a B-tree.
 ///
@@ -1331,52 +1331,50 @@ impl Database {
         })
     }
 
-    /// Runs WAL recovery and replays committed operations.
+    /// Replays `redo`, the committed operations `Disk::open` read from the
+    /// WAL, into the tree, in log order.
     ///
     /// This is called during `open()` to bring the database to a consistent
     /// state after a crash or unclean shutdown.
-    async fn recover(&self, path: &Path) -> crate::error::Result<()> {
-        let wal_dir = path.join("wal");
-
-        // Run WAL recovery
-        let (recovery, _reader) =
-            WalReader::open(&wal_dir).await?.recover().await?;
-
-        // Apply committed operations
-        stream::iter(recovery.committed_ops.iter().map(Ok))
+    async fn recover(
+        &self,
+        redo: Vec<CommittedOp>,
+    ) -> crate::error::Result<()> {
+        stream::iter(redo.into_iter().map(Ok))
             .try_for_each(|committed_op| async move {
-                match &committed_op.op {
+                match committed_op.op {
                     WalOp::Set { name, key, value } => {
                         // Ensure root exists
-                        let root = self.ensure_root(name).await?;
+                        let root = self.ensure_root(&name).await?;
 
                         // Apply set operation
                         let new_root =
-                            self.btree.set_at(root, key, value.clone()).await?;
+                            self.btree.set_at(root, &key, value).await?;
 
                         // Update root if changed
                         if new_root != root {
-                            self.update_root(name, new_root).await?;
+                            self.update_root(&name, new_root).await?;
                         }
 
                         Ok(())
                     }
                     WalOp::Kill { name, key } => {
-                        let opt_root = self.get_root(name).await?;
+                        let opt_root = self.get_root(&name).await?;
                         match opt_root {
                             Some(root) => {
                                 // Apply kill operation
                                 let opt_new_root =
-                                    self.btree.kill_at(root, key).await?;
+                                    self.btree.kill_at(root, &key).await?;
 
                                 // Update or remove root
                                 match opt_new_root {
                                     Some(new_root) if new_root != root => {
-                                        self.update_root(name, new_root).await
+                                        self.update_root(&name, new_root).await
                                     }
-                                    None => {
-                                        self.remove_root(name).await.map(|_| ())
-                                    }
+                                    None => self
+                                        .remove_root(&name)
+                                        .await
+                                        .map(|_| ()),
                                     _ => Ok(()),
                                 }
                             }
@@ -1833,8 +1831,9 @@ impl DatabaseOverride {
     /// Reads stored config from metadata, applies overrides, then opens.
     /// Overrides are NOT persisted.
     pub async fn open(self) -> Result<Database> {
-        let storage =
-            Arc::new(Disk::open_with_overrides(&self.path, self.config).await?);
+        let Opened { disk, redo } =
+            Disk::open_with_overrides(&self.path, self.config).await?;
+        let storage = Arc::new(disk);
 
         let deg = storage.min_degree().await as usize;
         let mut builder = BTreeBuilder::default()
@@ -1854,8 +1853,7 @@ impl DatabaseOverride {
             closed: Arc::new(AtomicBool::new(false)),
         };
 
-        // Run WAL recovery and replay committed operations
-        db.recover(&self.path).await?;
+        db.recover(redo).await?;
 
         Ok(db)
     }
@@ -4151,7 +4149,7 @@ mod tests {
 
         use super::*;
         use crate::transaction::TransactionId;
-        use crate::wal::WalWriterConfig;
+        use crate::wal::{WalReader, WalWriterConfig};
 
         /// A kill of a `10^5` entry subtree is logged as exactly one `Kill`
         /// record, and reads none of the entries it removes.
