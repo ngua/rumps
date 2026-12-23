@@ -29,6 +29,20 @@ pub(crate) mod tests {
             );
             self.set_at(root, key, value, &ctx).await
         }
+
+        /// Kills `key` in the tree at `root`, in an apply of its own, and
+        /// returns the new root, or `None` when the tree became empty.
+        async fn kill(
+            &self,
+            root: NodeId,
+            key: &Key,
+        ) -> Result<Option<NodeId>> {
+            let ctx = TransactionContext::new(
+                TransactionId::IMPLICIT,
+                TransactionTimestamp::from(0),
+            );
+            self.kill_at(root, key, &ctx).await
+        }
     }
 
     /// Asserts the B-tree invariants of the tree at `root`; every node but
@@ -140,7 +154,6 @@ pub(crate) mod tests {
         let btree = BTreeBuilder::default().build().unwrap();
         let stats = btree.stats().await;
         assert_eq!(stats.node_count, 0);
-        assert_eq!(stats.key_count, 0);
         assert_eq!(stats.height, 0);
         assert_eq!(stats.splits, 0);
         assert_eq!(stats.merges, 0);
@@ -287,21 +300,24 @@ pub(crate) mod tests {
             is_leaf: true,
         };
 
-        btree.nodes.insert(node_id, Arc::new(node));
+        let mut ctx = ApplyCtx::default();
+        ctx.owned.insert(node_id, node);
 
-        let result = btree.split_node(node_id).await;
+        let result = btree.split_node(&mut ctx, node_id).await;
         assert!(result.is_ok());
         let (median_key, median_value, right_id) = result.unwrap();
 
         assert_eq!(median_key, key![30]);
         assert_eq!(*median_value, value!(30));
 
-        let left = btree.find_node(node_id).await.unwrap();
+        let left = ctx.owned.get(&node_id).unwrap();
         assert_eq!(left.keys.len(), 2);
         assert_eq!(left.keys[0], key![10]);
         assert_eq!(left.keys[1], key![20]);
 
-        let right = btree.find_node(right_id).await.unwrap();
+        // Both halves stay in the apply until it finishes
+        assert!(btree.nodes.get(right_id).is_none());
+        let right = ctx.owned.get(&right_id).unwrap();
         assert_eq!(right.keys.len(), 2);
         assert_eq!(right.keys[0], key![40]);
         assert_eq!(right.keys[1], key![50]);
@@ -336,21 +352,27 @@ pub(crate) mod tests {
             is_leaf: true,
         };
 
-        btree.nodes.insert(left_id, Arc::new(left_node));
+        // The left node is owned by the apply, and the right one published
+        let mut ctx = ApplyCtx::default();
+        ctx.owned.insert(left_id, left_node);
         btree.nodes.insert(right_id, Arc::new(right_node));
 
         btree
-            .merge_nodes(left_id, sep_key, sep_val, right_id)
+            .merge_nodes(&mut ctx, left_id, sep_key, sep_val, right_id)
             .await
             .unwrap();
 
-        let merged = btree.find_node(left_id).await.unwrap();
+        let merged = ctx.owned.get(&left_id).unwrap();
         assert_eq!(merged.keys.len(), 5);
         assert_eq!(merged.keys[0], key![10]);
         assert_eq!(merged.keys[2], key![30]);
         assert_eq!(merged.keys[4], key![50]);
 
-        assert!(btree.find_node(right_id).await.is_err());
+        // The published right node is retired, not freed, so a reader of
+        // the version that holds it can still read it
+        assert_eq!(ctx.retired, vec![Garbage::Node(right_id)]);
+        assert!(ctx.freed.is_empty());
+        assert_eq!(btree.find_node(right_id).await.unwrap().keys.len(), 2);
 
         #[cfg(feature = "debug")]
         {
@@ -799,7 +821,7 @@ pub(crate) mod tests {
 
             let root = btree.set(root, &key![1], value!(1)).await.unwrap();
 
-            let result = btree.kill_internal(root, &key![1]).await.unwrap();
+            let result = btree.kill(root, &key![1]).await.unwrap();
 
             // Tree might be empty now
             match result {
@@ -830,7 +852,7 @@ pub(crate) mod tests {
                 btree.set(root, &key![1, 2, 3], value!(123)).await.unwrap();
 
             // Kill [1] should remove [1], [1,2], and [1,2,3]
-            let result = btree.kill_internal(root, &key![1]).await.unwrap();
+            let result = btree.kill(root, &key![1]).await.unwrap();
 
             match result {
                 Some(r) => {
@@ -870,7 +892,7 @@ pub(crate) mod tests {
             let root = btree.set(root, &key![1], value!(1)).await.unwrap();
 
             // Kill nonexistent key should not affect existing data
-            let result = btree.kill_internal(root, &key![999]).await.unwrap();
+            let result = btree.kill(root, &key![999]).await.unwrap();
 
             assert!(result.is_some());
             let r = result.unwrap();
@@ -943,7 +965,7 @@ pub(crate) mod tests {
             eprintln!("=== BEFORE KILL ===");
             dump_tree(&btree, r, 0).await;
 
-            let result = btree.kill_internal(r, &key![1]).await.unwrap();
+            let result = btree.kill(r, &key![1]).await.unwrap();
 
             match result {
                 Some(r2) => {
@@ -983,7 +1005,7 @@ pub(crate) mod tests {
             let r = btree.set(r, &key![0], value!("before")).await.unwrap();
             let r = btree.set(r, &key![2], value!("after")).await.unwrap();
 
-            let result = btree.kill_internal(r, &key![1]).await.unwrap();
+            let result = btree.kill(r, &key![1]).await.unwrap();
             let r = result.unwrap();
 
             assert_all_gone(&btree, r, (0..50).map(|i| key![1, i])).await;
@@ -1004,7 +1026,7 @@ pub(crate) mod tests {
             .await;
             let r = btree.set(r, &key![1], value!("root")).await.unwrap();
 
-            let result = btree.kill_internal(r, &key![1]).await.unwrap();
+            let result = btree.kill(r, &key![1]).await.unwrap();
             assert!(result.is_none(), "tree should be empty");
         }
 
@@ -1025,7 +1047,7 @@ pub(crate) mod tests {
             )
             .await;
 
-            let result = btree.kill_internal(r, &key![1]).await.unwrap();
+            let result = btree.kill(r, &key![1]).await.unwrap();
             let r = result.unwrap();
 
             assert_all_gone(&btree, r, (0..20i64).map(|i| key![1, i])).await;
@@ -1063,7 +1085,7 @@ pub(crate) mod tests {
             .await;
             let r = btree.set(r, &key![2], value!("other")).await.unwrap();
 
-            let result = btree.kill_internal(r, &key![1]).await.unwrap();
+            let result = btree.kill(r, &key![1]).await.unwrap();
             let r = result.unwrap();
 
             assert_all_gone(&btree, r, (1..=depth).map(mk)).await;
@@ -1088,7 +1110,7 @@ pub(crate) mod tests {
                     .map(|k| (k, value!(1))),
             )
             .await;
-            let r = bt.kill_internal(r, &key![0]).await.unwrap().unwrap();
+            let r = bt.kill(r, &key![0]).await.unwrap().unwrap();
 
             assert_valid(&bt, r, "killing `{0}` of `{0,0}..{1,5}`").await;
             assert_eq!(
@@ -1142,7 +1164,7 @@ pub(crate) mod tests {
                         all.iter().map(|k| (k.clone(), value!(1))),
                     )
                     .await;
-                    let r = bt.kill_internal(r, &key![g]).await.unwrap();
+                    let r = bt.kill(r, &key![g]).await.unwrap();
                     let r = r.unwrap();
 
                     let at = format!("`{t}`, `{n}`, `{m}`, killing `{g}`");

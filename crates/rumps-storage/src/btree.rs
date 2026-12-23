@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::future;
 use std::ops::{Bound, ControlFlow, Deref};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{future, mem};
 
 use dashmap::DashMap;
 use futures::stream::FuturesUnordered;
@@ -132,11 +132,11 @@ struct ApplyCtx {
     retired: Vec<Garbage>,
     /// Owned nodes this apply discarded, which no reader has seen.
     ///
-    /// Nothing fills this yet; task `4.5` of the `mvcc-parallel-transactions`
-    /// change, which frees these nodes, has to free each one where it is
-    /// discarded rather than draining this vector at the end: the allocator
-    /// can hand a freed page back to a later `own_root` of the same apply,
-    /// so a `NodeId` recorded here can also name a live entry of `owned`.
+    /// Nothing frees these yet; task `4.6` of the `mvcc-parallel-transactions`
+    /// change, which frees them, has to free each one where it is discarded
+    /// rather than draining this vector at the end: the allocator can hand a
+    /// freed page back to a later `own_root` of the same apply, so a
+    /// `NodeId` recorded here can also name a live entry of `owned`.
     freed: Vec<NodeId>,
 }
 
@@ -202,7 +202,8 @@ impl ApplyCtx {
                 "Child index {idx} out of bounds in {parent}"
             ))
         };
-        let child = *self.modify(parent)?.children.get(idx).ok_or_else(oob)?;
+        let child =
+            *self.read_owned(parent)?.children.get(idx).ok_or_else(oob)?;
 
         // The child is shadowed like a root, and its parent then points to
         // the copy in its place
@@ -220,6 +221,19 @@ impl ApplyCtx {
         }
     }
 
+    /// Reads the owned node `id`, failing like `modify` when the apply does
+    /// not own it. A caller that is about to change `id`, or a node whose
+    /// ownership follows from its own, reads it with this rather than
+    /// `read`, so that a missed conversion fails here instead of quietly
+    /// reading the published node in its place.
+    fn read_owned(&self, id: NodeId) -> Result<&Node> {
+        self.owned.get(&id).ok_or_else(|| {
+            StorageError::InvalidOperation(format!(
+                "{id} is not owned by the apply"
+            ))
+        })
+    }
+
     /// Returns the owned node `id` for mutation; fails when the apply does
     /// not own it, since a node it does not own may be published.
     fn modify(&mut self, id: NodeId) -> Result<&mut Node> {
@@ -228,6 +242,53 @@ impl ApplyCtx {
                 "{id} is not owned by the apply"
             ))
         })
+    }
+
+    /// Discards the node `id`, which the caller has unlinked from the tree
+    /// or is about to: an owned node leaves the apply and is recorded in
+    /// `freed`, and is returned, while a node the apply does not own is
+    /// retired as `Garbage::Node`.
+    fn discard(&mut self, id: NodeId) -> Option<Node> {
+        match self.owned.remove(&id) {
+            Some(n) => {
+                self.freed.push(id);
+                Some(n)
+            }
+            None => {
+                self.retired.push(Garbage::Node(id));
+                None
+            }
+        }
+    }
+
+    /// Discards the node `id` like `discard`, and returns its contents,
+    /// copied from the node cache when the apply does not own it; the copy
+    /// is unconditional for the reason `own_root` gives.
+    async fn remove(&mut self, tree: &BTree, id: NodeId) -> Result<Node> {
+        match self.discard(id) {
+            Some(n) => Ok(n),
+            None => tree.load_node(id).await.map(|n| (*n).clone()),
+        }
+    }
+
+    /// Discards the subtree rooted at `id`, which the caller has unlinked
+    /// from the tree or is about to, walking only its owned part: each
+    /// owned node leaves the apply and is recorded in `freed`, and each
+    /// node the apply does not own is retired as `Garbage::Subtree` without
+    /// being read. Owned nodes form a connected top part of the tree, so
+    /// nothing below a node the apply does not own is owned.
+    fn retire_subtree(&mut self, id: NodeId) {
+        let mut stack = vec![id];
+
+        while let Some(id) = stack.pop() {
+            match self.owned.remove(&id) {
+                Some(n) => {
+                    self.freed.push(id);
+                    stack.extend(n.children);
+                }
+                None => self.retired.push(Garbage::Subtree(id)),
+            }
+        }
     }
 
     /// Ends the apply: every owned node enters the node cache as a dirty
@@ -252,8 +313,6 @@ pub struct BTreeStats {
     pub height: usize,
     /// Total number of nodes.
     pub node_count: usize,
-    /// Total number of keys across all nodes.
-    pub key_count: usize,
     /// Average fill factor (keys per node / max keys per node).
     pub avg_fill_factor: f64,
     /// Memory usage in bytes (estimated).
@@ -570,13 +629,16 @@ impl BTree {
             .map(|o| o.map(Arc::unwrap_or_clone))
     }
 
-    /// Deletes a key and all its descendants from the tree rooted at `root`.
+    /// Deletes a key and all its descendants from the tree rooted at `root`,
+    /// in an apply of its own.
     ///
-    /// Returns the (possibly new) root `NodeId`, or `None` if the tree
-    /// became empty after the deletion.
+    /// Returns the new root `NodeId`, or `None` if the tree became empty
+    /// after the deletion. The kill copies every node it changes instead of
+    /// modifying it, so the root always changes, and the tree at `root`
+    /// keeps its old contents.
     ///
-    /// Modifies committed state directly. Transaction context is for metadata
-    /// only (write buffering happens at Transaction layer).
+    /// Transaction context is for metadata only (write buffering happens at
+    /// Transaction layer).
     ///
     /// # Examples
     ///
@@ -592,10 +654,15 @@ impl BTree {
         key: &Key,
         _: &crate::TransactionContext,
     ) -> Result<Option<NodeId>> {
-        // NOTE: BTree modifies committed state directly. Buffering happens at
-        // Transaction layer (`Transaction.kill()` buffers, commit applies via `db.kill()`).
-        // Context accepted for metadata only (stores `txn_id` for future MVCC).
-        self.kill_internal(root, key).await
+        // NOTE: Buffering happens at Transaction layer (`Transaction.kill()`
+        // buffers, commit applies via `db.kill()`). Context accepted for
+        // metadata only (stores `txn_id` for future MVCC).
+        let mut ctx = ApplyCtx::default();
+        let r = self.kill_internal(&mut ctx, root, key).await?;
+
+        // The retired garbage is dropped, which leaves its nodes allocated:
+        // readers still read from the live root, so one may be walking them
+        ctx.finish(self).await.map(|_| r)
     }
 
     /// Checks the data status of a node (MUMPS `$DATA`).
@@ -818,29 +885,18 @@ impl BTree {
                         .collect();
                     let loaded: Vec<_> = loads.collect().await;
 
-                    // The nodes freed, the keys they held and the next
-                    // level; `keys` only feeds the statistics, which are
-                    // compiled out without the `debug` feature
-                    #[cfg_attr(
-                        not(feature = "debug"),
-                        allow(
-                            unused_variables,
-                            reason = "`keys` is only read by `update_stats!`"
-                        )
-                    )]
-                    let (freed, keys, next) = loaded.into_iter().try_fold(
-                        (0usize, 0usize, Vec::new()),
-                        |(f, k, mut next), (id, res)| match res {
-                            Err(StorageError::NodeNotFound(_)) => {
-                                Ok((f, k, next))
-                            }
+                    // The nodes freed and the next level
+                    let (freed, next) = loaded.into_iter().try_fold(
+                        (0usize, Vec::new()),
+                        |(f, mut next), (id, res)| match res {
+                            Err(StorageError::NodeNotFound(_)) => Ok((f, next)),
                             Err(e) => Err(e),
                             Ok(node) => {
                                 self.nodes.remove(id);
                                 if !node.is_leaf {
                                     next.extend(node.children.iter().copied());
                                 }
-                                Ok((f + 1, k + node.keys.len(), next))
+                                Ok((f + 1, next))
                             }
                         },
                     )?;
@@ -848,7 +904,6 @@ impl BTree {
                     update_stats!(self, |stats| {
                         stats.node_count =
                             stats.node_count.saturating_sub(freed);
-                        stats.key_count = stats.key_count.saturating_sub(keys);
                     });
 
                     let deallocs: FuturesUnordered<_> = batch
@@ -935,7 +990,6 @@ impl BTree {
     /// let btree = BTree::new(3)?;
     /// let stats = btree.stats().await;
     /// assert_eq!(stats.node_count, 0);
-    /// assert_eq!(stats.key_count, 0);
     /// # Ok::<(), rumps_storage::StorageError>(())
     /// # });
     /// ```
@@ -1359,10 +1413,14 @@ impl BTree {
 
     /// Internal KILL operation that deletes a key and all its descendants.
     ///
-    /// Returns the (possibly new) root `NodeId`, or `None` if the tree
-    /// became empty after the deletion.
+    /// Returns the new root `NodeId`, or `None` if the tree became empty
+    /// after the deletion.
     ///
     /// Implements MUMPS `KILL` semantics via single-pass subtree drop.
+    ///
+    /// The root and every node the kill changes are owned by `ctx`,
+    /// shadowing the ones it does not own yet, so the tree at `root` is
+    /// never modified.
     ///
     /// # Algorithm
     ///
@@ -1371,18 +1429,20 @@ impl BTree {
     /// sorted key space:
     ///
     /// 1. At each internal node, identify matching keys `[start, end)`.
-    /// 2. Children `c[start+1..end]` lie entirely within the range; deallocate
-    ///    their whole subtrees via `delete_subtree` (no per-key work).
+    /// 2. Children `c[start+1..end]` lie entirely within the range; retire
+    ///    their whole subtrees with `ApplyCtx::retire_subtree`, which reads
+    ///    none of their nodes (no per-key work).
     /// 3. The two **boundary** children `c[start]` and `c[end]` may partially
-    ///    overlap the range; descend into them (iterative explicit stack).
+    ///    overlap the range; own them and descend into them (iterative
+    ///    explicit stack).
     /// 4. At leaves, batch-drain the matching slice in one operation.
     /// 5. On the way back up (`Fixup`), merge the two boundary children
     ///    (separators between them were removed) and rebalance.
     ///
     /// Complexity: O(height * t) individual key removals for the boundary
-    /// nodes at each level, plus O(M) to deallocate M interior B-tree nodes
-    /// wholesale. The bulk of the keys (those inside interior subtrees) are
-    /// never individually traversed.
+    /// nodes at each level, plus one retirement per interior child. The
+    /// bulk of the keys (those inside interior subtrees) are never
+    /// individually traversed, and the nodes holding them are never read.
     ///
     /// After removal, `shrink_root_chain` collapses any empty root chain.
     /// Nothing outside the removed range is looked up or written: keys that
@@ -1390,20 +1450,25 @@ impl BTree {
     /// what the kill removed.
     async fn kill_internal(
         &self,
+        ctx: &mut ApplyCtx,
         root: NodeId,
         key: &Key,
     ) -> Result<Option<NodeId>> {
-        let removed = self.remove_prefix_range(root, key).await?;
+        let r = ctx.own_root(self, root).await?;
 
-        if removed == 0 {
-            Ok(Some(root))
+        if self.remove_prefix_range(ctx, r, key).await? {
+            self.shrink_root_chain(ctx, r).await
         } else {
-            self.shrink_root_chain(root).await
+            Ok(Some(r))
         }
     }
 
-    /// Removes all keys matching `prefix` from the subtree rooted at `node_id`.
-    /// Returns the total number of keys removed.
+    /// Removes all keys matching `prefix` from the subtree rooted at the
+    /// owned node `node_id`. Returns whether it removed any key.
+    ///
+    /// Every node it changes is owned by `ctx`: each boundary child is owned
+    /// before the walk descends into it, and the merges and rebalancing own
+    /// each node they change.
     ///
     /// # Algorithm (iterative explicit-stack DFS)
     ///
@@ -1419,12 +1484,13 @@ impl BTree {
     ///     `[1,"a"]`; child may hold `[1]` itself). Must descend.
     ///   - **Interior** `c[start+1..end]`: sandwiched between two matching
     ///     separators, so *every* key in these subtrees matches the prefix.
-    ///     Deallocated wholesale via `delete_subtree`; no per-key work.
+    ///     Retired wholesale via `ApplyCtx::retire_subtree`; no per-key work.
     ///   - **Boundary right** `c[end]`: contains keys `> keys[end-1]`, some of
     ///     which may still match. Must descend. Only exists when `n_match > 0`.
     ///
-    ///   Pushes `[Fixup, Visit(right), Visit(left)]` so LIFO order processes
-    ///   left first, right second, fixup last.
+    ///   Owns both boundary children, then pushes
+    ///   `[Fixup, Visit(right), Visit(left)]` so LIFO order processes left
+    ///   first, right second, fixup last.
     ///
     /// **`Fixup { .. }`** (return phase):
     ///   Runs after both boundary children are clean. Removes the matching
@@ -1443,9 +1509,10 @@ impl BTree {
     /// to its parent, and the root's to `shrink_root_chain`.
     async fn remove_prefix_range(
         &self,
+        ctx: &mut ApplyCtx,
         node_id: NodeId,
         prefix: &Key,
-    ) -> Result<usize> {
+    ) -> Result<bool> {
         enum Op {
             Visit(NodeId),
             Fixup {
@@ -1459,68 +1526,56 @@ impl BTree {
         }
 
         let mut stack = vec![Op::Visit(node_id)];
-        let mut total = 0usize;
+        let mut removed = false;
 
         while let Some(op) = stack.pop() {
             match op {
                 Op::Visit(nid) => {
-                    let node = self.load_node(nid).await?;
-                    let start =
-                        node.keys.binary_search(prefix).unwrap_or_else(|p| p);
-                    let n_match = node
-                        .keys
-                        .iter()
-                        .skip(start)
-                        .take_while(|k| k.starts_with(prefix))
-                        .count();
+                    let (start, n_match, leaf, interior) = {
+                        let node = ctx.read(self, nid).await?;
+                        let start = node
+                            .keys
+                            .binary_search(prefix)
+                            .unwrap_or_else(|p| p);
+                        let n_match = node
+                            .keys
+                            .iter()
+                            .skip(start)
+                            .take_while(|k| k.starts_with(prefix))
+                            .count();
+                        let interior: Vec<NodeId> = node
+                            .children
+                            .iter()
+                            .take(start + n_match)
+                            .skip(start + 1)
+                            .copied()
+                            .collect();
+                        (start, n_match, node.is_leaf, interior)
+                    };
                     let end = start + n_match;
 
-                    if node.is_leaf {
+                    if leaf {
                         if n_match > 0 {
-                            self.nodes.modify(nid, |n| {
-                                n.keys.drain(start..end);
-                                n.values.drain(start..end);
-                            })?;
-                            update_stats!(self, |stats| {
-                                stats.key_count =
-                                    stats.key_count.saturating_sub(n_match);
-                            });
-                            total += n_match;
+                            let n = ctx.modify(nid)?;
+                            n.keys.drain(start..end);
+                            n.values.drain(start..end);
+                            removed = true;
                         }
                     } else {
-                        let left =
-                            *node.children.get(start).ok_or_else(|| {
-                                StorageError::InvalidOperation(
-                                    "Left boundary child missing".into(),
-                                )
-                            })?;
-                        let right = (n_match > 0)
-                            .then(|| {
-                                node.children.get(end).copied().ok_or_else(
-                                    || {
-                                        StorageError::InvalidOperation(
-                                            "Right boundary child missing"
-                                                .into(),
-                                        )
-                                    },
-                                )
-                            })
-                            .transpose()?;
-                        let interior: Vec<NodeId> = ((start + 1)..end)
-                            .filter_map(|i| node.children.get(i).copied())
-                            .collect();
-                        drop(node);
+                        let left = ctx.own_child(self, nid, start).await?;
+                        let right = if n_match > 0 {
+                            Some(ctx.own_child(self, nid, end).await?)
+                        } else {
+                            None
+                        };
 
                         // All keys in interior subtrees match the prefix
                         // (they sit between two matching separators in the
-                        // parent), so we can deallocate them wholesale.
-                        total += futures::stream::iter(
-                            interior.into_iter().map(Ok::<_, StorageError>),
-                        )
-                        .try_fold(0usize, |acc, c| async move {
-                            self.delete_subtree(c).await.map(|n| acc + n)
-                        })
-                        .await?;
+                        // parent), so they are retired whole without being
+                        // read; the `Fixup` unlinks them
+                        interior
+                            .into_iter()
+                            .for_each(|c| ctx.retire_subtree(c));
 
                         // LIFO: left visits first, then right, then fixup
                         stack.push(Op::Fixup {
@@ -1546,14 +1601,14 @@ impl BTree {
                     right,
                 } => {
                     if n_match > 0 {
-                        // Matching separators and their (now-deallocated)
+                        // Matching separators and their (now retired)
                         // interior children must be removed from this node.
                         // The two boundary children, stripped of matching
                         // keys by the visits above, are merged back together.
                         match right {
                             Some(rc) => {
                                 self.merge_boundary_pair(
-                                    id, start, end, left, rc,
+                                    ctx, id, start, end, left, rc,
                                 )
                                 .await?;
                             }
@@ -1561,21 +1616,16 @@ impl BTree {
                                 // `right` is `None` only when `n_match == 0`,
                                 // which this branch doesn't reach. Defensive
                                 // fallback: remove keys + interior children.
-                                self.nodes.modify(id, |n| {
-                                    n.keys.drain(start..end);
-                                    n.values.drain(start..end);
-                                    if end > start + 1 {
-                                        n.children.drain((start + 1)..end);
-                                    }
-                                })?;
+                                let n = ctx.modify(id)?;
+                                n.keys.drain(start..end);
+                                n.values.drain(start..end);
+                                if end > start + 1 {
+                                    n.children.drain((start + 1)..end);
+                                }
                             }
                         }
 
-                        update_stats!(self, |stats| {
-                            stats.key_count =
-                                stats.key_count.saturating_sub(n_match);
-                        });
-                        total += n_match;
+                        removed = true;
                     }
 
                     // The merged (or sole boundary) child at `start` heads a
@@ -1584,16 +1634,16 @@ impl BTree {
                     // keeps a key, so the invariant holds when our caller
                     // inspects us.
                     let min = self.min_degree - 1;
-                    let mut at = self
-                        .load_node(id)
+                    let mut at = ctx
+                        .read(self, id)
                         .await?
                         .children
                         .get(start)
                         .map(|&c| (id, c));
 
                     while let Some((p, c)) = at.take() {
-                        let pn = self.load_node(p).await?;
-                        let cn = self.load_node(c).await?;
+                        let pn = ctx.read(self, p).await?;
+                        let cn = ctx.read(self, c).await?;
                         // A keyless child has one child, which stays a child
                         // of `c` unless `c` merges into `sib`. Fixing that
                         // one may merge it, taking a key from its parent,
@@ -1614,26 +1664,24 @@ impl BTree {
                                         "Underfull child missing".into(),
                                     )
                                 })?;
-                            let sib = i
-                                .checked_sub(1)
-                                .and_then(|j| pn.children.get(j).copied());
                             let need = want - cn.keys.len();
-                            // Unshared, so the rebalance mutates in place
                             drop(pn);
                             drop(cn);
 
-                            let merged =
-                                self.fix_underfull_node(p, i, need).await?;
-                            at = next.map(|g| {
-                                (sib.filter(|_| merged).unwrap_or(c), g)
-                            });
+                            // The node that holds the entries of `c` now,
+                            // `c` itself or the sibling it merged into, also
+                            // holds its one child
+                            let s = self
+                                .fix_underfull_node(ctx, p, i, need)
+                                .await?;
+                            at = next.map(|g| (s, g));
                         }
                     }
                 }
             }
         }
 
-        Ok(total)
+        Ok(removed)
     }
 
     /// Merges two boundary children after prefix-range removal from their parent.
@@ -1643,6 +1691,8 @@ impl BTree {
     /// adjacent with no separator between them; that violates the B-tree
     /// invariant (N+1 children for N keys). This function restores it.
     ///
+    /// The parent and both boundary children must be owned by `ctx`.
+    ///
     /// **Leaf case**: direct concatenation (or median split on overflow).
     ///
     /// **Internal case**: delegates to `merge_inner_boundary`, which descends
@@ -1650,126 +1700,82 @@ impl BTree {
     /// to the leaf level, concatenates there, then absorbs each right node into
     /// its left counterpart on the way back up. At each internal level, right's
     /// first key provides the separator; passthroughs (0 keys, 1 child left
-    /// after prefix removal) contribute nothing and are simply deallocated.
+    /// after prefix removal) contribute nothing and are simply discarded.
     /// If any level overflows, it is split and the extra child propagated up.
     async fn merge_boundary_pair(
         &self,
+        ctx: &mut ApplyCtx,
         parent_id: NodeId,
         start: usize,
         end: usize,
         left_id: NodeId,
         right_id: NodeId,
     ) -> Result<()> {
-        let l = Arc::unwrap_or_clone(self.load_node(left_id).await?);
+        let max = 2 * self.min_degree - 1;
+        let (leaf, len) = {
+            let l = ctx.read(self, left_id).await?;
+            (l.is_leaf, l.keys.len())
+        };
 
-        if !l.is_leaf {
+        if !leaf {
             // Internal nodes cannot be concatenated directly: N keys on
             // each side give (N+1)+(N+1) children for only 2N keys,
             // violating the B-tree invariant.  Instead, descend to the
             // inner boundary (left's rightmost child, right's leftmost
             // child) until reaching leaves, merge there, then absorb
             // right into left at each level going back up.
-            drop(l);
-            let pending = self.merge_inner_boundary(left_id, right_id).await?;
+            let pending =
+                self.merge_inner_boundary(ctx, left_id, right_id).await?;
 
-            self.nodes.modify(parent_id, |p| {
-                p.keys.drain(start..end);
-                p.values.drain(start..end);
-                p.children.drain((start + 1)..=end);
-                if let Some((sk, sv, nr)) = pending {
-                    p.keys.insert(start, sk);
-                    p.values.insert(start, sv);
-                    p.children.insert(start + 1, nr);
-                }
-            })?;
+            let p = ctx.modify(parent_id)?;
+            p.keys.drain(start..end);
+            p.values.drain(start..end);
+            p.children.drain((start + 1)..=end);
+            if let Some((sk, sv, nr)) = pending {
+                p.keys.insert(start, sk);
+                p.values.insert(start, sv);
+                p.children.insert(start + 1, nr);
+            }
+
+            Ok(())
+        } else if len + ctx.read(self, right_id).await?.keys.len() <= max {
+            // Leaves: direct concatenation.
+            let r = ctx.remove(self, right_id).await?;
+            let l = ctx.modify(left_id)?;
+            l.keys.extend(r.keys);
+            l.values.extend(r.values);
+
+            update_stats!(self, |stats| {
+                stats.node_count = stats.node_count.saturating_sub(1);
+            });
+
+            let p = ctx.modify(parent_id)?;
+            p.keys.drain(start..end);
+            p.values.drain(start..end);
+            p.children.drain((start + 1)..=end);
 
             Ok(())
         } else {
-            // Leaves: direct concatenation (or split on overflow).
-            let r = Arc::unwrap_or_clone(self.load_node(right_id).await?);
-            let max = 2 * self.min_degree - 1;
-            let total = l.keys.len() + r.keys.len();
+            // Leaves that overflow: left takes the entries of both and
+            // splits at the median, and right takes the upper half.
+            let r = ctx.modify(right_id)?;
+            let (rk, rv) = (mem::take(&mut r.keys), mem::take(&mut r.values));
+            let l = ctx.modify(left_id)?;
+            l.keys.extend(rk);
+            l.values.extend(rv);
+            let (sep_key, sep_val, half) = l.split()?;
+            *ctx.modify(right_id)? = half;
 
-            if total <= max {
-                let Node {
-                    keys: rk,
-                    values: rv,
-                    ..
-                } = r;
-
-                self.nodes.modify(left_id, |n| {
-                    n.keys.extend(rk);
-                    n.values.extend(rv);
-                })?;
-                self.nodes.remove(right_id);
-                self.allocator.deallocate(right_id).await?;
-
-                update_stats!(self, |stats| {
-                    stats.node_count = stats.node_count.saturating_sub(1);
-                });
-
-                self.nodes.modify(parent_id, |p| {
-                    p.keys.drain(start..end);
-                    p.values.drain(start..end);
-                    p.children.drain((start + 1)..=end);
-                })?;
-
-                Ok(())
-            } else {
-                let mut keys: KeyVec = l.keys;
-                keys.extend(r.keys);
-                let mut vals: ValueVec = l.values;
-                vals.extend(r.values);
-
-                let mid = keys.len() / 2;
-
-                let rk: KeyVec = keys.drain((mid + 1)..).collect();
-                let rv: ValueVec = vals.drain((mid + 1)..).collect();
-
-                let sep_key = keys.pop().ok_or_else(|| {
-                    StorageError::InvalidOperation(
-                        "Empty keys during boundary split".into(),
-                    )
-                })?;
-                let sep_val = vals.pop().ok_or_else(|| {
-                    StorageError::InvalidOperation(
-                        "Empty vals during boundary split".into(),
-                    )
-                })?;
-
-                self.save_node(
-                    left_id,
-                    Node {
-                        keys,
-                        children: ChildVec::new(),
-                        values: vals,
-                        is_leaf: true,
-                    },
-                )
-                .await?;
-                self.save_node(
-                    right_id,
-                    Node {
-                        keys: rk,
-                        children: ChildVec::new(),
-                        values: rv,
-                        is_leaf: true,
-                    },
-                )
-                .await?;
-
-                self.nodes.modify(parent_id, |p| {
-                    p.keys.drain(start..end);
-                    p.values.drain(start..end);
-                    if end > start + 1 {
-                        p.children.drain((start + 1)..end);
-                    }
-                    p.keys.insert(start, sep_key);
-                    p.values.insert(start, sep_val);
-                })?;
-
-                Ok(())
+            let p = ctx.modify(parent_id)?;
+            p.keys.drain(start..end);
+            p.values.drain(start..end);
+            if end > start + 1 {
+                p.children.drain((start + 1)..end);
             }
+            p.keys.insert(start, sep_key);
+            p.values.insert(start, sep_val);
+
+            Ok(())
         }
     }
 
@@ -1780,12 +1786,17 @@ impl BTree {
     ///
     /// At each internal level the right node's first key serves as the
     /// separator between the two children sets; passthroughs (0 keys,
-    /// 1 child) contribute nothing and are simply deallocated.
+    /// 1 child) contribute nothing and are simply discarded.
+    ///
+    /// Both nodes must be owned by `ctx`. Each left node below them is
+    /// owned on the way down, since it absorbs its right counterpart; each
+    /// right node below them is only read, and is discarded once absorbed.
     ///
     /// Returns `Some(sep, val, new_right)` if the top-level result
     /// overflowed and was split; `None` if everything fit into `left`.
     async fn merge_inner_boundary(
         &self,
+        ctx: &mut ApplyCtx,
         left_id: NodeId,
         right_id: NodeId,
     ) -> Result<Option<(Key, Arc<Value>, NodeId)>> {
@@ -1798,13 +1809,15 @@ impl BTree {
         let mut leaf_pair = None;
 
         while let (Some(lid), Some(rid)) = (cur_l.take(), cur_r.take()) {
-            let ln = self.load_node(lid).await?;
-            if ln.is_leaf {
+            let (leaf, last) = {
+                let ln = ctx.read(self, lid).await?;
+                (ln.is_leaf, ln.children.len().saturating_sub(1))
+            };
+            if leaf {
                 leaf_pair = Some((lid, rid));
             } else {
-                let rn = self.load_node(rid).await?;
-                cur_l = ln.children.last().copied();
-                cur_r = rn.children.first().copied();
+                cur_r = ctx.read(self, rid).await?.children.first().copied();
+                cur_l = Some(ctx.own_child(self, lid, last).await?);
                 spine.push((lid, rid));
             }
         }
@@ -1816,28 +1829,20 @@ impl BTree {
         })?;
 
         // Leaf level: left absorbs right.
-        {
-            let r = Arc::unwrap_or_clone(self.load_node(rl).await?);
-            self.nodes.modify(ll, |n| {
-                n.keys.extend(r.keys);
-                n.values.extend(r.values);
-            })?;
-        }
-        self.nodes.remove(rl);
-        self.allocator.deallocate(rl).await?;
+        let r = ctx.remove(self, rl).await?;
+        let l = ctx.modify(ll)?;
+        l.keys.extend(r.keys);
+        l.values.extend(r.values);
+        let over = l.keys.len() > max;
         update_stats!(self, |stats| {
             stats.node_count = stats.node_count.saturating_sub(1);
         });
 
         // Split the merged leaf if it overflowed.
-        let mut pending: Option<(Key, Arc<Value>, NodeId)> = {
-            let n = self.load_node(ll).await?;
-            if n.keys.len() > max {
-                drop(n);
-                Some(self.split_node(ll).await?)
-            } else {
-                None
-            }
+        let mut pending: Option<(Key, Arc<Value>, NodeId)> = if over {
+            Some(self.split_node(ctx, ll).await?)
+        } else {
+            None
         };
 
         // Walk back up the spine, absorbing right into left at each
@@ -1845,7 +1850,7 @@ impl BTree {
         // so its first key becomes the separator between the two
         // children sets; the remaining keys and children are appended.
         while let Some((lid, rid)) = spine.pop() {
-            let r = Arc::unwrap_or_clone(self.load_node(rid).await?);
+            let r = ctx.remove(self, rid).await?;
 
             let absorb = if r.keys.is_empty() {
                 None
@@ -1864,32 +1869,27 @@ impl BTree {
                 Some((sk, sv, keys, values, children))
             };
 
-            let p = pending.take();
-            self.nodes.modify(lid, |l| {
-                if let Some((pk, pv, pc)) = p {
-                    l.keys.push(pk);
-                    l.values.push(pv);
-                    l.children.push(pc);
-                }
-                if let Some((sk, sv, rk, rv, rc)) = absorb {
-                    l.keys.push(sk);
-                    l.values.push(sv);
-                    l.keys.extend(rk);
-                    l.values.extend(rv);
-                    l.children.extend(rc);
-                }
-            })?;
+            let l = ctx.modify(lid)?;
+            if let Some((pk, pv, pc)) = pending.take() {
+                l.keys.push(pk);
+                l.values.push(pv);
+                l.children.push(pc);
+            }
+            if let Some((sk, sv, rk, rv, rc)) = absorb {
+                l.keys.push(sk);
+                l.values.push(sv);
+                l.keys.extend(rk);
+                l.values.extend(rv);
+                l.children.extend(rc);
+            }
+            let over = l.keys.len() > max;
 
-            self.nodes.remove(rid);
-            self.allocator.deallocate(rid).await?;
             update_stats!(self, |stats| {
                 stats.node_count = stats.node_count.saturating_sub(1);
             });
 
-            let n = self.load_node(lid).await?;
-            pending = if n.keys.len() > max {
-                drop(n);
-                Some(self.split_node(lid).await?)
+            pending = if over {
+                Some(self.split_node(ctx, lid).await?)
             } else {
                 None
             };
@@ -1899,25 +1899,31 @@ impl BTree {
     }
 
     /// Repeatedly promotes single-child empty root until the root has keys
-    /// or the tree is empty.
+    /// or the tree is empty. Each collapsed root is discarded through `ctx`.
     ///
     /// This loops, rather than promoting one level, because
     /// `remove_prefix_range` can leave multiple levels of empty
     /// passthrough roots when a large prefix range spans the full width of
     /// several tree levels.
-    async fn shrink_root_chain(&self, root: NodeId) -> Result<Option<NodeId>> {
+    async fn shrink_root_chain(
+        &self,
+        ctx: &mut ApplyCtx,
+        root: NodeId,
+    ) -> Result<Option<NodeId>> {
         let mut flow = ControlFlow::Continue(root);
 
         while let ControlFlow::Continue(cur) = flow {
-            let node = self.load_node(cur).await?;
-            flow = match (
-                node.keys.is_empty(),
-                node.is_leaf,
-                node.children.first().copied(),
-            ) {
+            let (empty, leaf, child) = {
+                let node = ctx.read(self, cur).await?;
+                (
+                    node.keys.is_empty(),
+                    node.is_leaf,
+                    node.children.first().copied(),
+                )
+            };
+            flow = match (empty, leaf, child) {
                 (true, true, _) => {
-                    self.nodes.remove(cur);
-                    self.allocator.deallocate(cur).await?;
+                    ctx.discard(cur);
                     update_stats!(self, |stats| {
                         stats.height = 0;
                         stats.node_count = stats.node_count.saturating_sub(1);
@@ -1925,8 +1931,7 @@ impl BTree {
                     ControlFlow::Break(None)
                 }
                 (true, false, Some(child)) => {
-                    self.nodes.remove(cur);
-                    self.allocator.deallocate(cur).await?;
+                    ctx.discard(cur);
                     update_stats!(self, |stats| {
                         stats.height = stats.height.saturating_sub(1);
                         stats.node_count = stats.node_count.saturating_sub(1);
@@ -1989,9 +1994,10 @@ impl BTree {
         after: Option<&Key>,
     ) -> Result<Option<Key>> {
         match after {
-            None => self.find_leftmost_key(root).await,
-            Some(key) => self.find_successor_key(root, key).await,
+            None => self.find_leftmost_entry(root).await,
+            Some(key) => self.find_successor_entry(root, key).await,
         }
+        .map(|o| o.map(|(k, _)| k))
     }
 
     /// Internal ORDER operation returning the next subscript at a level.
@@ -2027,23 +2033,6 @@ impl BTree {
             .and_then(|(k, _)| k.get(prefix.len()).cloned()))
     }
 
-    /// Returns `true` when `key` has gone past the far bound of the
-    /// scan (the end bound for forward, the start bound for reverse).
-    fn past_far_bound(scan: &Scan, key: &Key) -> bool {
-        match scan.dir() {
-            Dir::Forward => match scan.bounds().end() {
-                Bound::Unbounded => false,
-                Bound::Included(hi) => key > hi,
-                Bound::Excluded(hi) => key >= hi,
-            },
-            Dir::Reverse => match scan.bounds().start() {
-                Bound::Unbounded => false,
-                Bound::Included(lo) => key < lo,
-                Bound::Excluded(lo) => key <= lo,
-            },
-        }
-    }
-
     /// Advances the cursor, skipping entries outside `scan` bounds,
     /// and returns the next in-bounds entry. `None` signals exhaustion
     /// or early termination.
@@ -2063,8 +2052,25 @@ impl BTree {
                 Err(e) => found = Some(Err(e)),
                 Ok(None) => {}
                 Ok(Some((key, data))) => {
-                    if Self::past_far_bound(scan, &key) {
-                        // past far bound; early termination
+                    // The far bound is the end bound going forward and the
+                    // start bound going in reverse. Past it the scan is
+                    // over, while a key outside the near bound is only
+                    // skipped and the scan goes on
+                    let past = match scan.dir() {
+                        Dir::Forward => match scan.bounds().end() {
+                            Bound::Unbounded => false,
+                            Bound::Included(hi) => key > *hi,
+                            Bound::Excluded(hi) => key >= *hi,
+                        },
+                        Dir::Reverse => match scan.bounds().start() {
+                            Bound::Unbounded => false,
+                            Bound::Included(lo) => key < *lo,
+                            Bound::Excluded(lo) => key <= *lo,
+                        },
+                    };
+
+                    if past {
+                        // early termination
                     } else if !scan.bounds().contains(&key) {
                         again = Some(());
                     } else {
@@ -2145,31 +2151,8 @@ impl BTree {
         })
     }
 
-    /// Finds the leftmost (smallest) key in the subtree rooted at `node_id`.
-    ///
-    /// This traverses down the left spine of the tree to find the minimum key.
-    async fn find_leftmost_key(&self, node_id: NodeId) -> Result<Option<Key>> {
-        self.find_leftmost_entry(node_id)
-            .await
-            .map(|o| o.map(|(k, _)| k))
-    }
-
-    /// Finds the smallest key strictly greater than `target` in the subtree.
-    ///
-    /// This is the core of the `$QUERY` implementation. It navigates the B-tree
-    /// to find the successor key, handling transitions between leaf nodes.
-    async fn find_successor_key(
-        &self,
-        node_id: NodeId,
-        target: &Key,
-    ) -> Result<Option<Key>> {
-        self.find_successor_entry(node_id, target)
-            .await
-            .map(|o| o.map(|(k, _)| k))
-    }
-
     /// Finds the leftmost (smallest) entry in the subtree, returning its key
-    /// and value.
+    /// and value, by descending the left spine of the tree.
     async fn find_leftmost_entry(
         &self,
         node_id: NodeId,
@@ -2317,23 +2300,21 @@ impl BTree {
         self.load_node(id).await
     }
 
-    /// Splits the node `id` in place with `Node::split`; `id` keeps the left
-    /// half and the right half goes to a new node. Returns
-    /// `(median_key, median_value, right_node_id)`.
+    /// Splits the owned node `id` in place with `Node::split`; `id` keeps the
+    /// left half and the right half goes to a new owned node. Returns
+    /// `(median_key, median_value, right_node_id)`, for the caller to put
+    /// into the parent.
     ///
-    /// Only the kill path calls this, mutating published nodes, until task
-    /// `4.4` of the `mvcc-parallel-transactions` change converts it to
-    /// `ApplyCtx`; the insert path splits with `split_child`.
+    /// The kill path splits with this, since the node it splits is not
+    /// always a child of a node with room for the median; the insert path
+    /// splits with `split_child`.
     async fn split_node(
         &self,
+        ctx: &mut ApplyCtx,
         id: NodeId,
     ) -> Result<(Key, Arc<Value>, NodeId)> {
-        let mut node = Arc::unwrap_or_clone(self.load_node(id).await?);
-        let (k, v, right) = node.split()?;
-        let rid = self.allocator.allocate().await?;
-
-        self.save_node(id, node).await?;
-        self.save_node(rid, right).await?;
+        let (k, v, right) = ctx.modify(id)?.split()?;
+        let rid = ctx.create(self, right).await?;
 
         update_stats!(self, |stats| {
             stats.splits += 1;
@@ -2360,7 +2341,7 @@ impl BTree {
         child: NodeId,
     ) -> Result<()> {
         let max = 2 * self.min_degree - 1;
-        let p = ctx.modify(parent)?;
+        let p = ctx.read_owned(parent)?;
 
         if p.children.get(idx) != Some(&child) {
             Err(StorageError::InvalidOperation(format!(
@@ -2400,8 +2381,9 @@ impl BTree {
     /// - The separator key (and its value) from the parent
     /// - All keys from the right node
     ///
-    /// After merging, the right node is deallocated and the left node contains
-    /// all combined keys and values.
+    /// After merging, the right node is discarded through `ctx` and the left
+    /// node contains all combined keys and values. The left node must be
+    /// owned by `ctx`; the right one need not be, since it is only read.
     ///
     /// # Design Note: B-tree vs B+-tree Semantics
     ///
@@ -2428,69 +2410,39 @@ impl BTree {
     /// Merged: [10, 20, 30, 40, 50]
     /// ```
     ///
-    /// Merges into the left node; the right node is deallocated. The caller
+    /// Merges into the left node; the right node is discarded. The caller
     /// must remove the separator from the parent and update its child pointer.
     async fn merge_nodes(
         &self,
+        ctx: &mut ApplyCtx,
         left_id: NodeId,
         sep_key: Key,
         sep_val: Arc<Value>,
         right_id: NodeId,
     ) -> Result<()> {
-        // Find both nodes
-        let left_arc = self.load_node(left_id).await?;
-        let right_arc = self.load_node(right_id).await?;
+        // Verify they're compatible (both leaf or both internal) before the
+        // right one is discarded
+        let right_leaf = ctx.read(self, right_id).await?.is_leaf;
 
-        // Verify they're compatible (both leaf or both internal)
-        if left_arc.is_leaf != right_arc.is_leaf {
+        if ctx.read_owned(left_id)?.is_leaf != right_leaf {
             Err(StorageError::InvalidOperation(
                 "Cannot merge leaf and internal nodes".to_string(),
             ))
         } else {
-            // Take ownership of components
-            let left = Arc::unwrap_or_clone(left_arc);
-            let right = Arc::unwrap_or_clone(right_arc);
-
-            let Node {
-                keys: mut left_keys,
-                children: mut left_children,
-                values: mut left_vals,
-                is_leaf,
-            } = left;
-
-            let Node {
-                keys: right_keys,
-                children: right_children,
-                values: right_vals,
-                is_leaf: _,
-            } = right;
+            let right = ctx.remove(self, right_id).await?;
+            let left = ctx.modify(left_id)?;
 
             // Combine: left + separator + right
-            left_keys.push(sep_key);
-            left_keys.extend(right_keys);
+            left.keys.push(sep_key);
+            left.keys.extend(right.keys);
 
-            left_vals.push(Arc::clone(&sep_val));
-            left_vals.extend(right_vals);
+            left.values.push(sep_val);
+            left.values.extend(right.values);
 
             // For internal nodes, merge children
-            if !is_leaf {
-                left_children.extend(right_children);
+            if !left.is_leaf {
+                left.children.extend(right.children);
             }
-
-            // Create merged node
-            let merged = Node {
-                keys: left_keys,
-                children: left_children,
-                values: left_vals,
-                is_leaf,
-            };
-
-            // Write merged node
-            self.save_node(left_id, merged).await?;
-
-            // Remove right node from cache and deallocate
-            self.nodes.remove(right_id);
-            self.allocator.deallocate(right_id).await?;
 
             // Update statistics
             update_stats!(self, |stats| {
@@ -2600,262 +2552,19 @@ impl BTree {
             r
         };
 
-        self.insert_non_full(ctx, new_root, key, value).await?;
-
-        Ok(new_root)
-    }
-
-    /// Gives the child at `child_idx` of `parent_id` the `need` keys it
-    /// lacks: it borrows them all from one sibling that can spare them, the
-    /// left one first, or else merges with a sibling, the left one first. A
-    /// kill can leave a child any number of keys short, so one borrow at a
-    /// time is not enough.
-    ///
-    /// A merge only happens when the sibling holds fewer than `min + need`
-    /// keys, and the caller never asks for more than `min + 1` keys in all,
-    /// so the merged node holds at most `2 * min_degree - 1` keys and never
-    /// has to split.
-    ///
-    /// Returns `true` if a merge was performed (parent lost a key).
-    async fn fix_underfull_node(
-        &self,
-        parent_id: NodeId,
-        child_idx: usize,
-        need: usize,
-    ) -> Result<bool> {
-        let parent = self.load_node(parent_id).await?;
-        let min = self.min_degree - 1;
-        let err = |i| {
-            StorageError::InvalidOperation(format!("Index {} out of bounds", i))
-        };
-
-        let child_id = *parent
-            .children
-            .get(child_idx)
-            .ok_or_else(|| err(child_idx))?;
-        let left = child_idx
-            .checked_sub(1)
-            .and_then(|i| parent.children.get(i).copied());
-        let right = parent.children.get(child_idx + 1).copied();
-
-        // Every sibling can spare nothing, so the lookups below would find
-        // one and then ask it for no key at all
-        if need == 0 {
-            Ok(false)
-        } else {
-            let spares = async |s: NodeId| -> Result<bool> {
-                self.load_node(s).await.map(|n| n.keys.len() >= min + need)
-            };
-            let src = match (left, right) {
-                (Some(l), _) if spares(l).await? => Some((l, BorrowDir::Left)),
-                (_, Some(r)) if spares(r).await? => Some((r, BorrowDir::Right)),
-                _ => None,
-            };
-
-            match src {
-                Some((sib, dir)) => {
-                    drop(parent);
-                    self.borrow_from_sibling(
-                        parent_id, child_idx, sib, dir, need,
-                    )
-                    .await?;
-                    Ok(false)
-                }
-                None => {
-                    let (left_id, right_id, sep_idx) = match left {
-                        Some(l) => (l, child_id, child_idx - 1),
-                        None => (
-                            child_id,
-                            right.ok_or_else(|| err(child_idx + 1))?,
-                            child_idx,
-                        ),
-                    };
-                    let sep_key = parent
-                        .keys
-                        .get(sep_idx)
-                        .ok_or_else(|| err(sep_idx))?
-                        .clone();
-                    let sep_val = Arc::clone(
-                        parent
-                            .values
-                            .get(sep_idx)
-                            .ok_or_else(|| err(sep_idx))?,
-                    );
-                    drop(parent);
-
-                    self.merge_nodes(left_id, sep_key, sep_val, right_id)
-                        .await?;
-                    self.remove_separator_from_parent(parent_id, sep_idx)
-                        .await?;
-
-                    Ok(true)
-                }
-            }
-        }
-    }
-
-    /// Moves `n` keys from a sibling into the child at `child_idx` through
-    /// their separator: the separator and the `n - 1` keys nearest the child
-    /// go into it, along with the sibling's `n` children nearest it, and the
-    /// next key of the sibling becomes the separator.
-    async fn borrow_from_sibling(
-        &self,
-        parent_id: NodeId,
-        child_idx: usize,
-        sib_id: NodeId,
-        dir: BorrowDir,
-        n: usize,
-    ) -> Result<()> {
-        let err = |i| {
-            StorageError::InvalidOperation(format!("Index {} out of bounds", i))
-        };
-
-        // Load parent to get child_id and separator
-        let parent = self.load_node(parent_id).await?;
-        let child_id = *parent
-            .children
-            .get(child_idx)
-            .ok_or_else(|| err(child_idx))?;
-        let sep_idx = match dir {
-            BorrowDir::Left => child_idx - 1,
-            BorrowDir::Right => child_idx,
-        };
-        let sep_key = parent
-            .keys
-            .get(sep_idx)
-            .ok_or_else(|| err(sep_idx))?
-            .clone();
-        let sep_val =
-            Arc::clone(parent.values.get(sep_idx).ok_or_else(|| err(sep_idx))?);
-
-        // Take the `n` keys nearest the child from the sibling, the farthest
-        // of which becomes the separator, and its `n` nearest children
-        let (new_sep_key, new_sep_val, keys, vals, kids) =
-            self.nodes.try_modify(sib_id, |sib| {
-                let short = || {
-                    StorageError::InvalidOperation(format!(
-                        "Sibling cannot lend {} keys",
-                        n
-                    ))
-                };
-                let len = sib.keys.len();
-                let at =
-                    len.checked_sub(n).filter(|_| n > 0).ok_or_else(short)?;
-                let leaf = sib.is_leaf;
-                match dir {
-                    BorrowDir::Left => {
-                        let keys: KeyVec = sib.keys.drain(at + 1..).collect();
-                        let vals: ValueVec =
-                            sib.values.drain(at + 1..).collect();
-                        let kids: ChildVec = if leaf {
-                            ChildVec::new()
-                        } else {
-                            sib.children.drain(at + 1..).collect()
-                        };
-                        Ok((
-                            sib.keys.pop().ok_or_else(short)?,
-                            sib.values.pop().ok_or_else(short)?,
-                            keys,
-                            vals,
-                            kids,
-                        ))
-                    }
-                    BorrowDir::Right => {
-                        let mut keys: KeyVec = sib.keys.drain(..n).collect();
-                        let mut vals: ValueVec =
-                            sib.values.drain(..n).collect();
-                        let kids: ChildVec = if leaf {
-                            ChildVec::new()
-                        } else {
-                            sib.children.drain(..n).collect()
-                        };
-                        Ok((
-                            keys.pop().ok_or_else(short)?,
-                            vals.pop().ok_or_else(short)?,
-                            keys,
-                            vals,
-                            kids,
-                        ))
-                    }
-                }
-            })?;
-
-        // The separator and the taken keys go in on the sibling's side of
-        // the child, in order, and so do the taken children
-        self.nodes.modify(child_id, |child| match dir {
-            BorrowDir::Left => {
-                child.keys.insert_many(0, keys.into_iter().chain([sep_key]));
-                child
-                    .values
-                    .insert_many(0, vals.into_iter().chain([sep_val]));
-                child.children.insert_many(0, kids);
-            }
-            BorrowDir::Right => {
-                child.keys.push(sep_key);
-                child.keys.extend(keys);
-                child.values.push(sep_val);
-                child.values.extend(vals);
-                child.children.extend(kids);
-            }
-        })?;
-
-        // Update separator in parent
-        self.nodes.try_modify(parent_id, |p| {
-            *p.keys.get_mut(sep_idx).ok_or_else(|| err(sep_idx))? = new_sep_key;
-            *p.values.get_mut(sep_idx).ok_or_else(|| err(sep_idx))? =
-                new_sep_val;
-            Ok(())
-        })
-    }
-
-    /// Removes the separator key and child pointer from parent after merge.
-    async fn remove_separator_from_parent(
-        &self,
-        parent_id: NodeId,
-        sep_idx: usize,
-    ) -> Result<()> {
-        self.nodes.modify(parent_id, |p| {
-            p.keys.remove(sep_idx);
-            p.values.remove(sep_idx);
-            p.children.remove(sep_idx + 1);
-        })?;
-
-        // Update key count
-        update_stats!(self, |stats| {
-            stats.key_count = stats.key_count.saturating_sub(1);
-        });
-
-        // If parent is root and now empty, it was handled by shrink_root_if_needed
-        // Otherwise, we might need to recursively fix parent
-        // For now, we'll rely on the caller to check
-        Ok(())
-    }
-
-    /// Inserts the entry at `key` into the subtree rooted at the owned,
-    /// non-full node `node_id`, or replaces its value when the entry exists.
-    ///
-    /// The descent owns each child before stepping into it, shadowing it
-    /// when `ctx` does not own it yet, and splits a full child before
-    /// stepping into it, so every node it reaches is owned and not full.
-    ///
-    /// The descent stops at whichever node already holds `key`, leaf or
-    /// internal. Stepping past a key held by an internal node would insert
-    /// `value` into a leaf below it and leave the tree with two entries for
-    /// `key`: the leaf's, which `collect` yields, and the internal node's,
-    /// which `get` finds first and so still reports the old value.
-    async fn insert_non_full(
-        &self,
-        ctx: &mut ApplyCtx,
-        node_id: NodeId,
-        key: &Key,
-        value: Value,
-    ) -> Result<()> {
-        let max = 2 * self.min_degree - 1;
-        let mut cur = Some(node_id);
+        // The descent owns each child before stepping into it, shadowing it
+        // when `ctx` does not own it yet, and splits a full child before
+        // stepping into it, so every node it reaches is owned and not full.
+        // It stops at whichever node already holds `key`, leaf or internal:
+        // stepping past a key an internal node holds would insert `value`
+        // into a leaf below it and leave the tree with two entries for
+        // `key`, the leaf's, which `collect` yields, and the internal
+        // node's, which `get` finds first and so still reports the old value
+        let mut cur = Some(new_root);
         let mut at = None;
 
         while let Some(id) = cur.take() {
-            let node = ctx.modify(id)?;
+            let node = ctx.read_owned(id)?;
 
             match node.keys.binary_search(key) {
                 Ok(pos) => at = Some((id, Ok(pos))),
@@ -2901,11 +2610,238 @@ impl BTree {
             }
         }
 
-        // Only a new entry changes the key count; a replaced value does not
-        update_stats!(self, |stats| {
-            stats.key_count += usize::from(res.is_err());
-        });
+        Ok(new_root)
+    }
 
+    /// Gives the child at `child_idx` of `parent_id` the `need` keys it
+    /// lacks: it borrows them all from one sibling that can spare them, the
+    /// left one first, or else merges with a sibling, the left one first. A
+    /// kill can leave a child any number of keys short, so one borrow at a
+    /// time is not enough.
+    ///
+    /// A merge only happens when the sibling holds fewer than `min + need`
+    /// keys, and the caller never asks for more than `min + 1` keys in all,
+    /// so the merged node holds at most `2 * min_degree - 1` keys and never
+    /// has to split. `need` is at least `1`, since the caller asks only for
+    /// a child that holds fewer keys than it wants.
+    ///
+    /// The parent must be owned by `ctx`; the child, and the sibling it
+    /// borrows from or merges into, are owned before they change.
+    ///
+    /// Returns the `NodeId` of the owned node that holds the child's entries
+    /// afterwards: the child's own, or its left sibling's when the child
+    /// merged into it.
+    async fn fix_underfull_node(
+        &self,
+        ctx: &mut ApplyCtx,
+        parent_id: NodeId,
+        child_idx: usize,
+        need: usize,
+    ) -> Result<NodeId> {
+        let min = self.min_degree - 1;
+        let err = |i| {
+            StorageError::InvalidOperation(format!("Index {} out of bounds", i))
+        };
+
+        let (left, right) = {
+            let p = ctx.read_owned(parent_id)?;
+            (
+                child_idx
+                    .checked_sub(1)
+                    .and_then(|i| p.children.get(i).copied()),
+                p.children.get(child_idx + 1).copied(),
+            )
+        };
+
+        let spares = async |s: NodeId| -> Result<bool> {
+            ctx.read(self, s).await.map(|n| n.keys.len() >= min + need)
+        };
+        let src = match (left, right) {
+            (Some(l), _) if spares(l).await? => Some(BorrowDir::Left),
+            (_, Some(r)) if spares(r).await? => Some(BorrowDir::Right),
+            _ => None,
+        };
+
+        match src {
+            Some(dir) => {
+                self.borrow_from_sibling(ctx, parent_id, child_idx, dir, need)
+                    .await?;
+                ctx.own_child(self, parent_id, child_idx).await
+            }
+            None => {
+                // The child merges into its left sibling, or its right
+                // sibling into it, through the separator between them
+                let sep_idx = match left {
+                    Some(_) => Ok(child_idx - 1),
+                    None => right
+                        .map(|_| child_idx)
+                        .ok_or_else(|| err(child_idx + 1)),
+                }?;
+                let (sep_key, sep_val, right_id) = {
+                    let p = ctx.read_owned(parent_id)?;
+                    (
+                        p.keys
+                            .get(sep_idx)
+                            .ok_or_else(|| err(sep_idx))?
+                            .clone(),
+                        Arc::clone(
+                            p.values
+                                .get(sep_idx)
+                                .ok_or_else(|| err(sep_idx))?,
+                        ),
+                        *p.children
+                            .get(sep_idx + 1)
+                            .ok_or_else(|| err(sep_idx + 1))?,
+                    )
+                };
+                let left_id = ctx.own_child(self, parent_id, sep_idx).await?;
+
+                self.merge_nodes(ctx, left_id, sep_key, sep_val, right_id)
+                    .await?;
+
+                // The separator and the pointer to the node that merged
+                // away leave the parent, which this can leave underfull,
+                // and with no keys at all when it is the root; the `Fixup`
+                // above rebalances it on the way up, and
+                // `shrink_root_chain` collapses a keyless root
+                let p = ctx.modify(parent_id)?;
+                p.keys.remove(sep_idx);
+                p.values.remove(sep_idx);
+                p.children.remove(sep_idx + 1);
+
+                Ok(left_id)
+            }
+        }
+    }
+
+    /// Moves `n` keys from a sibling into the child at `child_idx` through
+    /// their separator: the separator and the `n - 1` keys nearest the child
+    /// go into it, along with the sibling's `n` children nearest it, and the
+    /// next key of the sibling becomes the separator.
+    ///
+    /// The parent must be owned by `ctx`; the child and the sibling, which
+    /// both change, are owned here.
+    async fn borrow_from_sibling(
+        &self,
+        ctx: &mut ApplyCtx,
+        parent_id: NodeId,
+        child_idx: usize,
+        dir: BorrowDir,
+        n: usize,
+    ) -> Result<()> {
+        /// What a sibling lent: the keys, values and children nearest the
+        /// child, and the key and value that take their place as the
+        /// separator between the two.
+        struct Taken {
+            sep_key: Key,
+            sep_val: Arc<Value>,
+            keys: KeyVec,
+            vals: ValueVec,
+            kids: ChildVec,
+        }
+
+        let err = |i| {
+            StorageError::InvalidOperation(format!("Index {} out of bounds", i))
+        };
+
+        let (sep_idx, sib_idx) = match dir {
+            BorrowDir::Left => (child_idx - 1, child_idx - 1),
+            BorrowDir::Right => (child_idx, child_idx + 1),
+        };
+        let child_id = ctx.own_child(self, parent_id, child_idx).await?;
+        let sib_id = ctx.own_child(self, parent_id, sib_idx).await?;
+
+        // Read the separator from the parent
+        let (sep_key, sep_val) = {
+            let p = ctx.read_owned(parent_id)?;
+            (
+                p.keys.get(sep_idx).ok_or_else(|| err(sep_idx))?.clone(),
+                Arc::clone(p.values.get(sep_idx).ok_or_else(|| err(sep_idx))?),
+            )
+        };
+
+        // Take the `n` keys nearest the child from the sibling, the farthest
+        // of which becomes the separator, and its `n` nearest children
+        let taken = {
+            let sib = ctx.modify(sib_id)?;
+            let short = || {
+                StorageError::InvalidOperation(format!(
+                    "Sibling cannot lend {} keys",
+                    n
+                ))
+            };
+            let at = sib
+                .keys
+                .len()
+                .checked_sub(n)
+                .filter(|_| n > 0)
+                .ok_or_else(short)?;
+            let leaf = sib.is_leaf;
+
+            match dir {
+                BorrowDir::Left => {
+                    let keys: KeyVec = sib.keys.drain(at + 1..).collect();
+                    let vals: ValueVec = sib.values.drain(at + 1..).collect();
+                    let kids: ChildVec = if leaf {
+                        ChildVec::new()
+                    } else {
+                        sib.children.drain(at + 1..).collect()
+                    };
+
+                    Taken {
+                        sep_key: sib.keys.pop().ok_or_else(short)?,
+                        sep_val: sib.values.pop().ok_or_else(short)?,
+                        keys,
+                        vals,
+                        kids,
+                    }
+                }
+                BorrowDir::Right => {
+                    let mut keys: KeyVec = sib.keys.drain(..n).collect();
+                    let mut vals: ValueVec = sib.values.drain(..n).collect();
+                    let kids: ChildVec = if leaf {
+                        ChildVec::new()
+                    } else {
+                        sib.children.drain(..n).collect()
+                    };
+
+                    Taken {
+                        sep_key: keys.pop().ok_or_else(short)?,
+                        sep_val: vals.pop().ok_or_else(short)?,
+                        keys,
+                        vals,
+                        kids,
+                    }
+                }
+            }
+        };
+
+        // The separator and the taken keys go in on the sibling's side of
+        // the child, in order, and so do the taken children
+        let child = ctx.modify(child_id)?;
+        match dir {
+            BorrowDir::Left => {
+                child
+                    .keys
+                    .insert_many(0, taken.keys.into_iter().chain([sep_key]));
+                child
+                    .values
+                    .insert_many(0, taken.vals.into_iter().chain([sep_val]));
+                child.children.insert_many(0, taken.kids);
+            }
+            BorrowDir::Right => {
+                child.keys.push(sep_key);
+                child.keys.extend(taken.keys);
+                child.values.push(sep_val);
+                child.values.extend(taken.vals);
+                child.children.extend(taken.kids);
+            }
+        }
+
+        // Update separator in parent
+        let p = ctx.modify(parent_id)?;
+        *p.keys.get_mut(sep_idx).ok_or_else(|| err(sep_idx))? = taken.sep_key;
+        *p.values.get_mut(sep_idx).ok_or_else(|| err(sep_idx))? = taken.sep_val;
         Ok(())
     }
 }

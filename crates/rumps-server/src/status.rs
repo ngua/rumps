@@ -80,7 +80,6 @@ impl From<StorageMetadata> for Storage {
 struct BTree {
     height: usize,
     node_count: usize,
-    key_count: usize,
     avg_fill_factor: f64,
     memory_bytes: usize,
     splits: u64,
@@ -92,7 +91,6 @@ impl From<BTreeStats> for BTree {
         Self {
             height: b.height,
             node_count: b.node_count,
-            key_count: b.key_count,
             avg_fill_factor: b.avg_fill_factor,
             memory_bytes: b.memory_bytes,
             splits: b.splits,
