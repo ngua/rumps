@@ -11,3 +11,23 @@ The cursor SHALL hold `NodeId`s (not `Arc<Node>` references), loading nodes on d
 #### Scenario: Concurrent commit to the same global
 - **WHEN** a commit that splits and merges nodes on the cursor's path is published between two `advance` calls
 - **THEN** the cursor continues over the version it was created on, yielding no key twice and skipping none
+
+### Requirement: Cursor replaces get_next_internal in collect
+
+`BTree::entries_at` SHALL use a `Cursor` instead of calling `get_next_internal` per entry. The cursor direction is determined by the `Dir` in the `Scan` parameter: `Dir::Forward` uses `seek` + `advance`, `Dir::Reverse` uses `seek_back` + `advance_back`. When its `past` argument is `Some(k)`, `entries_at` SHALL position the cursor with `Seek::Past(k)`, in one descent, instead of at the near bound of the `Scan`.
+
+#### Scenario: collect produces identical results
+- **WHEN** `collect` is called with a forward `Scan`
+- **THEN** the yielded entries are identical in order and content to the previous `get_next_internal`-based implementation
+
+#### Scenario: collect in reverse yields descending order
+- **WHEN** `collect` is called with `Scan { dir: Dir::Reverse, .. }`
+- **THEN** entries are yielded from largest to smallest key
+
+#### Scenario: collect_past starts after a subtree
+- **WHEN** `Database::collect_past` is called with key `k` and end bound `end`
+- **THEN** the cursor is positioned with `Seek::Past(k)`, the stream yields no key that is `<= k` or starts with `k`, and it stops at `end`
+
+#### Scenario: collect_past reads none of the skipped subtree
+- **WHEN** `Database::collect_past` is called with a key `k` that has `10^5` descendants
+- **THEN** the cursor yields none of the descendants of `k`; it reaches the first key after them in one descent

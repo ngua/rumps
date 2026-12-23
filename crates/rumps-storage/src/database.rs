@@ -130,10 +130,7 @@ use crate::engine::{
 use crate::error::StorageError;
 use crate::node::NodeId;
 use crate::page::{self, DirtyPageStats};
-use crate::transaction::{
-    Transaction, TransactionBuilder, TransactionContext, TransactionId,
-    TransactionManager, TransactionTimestamp,
-};
+use crate::transaction::{Transaction, TransactionBuilder, TransactionManager};
 use crate::wal::{SyncMode, WalOp, WalReader, WalRecord};
 
 /// Database providing namespace management over a B-tree.
@@ -626,12 +623,7 @@ impl Database {
             // Locals can be modified directly (no WAL, no persistence)
             let root = self.ensure_root(name).await?;
 
-            let ctx = TransactionContext::new(
-                TransactionId::IMPLICIT,
-                TransactionTimestamp::from(0),
-            );
-
-            let new_root = self.btree.set_at(root, key, val, &ctx).await?;
+            let new_root = self.btree.set_at(root, key, val).await?;
 
             if new_root != root {
                 self.update_root(name, new_root).await?;
@@ -696,16 +688,11 @@ impl Database {
                 }
             };
 
-            let cur = self.btree.get_at(root, key, None).await?;
+            let cur = self.btree.get_at(root, key).await?;
             let val = cur.unwrap_or(Value::Integer(0));
             let new = val.increment(&by)?;
 
-            let ctx = TransactionContext::new(
-                TransactionId::IMPLICIT,
-                TransactionTimestamp::from(0),
-            );
-            let new_root =
-                self.btree.set_at(root, key, new.clone(), &ctx).await?;
+            let new_root = self.btree.set_at(root, key, new.clone()).await?;
 
             if new_root != root {
                 roots.insert(name.clone(), new_root);
@@ -740,7 +727,7 @@ impl Database {
     pub async fn get(&self, name: &Name, key: &Key) -> Result<Option<Value>> {
         let opt_root = self.get_root(name).await?;
         Ok(match opt_root {
-            Some(root) => self.btree.get_at(root, key, None).await?,
+            Some(root) => self.btree.get_at(root, key).await?,
             None => None,
         })
     }
@@ -792,13 +779,7 @@ impl Database {
             match opt_root {
                 None => Ok(()),
                 Some(root) => {
-                    let ctx = TransactionContext::new(
-                        TransactionId::IMPLICIT,
-                        TransactionTimestamp::from(0),
-                    );
-
-                    let opt_new_root =
-                        self.btree.kill_at(root, key, &ctx).await?;
+                    let opt_new_root = self.btree.kill_at(root, key).await?;
 
                     match opt_new_root {
                         Some(new_root) if new_root != root => {
@@ -844,7 +825,7 @@ impl Database {
     pub async fn data(&self, name: &Name, key: &Key) -> Result<DataStatus> {
         let opt_root = self.get_root(name).await?;
         Ok(match opt_root {
-            Some(root) => self.btree.data_at(root, key, None).await?,
+            Some(root) => self.btree.data_at(root, key).await?,
             None => DataStatus::NoData,
         })
     }
@@ -890,7 +871,7 @@ impl Database {
     ) -> Result<Option<Key>> {
         let opt_root = self.get_root(name).await?;
         Ok(match opt_root {
-            Some(root) => self.btree.query_at(root, after, None).await?,
+            Some(root) => self.btree.query_at(root, after).await?,
             None => None,
         })
     }
@@ -942,9 +923,7 @@ impl Database {
     ) -> Result<Option<Subscript>> {
         let opt_root = self.get_root(name).await?;
         Ok(match opt_root {
-            Some(root) => {
-                self.btree.order_at(root, prefix, after, None).await?
-            }
+            Some(root) => self.btree.order_at(root, prefix, after).await?,
             None => None,
         })
     }
@@ -1015,7 +994,7 @@ impl Database {
         let s = match opt_root {
             Some(root) => self
                 .btree
-                .collect_at(root, scan.into(), None)
+                .entries_at(root, scan.into(), None)
                 .err_into()
                 .boxed(),
             None => stream::empty().boxed(),
@@ -1039,7 +1018,11 @@ impl Database {
         let s = match opt_root {
             Some(root) => self
                 .btree
-                .collect_past_at(root, key, end)
+                .entries_at(
+                    root,
+                    Scan::forward((Bound::Unbounded, end)),
+                    Some(key),
+                )
                 .err_into()
                 .boxed(),
             None => stream::empty().boxed(),
@@ -1249,22 +1232,19 @@ impl Database {
             })
     }
 
-    /// Sets a value with an explicit transaction ID.
+    /// Sets a value on behalf of a committing transaction.
     ///
     /// This is the internal version used by `Transaction::commit()`, which
-    /// logs the write before calling it. The transaction ID is used for the
-    /// BTree context.
+    /// logs the write before calling it, and which, unlike `Database::set`,
+    /// writes a global.
     pub(crate) async fn set_with_txn(
         &self,
         name: &Name,
         key: &Key,
         val: Value,
-        txn_id: TransactionId,
-        start_ts: TransactionTimestamp,
     ) -> crate::error::Result<()> {
         let root = self.ensure_root(name).await?;
-        let ctx = TransactionContext::new(txn_id, start_ts);
-        let new_root = self.btree.set_at(root, key, val, &ctx).await?;
+        let new_root = self.btree.set_at(root, key, val).await?;
 
         if new_root != root {
             self.update_root(name, new_root).await?;
@@ -1273,7 +1253,7 @@ impl Database {
         Ok(())
     }
 
-    /// Kills a key/subtree with an explicit transaction ID.
+    /// Kills a key/subtree on behalf of a committing transaction.
     ///
     /// This is the internal version used by `Transaction::commit()`, which
     /// logs the kill of a global as one `WalRecord::Kill` before calling it,
@@ -1282,15 +1262,12 @@ impl Database {
         &self,
         name: &Name,
         key: &Key,
-        txn_id: TransactionId,
-        start_ts: TransactionTimestamp,
     ) -> crate::error::Result<()> {
         let opt_root = self.get_root(name).await?;
         match opt_root {
             None => Ok(()),
             Some(root) => {
-                let ctx = TransactionContext::new(txn_id, start_ts);
-                let opt_new_root = self.btree.kill_at(root, key, &ctx).await?;
+                let opt_new_root = self.btree.kill_at(root, key).await?;
 
                 match opt_new_root {
                     Some(new_root) if new_root != root => {
@@ -1373,17 +1350,9 @@ impl Database {
                         // Ensure root exists
                         let root = self.ensure_root(name).await?;
 
-                        // Create transaction context
-                        let ctx = TransactionContext::new(
-                            committed_op.txn_id,
-                            TransactionTimestamp::from(0),
-                        );
-
                         // Apply set operation
-                        let new_root = self
-                            .btree
-                            .set_at(root, key, value.clone(), &ctx)
-                            .await?;
+                        let new_root =
+                            self.btree.set_at(root, key, value.clone()).await?;
 
                         // Update root if changed
                         if new_root != root {
@@ -1396,15 +1365,9 @@ impl Database {
                         let opt_root = self.get_root(name).await?;
                         match opt_root {
                             Some(root) => {
-                                // Create transaction context
-                                let ctx = TransactionContext::new(
-                                    committed_op.txn_id,
-                                    TransactionTimestamp::from(0),
-                                );
-
                                 // Apply kill operation
                                 let opt_new_root =
-                                    self.btree.kill_at(root, key, &ctx).await?;
+                                    self.btree.kill_at(root, key).await?;
 
                                 // Update or remove root
                                 match opt_new_root {
@@ -4189,6 +4152,7 @@ mod tests {
         use tempfile::TempDir;
 
         use super::*;
+        use crate::transaction::TransactionId;
         use crate::wal::WalWriterConfig;
 
         /// A kill of a `10^5` entry subtree is logged as exactly one `Kill`
@@ -4520,7 +4484,7 @@ mod tests {
             let root = db.get_root(&a).await.unwrap().unwrap();
             let kept = db
                 .btree
-                .get_internal(root, &key![1, 4])
+                .search_from_node(root, &key![1, 4])
                 .await
                 .unwrap()
                 .unwrap();
@@ -4534,7 +4498,7 @@ mod tests {
             let root = db.get_root(&a).await.unwrap().unwrap();
             let after = db
                 .btree
-                .get_internal(root, &key![1, 4])
+                .search_from_node(root, &key![1, 4])
                 .await
                 .unwrap()
                 .unwrap();

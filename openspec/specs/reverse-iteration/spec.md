@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines the primitives and integration points for reverse (descending-key) iteration: `find_predecessor_entry`, `Subscript::successor`, `Key::prefix_upper_bound`, `collect_prefix` `Dir` support, and `MergeState` `Dir` support.
+Defines the primitives and integration points for reverse (descending-key) iteration: `find_predecessor_entry`, `Subscript::successor`, `Key::prefix_upper_bound`, and `MergeState` `Dir` support.
 
 ## Requirements
 

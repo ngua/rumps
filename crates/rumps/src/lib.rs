@@ -64,7 +64,6 @@ pub use rumps_storage::{
     SyncMode,
     Transaction,
     TransactionBuilder,
-    TransactionContext,
     WalWriterConfig,
 };
 // Re-export types from rumps-types

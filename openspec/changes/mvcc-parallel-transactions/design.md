@@ -84,7 +84,7 @@ Removing a node from a tree retires it:
 - a subtree unlinked by a kill becomes `Garbage::Subtree(root)` without being walked; when its root is owned, the owned part is walked and freed and each unowned child below it is retired as a subtree. Owned nodes always form a connected top part of the tree, since a node is shadowed only after its parent
 - an owned node that the same apply discards is freed immediately, because no reader has seen it
 
-The kill path no longer calls `delete_subtree`, so a kill costs its boundary paths, not the size of the subtree.
+The kill path no longer walks the subtree it unlinks, so a kill costs its boundary paths, not the size of the subtree.
 
 ### 4. Published versions
 
@@ -116,9 +116,9 @@ This needs no epochs, no watermark scan and no diff walk; the commit already kno
 
 - A transaction pins at `TransactionBuilder::start` and holds the pin until commit, rollback or drop. `get`, `data`, `order`, `query` and `collect` resolve against that version merged with its write buffer.
 - `Database::get`, `data`, `order` and `query` pin for the duration of the call.
-- `Database::collect`, `Transaction::collect` and `collect_prefix` streams own a pin and hold it until the stream ends or is dropped.
+- `Database::collect`, `Transaction::collect` and `collect_past` streams own a pin and hold it until the stream ends or is dropped.
 
-**A stream's pin is part of its state, not its type.** A pin is an `Arc<Version>` (Decision 5); it has nothing to do with `std::pin::Pin`. A stream moves its pin into its own state when it is created, so pinning does not change what `collect` returns: `Database::collect` and `collect_prefix` still return `Result<impl Stream<Item = Result<(Key, Value)>> + Send + '_>`, and `Transaction::collect` keeps its signature, with the same item type. The `'_` still borrows the `Database` to reach the node cache; the version is owned, not borrowed, so it adds no lifetime. Both functions already box the stream (`.boxed()`) before returning it, which keeps the returned type `Unpin`, so callers poll it with `StreamExt::next` and chain `map`, `try_filter`, `take` or `try_collect` on it without `pin_mut!` or `Box::pin`. A `Transaction::collect` stream holds its own reference to the transaction's version, so dropping or exhausting the stream never releases the transaction's pin.
+**A stream's pin is part of its state, not its type.** A pin is an `Arc<Version>` (Decision 5); it has nothing to do with `std::pin::Pin`. A stream moves its pin into its own state when it is created, so pinning does not change what `collect` returns: `Database::collect` and `collect_past` still return `Result<impl Stream<Item = Result<(Key, Value)>> + Send + '_>`, and `Transaction::collect` keeps its signature, with the same item type. The `'_` still borrows the `Database` to reach the node cache; the version is owned, not borrowed, so it adds no lifetime. Both functions already box the stream (`.boxed()`) before returning it, which keeps the returned type `Unpin`, so callers poll it with `StreamExt::next` and chain `map`, `try_filter`, `take` or `try_collect` on it without `pin_mut!` or `Box::pin`. A `Transaction::collect` stream holds its own reference to the transaction's version, so dropping or exhausting the stream never releases the transaction's pin.
 
 **A stream releases its pin when it ends.** The state a stream moves to once it has yielded its last item (`CollectState::Done` today) holds no `Arc`, so a finished stream that is still alive holds back no reclamation. A stream that has not ended holds its pin until it is dropped, even when nothing polls it, and so does any combinator that wraps it: `s.take(10)` stops pulling after `10` items but keeps the inner stream, and with it the pin, until the `Take` is dropped. That is ordinary ownership, not something to work around; the oldest pinned timestamp in `DatabaseStats` (Decision 14) makes a stream kept alive by mistake visible.
 
@@ -317,11 +317,12 @@ This lands before the copy-on-write conversion (task group `3`), so the function
 | `data k` | `value` and `has_descendants` of the entry at `k` | the value from the entry at `k` and descendants from the successor of `k`, both read from the same version; same result |
 | `query` | the successor, skipping entries without a value | the successor; same result |
 | `order` | the first key under `prefix ++ [after]`, then its subscript at the level | unchanged; the first key found may now be deeper (`{1,2,3}` instead of a prefix entry `{1}`), and its subscript at the level is the same |
-| `collect`, `collect_prefix` | every entry, including `(k, None)` for each key that has descendants but no value | only keys that have a value, as `(Key, Value)` items instead of `(Key, Option<Value>)`. A scan with nothing in range, or over a name that does not exist, yields an empty stream, as today |
+| `collect` | every entry, including `(k, None)` for each key that has descendants but no value | only keys that have a value, as `(Key, Value)` items instead of `(Key, Option<Value>)`. A scan with nothing in range, or over a name that does not exist, yields an empty stream, as today |
+| `collect_prefix` | every entry under `prefix`, including `(k, None)` | removed; its last caller went away with the `order` rewrite (Decision 7) |
 
 **`collect` yields `(Key, Value)`.** No public operation can give a key descendants without also giving one of its descendants a value, so the only items that ever carried `None` were prefix entries. Absence never needed the `Option`: a scan that reaches no key with a value yields an empty stream. With prefix entries gone, the item type narrows from `(Key, Option<Value>)` to `(Key, Value)` everywhere it appears:
 
-- `Database::collect`, `Database::collect_prefix` and `Transaction::collect`, including `MergeState` and `SnapshotState` in `transaction.rs`
+- `Database::collect`, `Database::collect_past` and `Transaction::collect`, including `MergeState` and `SnapshotState` in `transaction.rs`
 - `rumps-server`: the NDJSON encoder (`NdjsonSender::drive` and `CollectEntry`, whose `value` becomes a `Value`) and the client's `Entries` stream, returned by `Client::collect`, `Txn::collect` and `Locals::collect`
 
 The NDJSON line keeps its shape, `{"key": [...], "value": ...}`; `"value"` is simply never `null`, and the client rejects a line without a value as malformed. `get` keeps `Option<Value>`, since a key it is asked about may have no value.
@@ -330,9 +331,9 @@ The NDJSON line keeps its shape, `{"key": [...], "value": ...}`; `"value"` is si
 
 - `ensure_ancestors`: called by `set_internal` before every set; for each proper prefix of the key, looked it up, then inserted a `NodeData::with_descendants()` entry or set the flag on the existing entry
 - `update_descendants_flag` and `update_flag_in_node`: rewrote one entry's `has_descendants` in place
-- `update_ancestors_after_kill`: called by `kill_internal` after every kill that removed something; for each proper prefix of the killed key, looked it up, scanned for remaining descendants, then set the flag, cleared it, or deleted the entry
+- `update_ancestors_after_kill`: called by the kill path after every kill that removed something; for each proper prefix of the killed key, looked it up, scanned for remaining descendants, then set the flag, cleared it, or deleted the entry
 - `has_any_descendants` and `check_descendants_from_node`: a level-by-level scan for any descendant, used only by `update_ancestors_after_kill`; `data` uses the successor lookup instead
-- `query_with_value`: the loop in `query` that skipped entries without a value; `query` calls `query_internal` directly
+- `query_with_value`: the loop in `query` that skipped entries without a value; `query_at` returns the successor entry directly
 - `insert_non_full_with_data`: an insert that merged into an existing entry (`has_descendants` ORed, the old value kept when the new one was `None`) so that creating a prefix entry twice was harmless; `insert_non_full` replaces the value
 - `set_internal`: existed only to call `ensure_ancestors` before `set_at_node`; `set_at_node` is the one insert path
 

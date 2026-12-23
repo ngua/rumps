@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines the `Bounds`, `Dir`, and `Scan` types that compose range bounds with iteration direction, the bound-adjustment logic in `collect_internal`, stream early-termination on opposing bounds, and the unified `collect` signature at the `Database` and `Transaction` layers.
+Defines the `Bounds`, `Dir`, and `Scan` types that compose range bounds with iteration direction, the bound-adjustment logic in `entries_at`, stream early-termination on opposing bounds, and the unified `collect` signature at the `Database` and `Transaction` layers.
 
 ## Requirements
 

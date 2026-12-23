@@ -21,7 +21,6 @@
 //! - [`TransactionTimestamp`]: Logical timestamps for snapshot isolation
 //! - [`IsolationLevel`]: Transaction isolation levels (currently only SnapshotIsolation)
 //! - [`TransactionMetadata`]: Complete metadata for a transaction
-//! - [`TransactionContext`]: Context passed to BTree operations
 //!
 //! ## Example Usage
 //!
@@ -304,14 +303,6 @@ impl MergeState<'_> {
     Deserialize
 )]
 pub(crate) struct TransactionId(u64);
-
-impl TransactionId {
-    /// The implicit transaction ID.
-    ///
-    /// Used for single-transaction WAL logging when full multi-transaction
-    /// support is not required.
-    pub(crate) const IMPLICIT: Self = Self(0);
-}
 
 impl fmt::Display for TransactionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -644,61 +635,6 @@ impl fmt::Display for TransactionMetadata {
     }
 }
 
-/// A transaction context that tracks the current transaction state.
-///
-/// This is passed to BTree operations to enforce transaction semantics:
-/// - Write operations (SET, KILL) require a transaction context
-/// - Read operations (GET, DATA, ORDER) can optionally use a transaction context
-///
-/// Includes:
-/// - Write buffers for uncommitted changes
-/// - Snapshot isolation metadata
-/// - Conflict detection state
-/// - Links to the WAL
-#[derive(Debug, Clone)]
-pub struct TransactionContext {
-    /// Unique transaction identifier
-    pub(crate) id: TransactionId,
-
-    /// The timestamp at which this transaction started (for snapshot isolation)
-    pub(crate) start_timestamp: TransactionTimestamp,
-
-    /// Wall-clock time when the transaction began
-    pub(crate) start_time: Instant,
-
-    /// Isolation level for this transaction
-    pub(crate) isolation_level: IsolationLevel,
-}
-
-impl TransactionContext {
-    /// Creates a new transaction context with the given ID and timestamp.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use rumps_storage::TransactionContext;
-    /// use rumps_storage::transaction::{TransactionId, TransactionTimestamp};
-    ///
-    /// let txn = TransactionContext::new(
-    ///     TransactionId::from(1),
-    ///     TransactionTimestamp::from(100),
-    /// );
-    ///
-    /// assert_eq!(TransactionId::from(1), txn.id);
-    /// ```
-    pub(crate) fn new(
-        id: TransactionId,
-        start_timestamp: TransactionTimestamp,
-    ) -> Self {
-        Self {
-            id,
-            start_timestamp,
-            start_time: Instant::now(),
-            isolation_level: IsolationLevel::default(),
-        }
-    }
-}
-
 /// Default maximum concurrent transactions.
 const DEFAULT_MAX_CONCURRENT_TRANSACTIONS: usize = 1024;
 
@@ -757,7 +693,7 @@ impl TransactionManager {
     /// Creates a new transaction manager with the specified limit.
     pub(crate) fn new(max_concurrent: usize) -> Self {
         Self {
-            next_txn_id: AtomicU64::new(1), // 0 is reserved for IMPLICIT
+            next_txn_id: AtomicU64::new(1), // Transaction IDs start at 1
             next_timestamp: AtomicU64::new(0),
             active: RwLock::new(HashMap::new()),
             committed_writes: RwLock::new(Vec::new()),
@@ -1736,7 +1672,6 @@ impl Transaction {
 
         let db = self.db.clone();
         let txn_id = self.id;
-        let start_ts = self.start_timestamp;
 
         // Log every write to a global, then `TxnCommit`, as one batch before
         // applying any of them. A `KillSet` is a `Kill` followed by a `Set`
@@ -1792,28 +1727,16 @@ impl Transaction {
                             async move {
                                 match write_op {
                                     WriteOp::Set(val) => {
-                                        db.set_with_txn(
-                                            &name, &key, val, txn_id, start_ts,
-                                        )
-                                        .await
+                                        db.set_with_txn(&name, &key, val).await
                                     }
                                     WriteOp::KillSubtree | WriteOp::Delete => {
-                                        db.kill_with_txn(
-                                            &name, &key, txn_id, start_ts,
-                                        )
-                                        .await
+                                        db.kill_with_txn(&name, &key).await
                                     }
                                     // The kill first, then the value it
                                     // leaves at its own key
                                     WriteOp::KillSet(val) => {
-                                        db.kill_with_txn(
-                                            &name, &key, txn_id, start_ts,
-                                        )
-                                        .await?;
-                                        db.set_with_txn(
-                                            &name, &key, val, txn_id, start_ts,
-                                        )
-                                        .await
+                                        db.kill_with_txn(&name, &key).await?;
+                                        db.set_with_txn(&name, &key, val).await
                                     }
                                 }
                             }
@@ -2313,19 +2236,6 @@ mod tests {
 
         assert_eq!(map.get(&id1_copy), Some(&"txn1"));
         assert_eq!(map.get(&id2), Some(&"txn2"));
-    }
-
-    // Tests from rumps-storage/src/transaction.rs
-
-    #[test]
-    fn test_transaction_context_creation() {
-        let id = TransactionId::from(1);
-        let ts = TransactionTimestamp::from(100);
-        let ctx = TransactionContext::new(id, ts);
-
-        assert_eq!(ctx.id, id);
-        assert_eq!(ctx.start_timestamp, ts);
-        assert_eq!(ctx.isolation_level, IsolationLevel::SnapshotIsolation);
     }
 
     /// Tests for `Transaction::order` ($ORDER semantics).

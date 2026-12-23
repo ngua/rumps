@@ -425,7 +425,7 @@ impl NodeAllocator {
 /// let root = btree.create_tree().await?;
 ///
 /// // Operations use root-based API
-/// let new_root = btree.set_at(root, &key, value, &ctx).await?;
+/// let new_root = btree.set_at(root, &key, value).await?;
 /// # Ok::<(), rumps_storage::StorageError>(())
 /// # });
 /// ```
@@ -577,13 +577,10 @@ impl BTree {
     /// instead of modifying it, so the root always changes, and the tree at
     /// `root` keeps its old contents.
     ///
-    /// **Requires a transaction context.** All writes to globals must
-    /// occur within transactions.
-    ///
     /// # Examples
     ///
     /// ```ignore
-    /// let new_root = btree.set_at(root, &key, "John Doe".into(), &ctx).await?;
+    /// let new_root = btree.set_at(root, &key, "John Doe".into()).await?;
     /// // The root always changes, so the Database layer always updates it
     /// db.update_root(&name, new_root).await;
     /// ```
@@ -592,11 +589,7 @@ impl BTree {
         root: NodeId,
         key: &Key,
         value: Value,
-        _: &crate::TransactionContext,
     ) -> Result<NodeId> {
-        // NOTE: BTree doesn't implement transaction logic. Snapshot isolation happens
-        // at the Transaction layer (write buffering + read-from-buffer-first).
-        // Context is accepted for metadata only (stores `txn_id` for future MVCC).
         let mut ctx = ApplyCtx::default();
         let r = self.set_at_node(&mut ctx, root, key, value).await?;
 
@@ -605,45 +598,64 @@ impl BTree {
         ctx.finish(self).await.map(|_| r)
     }
 
-    /// Gets a value from the tree rooted at `root`.
-    ///
-    /// Always reads committed state. Optional transaction context is for metadata
-    /// only (snapshot isolation happens at Transaction layer).
+    /// Gets the value at `key` in the tree rooted at `root`.
     ///
     /// # Examples
     ///
     /// ```ignore
-    /// let value = btree.get_at(root, &key, None).await?;
+    /// let value = btree.get_at(root, &key).await?;
     /// ```
     pub(crate) async fn get_at(
         &self,
         root: NodeId,
         key: &Key,
-        _: Option<&crate::TransactionContext>,
     ) -> Result<Option<Value>> {
-        // NOTE: BTree always reads committed state. Snapshot isolation happens at
-        // Transaction layer (`Transaction.get()` checks write buffer first, then calls
-        // this).
-        self.get_internal(root, key)
+        self.search_from_node(root, key)
             .await
             .map(|o| o.map(Arc::unwrap_or_clone))
     }
 
     /// Deletes a key and all its descendants from the tree rooted at `root`,
-    /// in an apply of its own.
+    /// in an apply of its own, implementing MUMPS `KILL` semantics via a
+    /// single-pass subtree drop.
     ///
     /// Returns the new root `NodeId`, or `None` if the tree became empty
-    /// after the deletion. The kill copies every node it changes instead of
-    /// modifying it, so the root always changes, and the tree at `root`
-    /// keeps its old contents.
+    /// after the deletion. The root and every node the kill changes are
+    /// copies owned by the apply, shadowing the ones it does not own yet,
+    /// so the root always changes and the tree at `root` keeps its old
+    /// contents.
     ///
-    /// Transaction context is for metadata only (write buffering happens at
-    /// Transaction layer).
+    /// # Algorithm
+    ///
+    /// A single top-down walk (`remove_prefix_range`) that exploits the fact
+    /// that prefix-matching keys form a **contiguous range** in the B-tree's
+    /// sorted key space:
+    ///
+    /// 1. At each internal node, identify matching keys `[start, end)`.
+    /// 2. Children `c[start+1..end]` lie entirely within the range; retire
+    ///    their whole subtrees with `ApplyCtx::retire_subtree`, which reads
+    ///    none of their nodes (no per-key work).
+    /// 3. The two **boundary** children `c[start]` and `c[end]` may partially
+    ///    overlap the range; own them and descend into them (iterative
+    ///    explicit stack).
+    /// 4. At leaves, batch-drain the matching slice in one operation.
+    /// 5. On the way back up (`Fixup`), merge the two boundary children
+    ///    (separators between them were removed) and rebalance.
+    ///
+    /// Complexity: O(height * t) individual key removals for the boundary
+    /// nodes at each level, plus one retirement per interior child. The
+    /// bulk of the keys (those inside interior subtrees) are never
+    /// individually traversed, and the nodes holding them are never read.
+    ///
+    /// After removal, `shrink_root_chain` collapses any empty root chain.
+    /// Nothing outside the removed range is looked up or written: keys that
+    /// only have descendants have no entry, so no other entry can depend on
+    /// what the kill removed.
     ///
     /// # Examples
     ///
     /// ```ignore
-    /// match btree.kill_at(root, &key, &ctx).await? {
+    /// match btree.kill_at(root, &key).await? {
     ///     Some(new_root) => db.update_root(&name, new_root).await,
     ///     None => db.remove_root(&name).await,
     /// }
@@ -652,60 +664,83 @@ impl BTree {
         &self,
         root: NodeId,
         key: &Key,
-        _: &crate::TransactionContext,
     ) -> Result<Option<NodeId>> {
-        // NOTE: Buffering happens at Transaction layer (`Transaction.kill()`
-        // buffers, commit applies via `db.kill()`). Context accepted for
-        // metadata only (stores `txn_id` for future MVCC).
         let mut ctx = ApplyCtx::default();
-        let r = self.kill_internal(&mut ctx, root, key).await?;
+        let r = ctx.own_root(self, root).await?;
+
+        let new_root = if self.remove_prefix_range(&mut ctx, r, key).await? {
+            self.shrink_root_chain(&mut ctx, r).await?
+        } else {
+            Some(r)
+        };
 
         // The retired garbage is dropped, which leaves its nodes allocated:
         // readers still read from the live root, so one may be walking them
-        ctx.finish(self).await.map(|_| r)
+        ctx.finish(self).await.map(|_| new_root)
     }
 
     /// Checks the data status of a node (MUMPS `$DATA`).
     ///
-    /// Returns information about whether a node has a value and/or descendants.
-    /// Always reads committed state. Transaction context for metadata only.
+    /// The value comes from the entry at `key`. Descendants are derived: a
+    /// key sorts before all of its descendants, with no other key between
+    /// them, so `key` has descendants if and only if the smallest stored key
+    /// greater than it starts with it. Both are read from `root`.
+    ///
+    /// - `NoData` (0): `key` has neither a value nor descendants
+    /// - `HasValue` (1): `key` has a value but no descendants
+    /// - `HasDescendants` (10): `key` has descendants but no value
+    /// - `Both` (11): `key` has both a value and descendants
     ///
     /// # Examples
     ///
     /// ```ignore
-    /// let status = btree.data_at(root, &key, None).await?;
+    /// let status = btree.data_at(root, &key).await?;
     /// ```
     pub(crate) async fn data_at(
         &self,
         root: NodeId,
         key: &Key,
-        _: Option<&crate::TransactionContext>,
     ) -> Result<DataStatus> {
-        // NOTE: Snapshot isolation at Transaction layer (checks write buffer).
-        self.data_internal(root, key).await
+        // Two independent descents of the same root, so they overlap
+        let (val, succ) = try_join!(
+            self.search_from_node(root, key),
+            self.find_successor_entry(root, key)
+        )?;
+
+        let desc = succ.is_some_and(|(k, _)| k.starts_with(key));
+
+        let status = match (val.is_some(), desc) {
+            (false, false) => DataStatus::NoData,
+            (true, false) => DataStatus::HasValue,
+            (false, true) => DataStatus::HasDescendants,
+            (true, true) => DataStatus::Both,
+        };
+
+        Ok(status)
     }
 
     /// Returns the next full key in lexicographic order (MUMPS `$QUERY`).
     ///
     /// Unlike `$ORDER` which returns the next subscript at a level, `$QUERY`
-    /// returns the complete path to the next node with a value.
-    ///
-    /// Always reads committed state. Transaction context for metadata only.
+    /// returns the complete path to the next node with a value: the leftmost
+    /// key when `after` is `None`, and otherwise the smallest key strictly
+    /// greater than `after`.
     ///
     /// # Examples
     ///
     /// ```ignore
-    /// let next_key = btree.query_at(root, Some(&key), None).await?;
+    /// let next_key = btree.query_at(root, Some(&key)).await?;
     /// ```
     pub(crate) async fn query_at(
         &self,
         root: NodeId,
         after: Option<&Key>,
-        _: Option<&crate::TransactionContext>,
     ) -> Result<Option<Key>> {
-        // NOTE: Snapshot isolation at Transaction layer (merges write buffer
-        // with committed state).
-        self.query_internal(root, after).await
+        match after {
+            None => self.find_leftmost_entry(root).await,
+            Some(key) => self.find_successor_entry(root, key).await,
+        }
+        .map(|o| o.map(|(k, _)| k))
     }
 
     /// Returns the next subscript at a specific level (MUMPS `$ORDER`).
@@ -713,10 +748,12 @@ impl BTree {
     /// Unlike `$QUERY` which returns the full key path, `$ORDER` returns just
     /// the next subscript value at the level defined by `prefix`.
     ///
-    /// Always reads committed state. Transaction context for metadata only.
-    ///
     /// The `prefix` is the parent key path defining the level to iterate;
     /// `after` is the `Subscript` to start after, or `None` to get the first.
+    /// The next subscript is the one at `prefix.len()` of the first key
+    /// under `prefix` after `prefix` itself, or after `prefix + [after]`
+    /// and all of its descendants. One seek finds it, so the cost does
+    /// not depend on how many keys lie under `prefix + [after]`.
     ///
     /// # Examples
     ///
@@ -726,53 +763,111 @@ impl BTree {
     ///   [1, "B"] = ...
     ///   [2, "C"] = ...
     ///
-    /// order_at(root, [], None)       → Some(1)    ; first subscript at root
-    /// order_at(root, [], Some(1))    → Some(2)    ; next subscript at root
-    /// order_at(root, [1], None)      → Some("A")  ; first subscript under [1]
-    /// order_at(root, [1], Some("A")) → Some("B")  ; next subscript under [1]
-    /// order_at(root, [1], Some("B")) → None       ; no more under [1]
+    /// order_at(root, [], None)       -> Some(1)    ; first subscript at root
+    /// order_at(root, [], Some(1))    -> Some(2)    ; next subscript at root
+    /// order_at(root, [1], None)      -> Some("A")  ; first subscript under [1]
+    /// order_at(root, [1], Some("A")) -> Some("B")  ; next subscript under [1]
+    /// order_at(root, [1], Some("B")) -> None       ; no more under [1]
     /// ```
     pub(crate) async fn order_at(
         &self,
         root: NodeId,
         prefix: &Key,
         after: Option<&Subscript>,
-        _: Option<&crate::TransactionContext>,
     ) -> Result<Option<Subscript>> {
-        self.order_internal(root, prefix, after).await
+        let skip = after.map(|s| {
+            let mut k = prefix.clone();
+            k.push(s.clone());
+            k
+        });
+        let to = match &skip {
+            Some(k) => Seek::Past(k),
+            None => Seek::At(prefix),
+        };
+
+        let mut cur = Cursor::seek(self, root, to).await?;
+        let next = match cur.advance().await? {
+            Some((k, _)) if k == *prefix => cur.advance().await?,
+            other => other,
+        };
+
+        Ok(next
+            .filter(|(k, _)| k.starts_with(prefix))
+            .and_then(|(k, _)| k.get(prefix.len()).cloned()))
     }
 
-    /// Creates a stream of key-value pairs from the tree (RUMPS `$COLLECT`).
+    /// Creates a stream of the entries of the tree at `root` (RUMPS
+    /// `$COLLECT`).
     ///
     /// This is a RUMPS extension (not in traditional MUMPS) that provides
     /// stream-based iteration over tree entries.
     ///
-    /// Always reads committed state. Transaction context for metadata only.
-    pub(crate) fn collect_at(
+    /// Uses a `Cursor` for `O(1)` amortized iteration instead of per-entry
+    /// root-to-leaf descent. The `Scan` controls direction, range bounds,
+    /// and the initial seek target. A forward scan with `past` set starts
+    /// after `past` and all of its descendants instead of at its start
+    /// bound, in one descent, so a caller that skips a subtree reads none
+    /// of its entries. No bound on a `Scan` can express that start when the
+    /// last subscript of `past` has no successor.
+    pub(crate) fn entries_at(
         &self,
         root: NodeId,
         scan: Scan,
-        _: Option<&crate::TransactionContext>,
+        past: Option<Key>,
     ) -> impl Stream<Item = Result<(Key, Value)>> + Send + '_ {
-        self.collect_internal(root, scan, None)
-    }
+        let args = Arc::new((scan, past));
 
-    /// Creates a forward stream of the entries after `key` and all of its
-    /// descendants, up to `end`.
-    ///
-    /// The cursor seeks past the subtree of `key` in one descent, so a
-    /// caller that skips a subtree reads none of its entries.
-    pub(crate) fn collect_past_at(
-        &self,
-        root: NodeId,
-        key: Key,
-        end: Bound<Key>,
-    ) -> impl Stream<Item = Result<(Key, Value)>> + Send + '_ {
-        self.collect_internal(
-            root,
-            Scan::forward((Bound::Unbounded, end)),
-            Some(key),
-        )
+        futures::stream::unfold(CollectState::NeedSeek, move |state| {
+            let args = Arc::clone(&args);
+
+            async move {
+                let (scan, past) = &*args;
+                match state {
+                    CollectState::Done => None,
+                    CollectState::NeedSeek => {
+                        let near = match scan.dir() {
+                            Dir::Forward => scan.bounds().start(),
+                            Dir::Reverse => scan.bounds().end(),
+                        };
+                        let to = match (near, past) {
+                            (_, Some(p)) => Seek::Past(p),
+                            (Bound::Unbounded, None) => Seek::Edge,
+                            (Bound::Included(k) | Bound::Excluded(k), None) => {
+                                Seek::At(k)
+                            }
+                        };
+
+                        let res = match scan.dir() {
+                            Dir::Forward => Cursor::seek(self, root, to).await,
+                            Dir::Reverse => {
+                                Cursor::seek_back(self, root, to).await
+                            }
+                        };
+
+                        match res {
+                            Err(e) => Some((Err(e), CollectState::Done)),
+                            Ok(mut cur) => Self::scan_advance(&mut cur, scan)
+                                .await
+                                .map(|item| match item {
+                                    Ok(v) => (
+                                        Ok(v),
+                                        CollectState::Scanning(Box::new(cur)),
+                                    ),
+                                    Err(e) => (Err(e), CollectState::Done),
+                                }),
+                        }
+                    }
+                    CollectState::Scanning(mut cur) => {
+                        Self::scan_advance(&mut cur, scan).await.map(|item| {
+                            match item {
+                                Ok(v) => (Ok(v), CollectState::Scanning(cur)),
+                                Err(e) => (Err(e), CollectState::Done),
+                            }
+                        })
+                    }
+                }
+            }
+        })
     }
 }
 
@@ -855,6 +950,10 @@ impl BTree {
     /// Returns the number of nodes that were deallocated. After this call,
     /// the `root` `NodeId` is invalid and must not be used.
     ///
+    /// Each step frees one level of the tree and yields the number of nodes
+    /// it freed, carrying the next level as the stream's state, so the walk
+    /// keeps no frontier of its own.
+    ///
     /// # Examples
     ///
     /// ```ignore
@@ -862,17 +961,8 @@ impl BTree {
     /// println!("Freed {} nodes", freed);
     /// ```
     pub(crate) async fn delete_tree(&self, root: NodeId) -> Result<usize> {
-        self.delete_subtree(root).await
-    }
-
-    /// Deletes a subtree rooted at `node_id`, deallocating all nodes.
-    ///
-    /// Each step frees one level of the subtree and yields the number of
-    /// nodes it freed, carrying the next level as the stream's state, so
-    /// the walk keeps no frontier of its own.
-    async fn delete_subtree(&self, node_id: NodeId) -> Result<usize> {
         futures::stream::try_unfold(
-            vec![node_id],
+            vec![root],
             |batch: Vec<NodeId>| async move {
                 if batch.is_empty() {
                     Ok(None)
@@ -1401,68 +1491,6 @@ enum CollectState<'a> {
 
 /// Private utilities for B-tree operations
 impl BTree {
-    /// Internal GET that returns the `Arc<Value>` stored in the node, so a
-    /// caller that only inspects the value does not clone it.
-    pub(crate) async fn get_internal(
-        &self,
-        root: NodeId,
-        key: &Key,
-    ) -> Result<Option<Arc<Value>>> {
-        self.search_from_node(root, key).await
-    }
-
-    /// Internal KILL operation that deletes a key and all its descendants.
-    ///
-    /// Returns the new root `NodeId`, or `None` if the tree became empty
-    /// after the deletion.
-    ///
-    /// Implements MUMPS `KILL` semantics via single-pass subtree drop.
-    ///
-    /// The root and every node the kill changes are owned by `ctx`,
-    /// shadowing the ones it does not own yet, so the tree at `root` is
-    /// never modified.
-    ///
-    /// # Algorithm
-    ///
-    /// A single top-down walk (`remove_prefix_range`) that exploits the fact
-    /// that prefix-matching keys form a **contiguous range** in the B-tree's
-    /// sorted key space:
-    ///
-    /// 1. At each internal node, identify matching keys `[start, end)`.
-    /// 2. Children `c[start+1..end]` lie entirely within the range; retire
-    ///    their whole subtrees with `ApplyCtx::retire_subtree`, which reads
-    ///    none of their nodes (no per-key work).
-    /// 3. The two **boundary** children `c[start]` and `c[end]` may partially
-    ///    overlap the range; own them and descend into them (iterative
-    ///    explicit stack).
-    /// 4. At leaves, batch-drain the matching slice in one operation.
-    /// 5. On the way back up (`Fixup`), merge the two boundary children
-    ///    (separators between them were removed) and rebalance.
-    ///
-    /// Complexity: O(height * t) individual key removals for the boundary
-    /// nodes at each level, plus one retirement per interior child. The
-    /// bulk of the keys (those inside interior subtrees) are never
-    /// individually traversed, and the nodes holding them are never read.
-    ///
-    /// After removal, `shrink_root_chain` collapses any empty root chain.
-    /// Nothing outside the removed range is looked up or written: keys that
-    /// only have descendants have no entry, so no other entry can depend on
-    /// what the kill removed.
-    async fn kill_internal(
-        &self,
-        ctx: &mut ApplyCtx,
-        root: NodeId,
-        key: &Key,
-    ) -> Result<Option<NodeId>> {
-        let r = ctx.own_root(self, root).await?;
-
-        if self.remove_prefix_range(ctx, r, key).await? {
-            self.shrink_root_chain(ctx, r).await
-        } else {
-            Ok(Some(r))
-        }
-    }
-
     /// Removes all keys matching `prefix` from the subtree rooted at the
     /// owned node `node_id`. Returns whether it removed any key.
     ///
@@ -1948,91 +1976,6 @@ impl BTree {
         }
     }
 
-    /// Internal DATA operation returning MUMPS `$DATA` status.
-    ///
-    /// The value comes from the entry at `key`. Descendants are derived: a
-    /// key sorts before all of its descendants, with no other key between
-    /// them, so `key` has descendants if and only if the smallest stored key
-    /// greater than it starts with it. Both are read from `root`.
-    ///
-    /// - `NoData` (0): `key` has neither a value nor descendants
-    /// - `HasValue` (1): `key` has a value but no descendants
-    /// - `HasDescendants` (10): `key` has descendants but no value
-    /// - `Both` (11): `key` has both a value and descendants
-    async fn data_internal(
-        &self,
-        root: NodeId,
-        key: &Key,
-    ) -> Result<DataStatus> {
-        // Two independent descents of the same root, so they overlap
-        let (val, succ) = try_join!(
-            self.get_internal(root, key),
-            self.find_successor_entry(root, key)
-        )?;
-
-        let desc = succ.is_some_and(|(k, _)| k.starts_with(key));
-
-        let status = match (val.is_some(), desc) {
-            (false, false) => DataStatus::NoData,
-            (true, false) => DataStatus::HasValue,
-            (false, true) => DataStatus::HasDescendants,
-            (true, true) => DataStatus::Both,
-        };
-
-        Ok(status)
-    }
-
-    /// Internal QUERY operation returning the next full key in lexicographic order.
-    ///
-    /// # Algorithm
-    ///
-    /// 1. If `after` is `None`, return the leftmost (smallest) key
-    /// 2. Otherwise, find the smallest key strictly greater than `after`
-    async fn query_internal(
-        &self,
-        root: NodeId,
-        after: Option<&Key>,
-    ) -> Result<Option<Key>> {
-        match after {
-            None => self.find_leftmost_entry(root).await,
-            Some(key) => self.find_successor_entry(root, key).await,
-        }
-        .map(|o| o.map(|(k, _)| k))
-    }
-
-    /// Internal ORDER operation returning the next subscript at a level.
-    ///
-    /// The next subscript is the one at `prefix.len()` of the first key
-    /// under `prefix` after `prefix` itself, or after `prefix + [after]`
-    /// and all of its descendants. One seek finds it, so the cost does
-    /// not depend on how many keys lie under `prefix + [after]`.
-    async fn order_internal(
-        &self,
-        root: NodeId,
-        prefix: &Key,
-        after: Option<&Subscript>,
-    ) -> Result<Option<Subscript>> {
-        let skip = after.map(|s| {
-            let mut k = prefix.clone();
-            k.push(s.clone());
-            k
-        });
-        let to = match &skip {
-            Some(k) => Seek::Past(k),
-            None => Seek::At(prefix),
-        };
-
-        let mut cur = Cursor::seek(self, root, to).await?;
-        let next = match cur.advance().await? {
-            Some((k, _)) if k == *prefix => cur.advance().await?,
-            other => other,
-        };
-
-        Ok(next
-            .filter(|(k, _)| k.starts_with(prefix))
-            .and_then(|(k, _)| k.get(prefix.len()).cloned()))
-    }
-
     /// Advances the cursor, skipping entries outside `scan` bounds,
     /// and returns the next in-bounds entry. `None` signals exhaustion
     /// or early termination.
@@ -2081,74 +2024,6 @@ impl BTree {
         }
 
         found
-    }
-
-    /// Internal COLLECT operation returning a stream of key-value pairs.
-    ///
-    /// Uses a `Cursor` for `O(1)` amortized iteration instead of per-entry
-    /// root-to-leaf descent. The `Scan` controls direction, range bounds,
-    /// and the initial seek target. A forward scan with `past` set starts
-    /// after `past` and all of its descendants instead of at its start
-    /// bound.
-    fn collect_internal(
-        &self,
-        root: NodeId,
-        scan: Scan,
-        past: Option<Key>,
-    ) -> impl Stream<Item = Result<(Key, Value)>> + Send + '_ {
-        let args = Arc::new((scan, past));
-
-        futures::stream::unfold(CollectState::NeedSeek, move |state| {
-            let args = Arc::clone(&args);
-
-            async move {
-                let (scan, past) = &*args;
-                match state {
-                    CollectState::Done => None,
-                    CollectState::NeedSeek => {
-                        let near = match scan.dir() {
-                            Dir::Forward => scan.bounds().start(),
-                            Dir::Reverse => scan.bounds().end(),
-                        };
-                        let to = match (near, past) {
-                            (_, Some(p)) => Seek::Past(p),
-                            (Bound::Unbounded, None) => Seek::Edge,
-                            (Bound::Included(k) | Bound::Excluded(k), None) => {
-                                Seek::At(k)
-                            }
-                        };
-
-                        let res = match scan.dir() {
-                            Dir::Forward => Cursor::seek(self, root, to).await,
-                            Dir::Reverse => {
-                                Cursor::seek_back(self, root, to).await
-                            }
-                        };
-
-                        match res {
-                            Err(e) => Some((Err(e), CollectState::Done)),
-                            Ok(mut cur) => Self::scan_advance(&mut cur, scan)
-                                .await
-                                .map(|item| match item {
-                                    Ok(v) => (
-                                        Ok(v),
-                                        CollectState::Scanning(Box::new(cur)),
-                                    ),
-                                    Err(e) => (Err(e), CollectState::Done),
-                                }),
-                        }
-                    }
-                    CollectState::Scanning(mut cur) => {
-                        Self::scan_advance(&mut cur, scan).await.map(|item| {
-                            match item {
-                                Ok(v) => (Ok(v), CollectState::Scanning(cur)),
-                                Err(e) => (Err(e), CollectState::Done),
-                            }
-                        })
-                    }
-                }
-            }
-        })
     }
 
     /// Finds the leftmost (smallest) entry in the subtree, returning its key
@@ -2454,17 +2329,20 @@ impl BTree {
         }
     }
 
-    /// Recursively search for a key starting from the given node.
+    /// Searches for `key` in the subtree rooted at `node_id`, descending one
+    /// node at a time.
     ///
     /// Returns the `Arc<Value>` stored in the node, so finding a key does
     /// not clone its value.
     ///
     /// # Algorithm
     ///
-    /// Uses binary search to find the key position:
-    /// - If exact match found (`Ok(pos)`): Return the value at that position
-    /// - If not found (`Err(pos)`) and leaf node: Key doesn't exist, return `None`
-    /// - If not found (`Err(pos)`) and internal node: Recurse to child at `pos`
+    /// Binary searches each node on the path for the key position:
+    /// - If exact match found (`Ok(pos)`): return the value at that position
+    /// - If not found (`Err(pos)`) and leaf node: the key does not exist,
+    ///   return `None`
+    /// - If not found (`Err(pos)`) and internal node: descend into the child
+    ///   at `pos`
     ///
     /// The `Err(pos)` from `binary_search` indicates where the key would be
     /// inserted, which corresponds to the correct child pointer to follow.
@@ -2472,10 +2350,9 @@ impl BTree {
     /// # Examples
     ///
     /// ```ignore
-    /// // Internal use only
     /// let result = btree.search_from_node(root_id, &key).await?;
     /// ```
-    async fn search_from_node(
+    pub(crate) async fn search_from_node(
         &self,
         node_id: NodeId,
         key: &Key,

@@ -55,6 +55,5 @@ pub use page::DirtyPageStats;
 pub use rumps_types::{DataStatus, Increment, Result};
 pub use transaction::{
     ConflictStrategy, IsolationLevel, Transaction, TransactionBuilder,
-    TransactionContext,
 };
 pub use wal::{SyncMode, WalWriterConfig};
