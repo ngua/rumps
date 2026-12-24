@@ -19,6 +19,8 @@ thiserror = { workspace = true }
 tar = "0.4"
 tokio = { workspace = true }
 libc = "0.2"
+arc-swap = "1.9"
+imbl = "7.1"
 
 [dev-dependencies]
 criterion = { workspace = true }

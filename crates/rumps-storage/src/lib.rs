@@ -42,6 +42,7 @@ pub(crate) mod error;
 pub(crate) mod node;
 pub(crate) mod page;
 pub(crate) mod transaction;
+pub(crate) mod version;
 pub(crate) mod wal;
 
 pub use btree::BTreeStats;

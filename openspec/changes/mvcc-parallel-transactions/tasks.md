@@ -44,8 +44,8 @@ This group deletes the prefix entries and every function that maintains them, be
 
 ## 5. Versions and pins
 
-- [ ] 5.1 Add the `arc-swap` and `imbl` dependencies
-- [ ] 5.2 Add `Version { ts, seq, roots: imbl::OrdMap<Name, NodeId>, next: OnceLock<Arc<Version>>, garbage }` with an iterative `Drop` that sends garbage to the reclaimer, releases the run of successors it was the last holder of, and records the oldest pinned timestamp
+- [x] 5.1 Add the `arc-swap` and `imbl` dependencies
+- [x] 5.2 Add `Version { ts, seq, roots: imbl::OrdMap<Name, NodeId>, next: OnceLock<Arc<Version>>, garbage }` with an iterative `Drop` that sends garbage to the reclaimer, releases the run of successors it was the last holder of, and records the oldest pinned timestamp
 - [ ] 5.3 Replace `Database::roots` with `ArcSwap<Version>`; build the initial version from the registry at open; remove the lazy registry lookup from `get_root`
 - [ ] 5.4 Pin per call in `Database::get`, `data`, `order` and `query`; move the pin into the state of the `collect` and `collect_past` streams, and drop it when the stream moves to `CollectState::Done`; give `Transaction::collect` streams their own clone of the transaction's `Arc<Version>`; keep every return type apart from the item type, boxed and `Unpin`
 - [ ] 5.5 Replace `Snapshot` with the pinned `Arc<Version>` taken in `TransactionBuilder::start`; set `start_timestamp` from its `ts`; route all transaction reads through it rather than through `Database`
