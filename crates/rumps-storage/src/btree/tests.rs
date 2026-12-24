@@ -1,6 +1,9 @@
 #[cfg(test)]
 #[allow(clippy::module_inception, reason = "`btree::tests` is a test file")]
 pub(crate) mod tests {
+    use std::cell::Cell;
+    use std::collections::{BTreeMap, HashSet};
+    use std::iter;
     use std::sync::Arc;
 
     use futures::{StreamExt, TryStreamExt, future};
@@ -44,6 +47,38 @@ pub(crate) mod tests {
             depths.iter().all(|d| Some(d) == depths.first()),
             "leaves at depths `{depths:?}`; {at}"
         );
+    }
+
+    /// The `NodeId`s of every node of the tree at `root`.
+    async fn reachable(bt: &BTree, root: NodeId) -> HashSet<NodeId> {
+        let mut stack = vec![root];
+        let mut seen = HashSet::new();
+
+        while let Some(id) = stack.pop() {
+            seen.insert(id);
+            stack.extend(bt.load_node(id).await.unwrap().children.iter());
+        }
+
+        seen
+    }
+
+    /// Every entry of the tree at `root`, in key order.
+    async fn entries(bt: &BTree, root: NodeId) -> Vec<(Key, Value)> {
+        bt.entries_at(root, Scan::from(None), None)
+            .try_collect()
+            .await
+            .unwrap()
+    }
+
+    /// A tree of `n` keys `[0]..[n]`, each set to its own number, deep
+    /// enough to have internal nodes.
+    async fn tree(bt: &BTree, n: i64) -> NodeId {
+        let r = bt.create_tree().await.unwrap();
+        futures::stream::iter(0..n)
+            .fold(r, |r, i| async move {
+                bt.set_at(r, &key![i], value!(i)).await.unwrap()
+            })
+            .await
     }
 
     #[test]
@@ -456,6 +491,54 @@ pub(crate) mod tests {
         // Freed with the apply, the page is the next one handed out
         let mut after = ApplyCtx::default();
         assert_eq!(after.create(&btree, Node::new_leaf()).await.unwrap(), id);
+    }
+
+    /// A write path cannot change a node the apply did not create: each
+    /// attempt fails, shadows and retires nothing, and leaves the published
+    /// node as it was.
+    #[tokio::test]
+    async fn mutating_an_unowned_node_fails() {
+        let bt = BTreeBuilder::default().min_degree(2).build().unwrap();
+        let r = tree(&bt, 10).await;
+        let before = (*bt.load_node(r).await.unwrap()).clone();
+        let child = before.children.first().copied().unwrap();
+        let mut ctx = ApplyCtx::default();
+
+        assert!(matches!(
+            ctx.modify(r),
+            Err(StorageError::InvalidOperation(_))
+        ));
+        assert!(matches!(
+            ctx.own_child(&bt, r, 0).await,
+            Err(StorageError::InvalidOperation(_))
+        ));
+        assert!(matches!(
+            bt.split_child(&mut ctx, r, 0, child).await,
+            Err(StorageError::InvalidOperation(_))
+        ));
+
+        assert!(ctx.owned.is_empty());
+        assert!(ctx.retired.is_empty());
+        assert!(ctx.freed.is_empty());
+        assert_eq!(*bt.load_node(r).await.unwrap(), before);
+
+        // An owned parent is no help: the child the split reads must be
+        // owned too, and the parent keeps the children it had. The copy is
+        // the only node the apply owns, so the split made none of its own
+        let copy = ctx.own_root(&bt, r).await.unwrap();
+        let split = bt.split_child(&mut ctx, copy, 0, child).await;
+
+        assert!(
+            matches!(
+                &split,
+                Err(StorageError::InvalidOperation(m))
+                    if m.contains("is not owned by the apply")
+            ),
+            "{split:?}"
+        );
+        assert_eq!(ctx.owned.keys().copied().collect::<Vec<_>>(), vec![copy]);
+        assert_eq!(*ctx.read_owned(copy).unwrap(), before);
+        assert_eq!(*bt.load_node(r).await.unwrap(), before);
     }
 
     #[cfg(test)]
@@ -878,17 +961,6 @@ pub(crate) mod tests {
     mod apply_tests {
         use super::*;
 
-        /// A tree of `n` keys `[0]..[n]`, each set to its own number, deep
-        /// enough to have internal nodes.
-        async fn tree(bt: &BTree, n: i64) -> NodeId {
-            let r = bt.create_tree().await.unwrap();
-            futures::stream::iter(0..n)
-                .fold(r, |r, i| async move {
-                    bt.set_at(r, &key![i], value!(i)).await.unwrap()
-                })
-                .await
-        }
-
         #[tokio::test]
         async fn sets_into_an_empty_tree() {
             let bt = BTreeBuilder::default().build().unwrap();
@@ -1057,6 +1129,279 @@ pub(crate) mod tests {
 
             // The retired root is still allocated and reads as before
             assert_eq!(bt.get_at(r, &key![7]).await.unwrap(), Some(value!(7)));
+        }
+
+        /// An apply that replaces, kills and inserts, splitting and merging
+        /// on the way, leaves the root it started from reading exactly what
+        /// it read before, while the new root reads the result.
+        #[tokio::test]
+        async fn old_root_keeps_its_contents() {
+            let bt = BTreeBuilder::default().min_degree(2).build().unwrap();
+            let r = tree(&bt, 40).await;
+            let old = entries(&bt, r).await;
+
+            let ops: Vec<_> = [
+                (key![1], Op::Set(value!("new"))),
+                (key![5], Op::Kill),
+                (key![7, 1], Op::Set(value!("x"))),
+            ]
+            .into_iter()
+            .chain((10..30).map(|i| (key![i], Op::Kill)))
+            .chain((100..120).map(|i| (key![i], Op::Set(value!(i)))))
+            .collect();
+            let mut want: BTreeMap<Key, Value> = old.iter().cloned().collect();
+            ops.iter().for_each(|(k, op)| match op {
+                Op::Set(v) => {
+                    want.insert(k.clone(), v.clone());
+                }
+                Op::Kill => want.retain(|w, _| !w.starts_with(k)),
+            });
+
+            let mut ctx = ApplyCtx::default();
+            let n = bt.apply(Some(r), ops, &mut ctx).await.unwrap().unwrap();
+
+            // However many of the operations changed a node, it was copied
+            // once: a second copy would shadow the original again and retire
+            // it a second time
+            let gone: HashSet<&Garbage> = ctx.retired.iter().collect();
+            assert_eq!(gone.len(), ctx.retired.len());
+            ctx.finish(&bt).await.unwrap();
+
+            assert_eq!(entries(&bt, r).await, old);
+            assert_eq!(bt.get_at(r, &key![1]).await.unwrap(), Some(value!(1)));
+            assert_eq!(
+                bt.get_at(n, &key![1]).await.unwrap(),
+                Some(value!("new"))
+            );
+            assert_eq!(
+                entries(&bt, n).await,
+                want.into_iter().collect::<Vec<_>>()
+            );
+            assert_valid(&bt, r, "the root the apply started from").await;
+            assert_valid(&bt, n, "the root the apply returned").await;
+        }
+
+        /// `1000` sets into one leaf copy that leaf and its parent once
+        /// each, not once per set, and the leaf's sibling is shared.
+        #[tokio::test]
+        async fn thousand_keys_into_one_leaf_copy_its_path_once() {
+            // A leaf of a tree of minimum degree `1000` holds up to `1999`
+            // keys, so the left leaf of the two that `2000` keys split into
+            // takes `1000` more without splitting
+            let bt = BTreeBuilder::default().min_degree(1000).build().unwrap();
+            let mut ctx = ApplyCtx::default();
+            let init = (0..2000).map(|i| (key![i], Op::Set(value!(i))));
+            let r = bt.apply(None, init, &mut ctx).await.unwrap().unwrap();
+            ctx.finish(&bt).await.unwrap();
+
+            let top = bt.load_node(r).await.unwrap();
+            assert_eq!(top.children.len(), 2);
+            let leaf = top.children.first().copied().unwrap();
+            assert!(bt.load_node(leaf).await.unwrap().is_leaf);
+
+            // Every `[0, j]` sorts between `[0]` and `[1]`, in the left leaf
+            let ops = (0..1000).map(|j| (key![0, j], Op::Set(value!(j))));
+            let at = u64::from(bt.allocator.peek_next().await);
+            let mut ctx = ApplyCtx::default();
+            let n = bt.apply(Some(r), ops, &mut ctx).await.unwrap().unwrap();
+
+            let allocs = u64::from(bt.allocator.peek_next().await) - at;
+            assert_eq!(allocs, 2);
+            assert_eq!(ctx.owned.len(), 2);
+            assert_eq!(
+                ctx.retired,
+                vec![Garbage::Node(r), Garbage::Node(leaf)]
+            );
+            assert!(ctx.freed.is_empty());
+            ctx.finish(&bt).await.unwrap();
+
+            let new = bt.load_node(n).await.unwrap();
+            let copy = new.children.first().copied().unwrap();
+            assert_ne!(copy, leaf);
+            assert_eq!(bt.load_node(copy).await.unwrap().keys.len(), 1999);
+            assert_eq!(new.children.get(1), top.children.get(1));
+        }
+
+        /// A set replaces only the nodes on its path, each with its copy;
+        /// every other node of the old tree is shared under the new root
+        /// with the `NodeId` it had.
+        #[tokio::test]
+        async fn untouched_subtrees_keep_their_node_ids() {
+            let bt = BTreeBuilder::default().min_degree(2).build().unwrap();
+            let r = tree(&bt, 200).await;
+
+            let mut depth = 1;
+            let mut id = r;
+            while let Some(c) =
+                bt.load_node(id).await.unwrap().children.first().copied()
+            {
+                id = c;
+                depth += 1;
+            }
+            assert!(depth > 2);
+
+            let ops = [(key![150, 1], Op::Set(value!("x")))];
+            let mut ctx = ApplyCtx::default();
+            let n = bt.apply(Some(r), ops, &mut ctx).await.unwrap().unwrap();
+            let owned: HashSet<NodeId> = ctx.owned.keys().copied().collect();
+            let retired: HashSet<NodeId> = ctx
+                .retired
+                .iter()
+                .map(|g| match g {
+                    Garbage::Node(id) => *id,
+                    Garbage::Subtree(id) => panic!("a set retired {id:?}"),
+                })
+                .collect();
+            ctx.finish(&bt).await.unwrap();
+
+            let (old, new) = (reachable(&bt, r).await, reachable(&bt, n).await);
+            assert_eq!(retired.len(), depth);
+            assert_eq!(
+                old.difference(&new).copied().collect::<HashSet<_>>(),
+                retired
+            );
+            assert_eq!(
+                new.difference(&old).copied().collect::<HashSet<_>>(),
+                owned
+            );
+        }
+
+        /// The nodes an apply owns stay out of the node cache while it
+        /// runs, and all of them enter it as dirty nodes when it finishes.
+        #[tokio::test]
+        async fn owned_nodes_enter_the_cache_when_the_apply_finishes() {
+            let dir = tempfile::tempdir().unwrap();
+            let disk = Arc::new(
+                engine::Disk::create(
+                    dir.path(),
+                    engine::StorageConfig::default(),
+                    2,
+                    None,
+                )
+                .await
+                .unwrap(),
+            );
+            let bt = BTreeBuilder::default()
+                .min_degree(2)
+                .storage(Arc::clone(&disk))
+                .build()
+                .unwrap();
+            let r = tree(&bt, 30).await;
+
+            let ops = iter::once((key![3], Op::Set(value!("new"))))
+                .chain((100..120).map(|i| (key![i], Op::Set(value!(i)))));
+            let mut ctx = ApplyCtx::default();
+            bt.apply(Some(r), ops, &mut ctx).await.unwrap();
+
+            let owned: Vec<NodeId> = ctx.owned.keys().copied().collect();
+            assert!(owned.len() > 1);
+            owned
+                .iter()
+                .for_each(|&id| assert!(bt.nodes.get(id).is_none()));
+            let dirty = disk.metadata().await.dirty_pages;
+
+            ctx.finish(&bt).await.unwrap();
+
+            owned
+                .iter()
+                .for_each(|&id| assert!(bt.nodes.get(id).is_some()));
+            assert_eq!(disk.metadata().await.dirty_pages, dirty + owned.len());
+        }
+
+        /// The database runs out of pages partway through an apply that has
+        /// shadowed nodes, created new ones and discarded copies of its own:
+        /// the apply fails with that error, every page it allocated is free
+        /// again, nothing it retired is, and the root it began from reads as
+        /// before.
+        #[tokio::test]
+        async fn injected_failure_frees_what_the_apply_allocated() {
+            let dir = tempfile::tempdir().unwrap();
+            let max = 1000;
+            let cfg = engine::StorageConfig {
+                max_pages: Some(max),
+                ..engine::StorageConfig::default()
+            };
+            let disk = Arc::new(
+                engine::Disk::create(dir.path(), cfg, 2, None)
+                    .await
+                    .unwrap(),
+            );
+            let bt = BTreeBuilder::default()
+                .min_degree(2)
+                .storage(Arc::clone(&disk))
+                .build()
+                .unwrap();
+
+            // A kill of `[1]` in this tree merges copies of its own away, as
+            // `kill_frees_discarded_copies_and_retires_originals` shows
+            let init = [key![0], key![2]]
+                .into_iter()
+                .chain((0..30).map(|i| key![1, i]))
+                .map(|k| (k, Op::Set(value!(1))));
+            let mut ctx = ApplyCtx::default();
+            let r = bt.apply(None, init, &mut ctx).await.unwrap().unwrap();
+            ctx.finish(&bt).await.unwrap();
+            let old = entries(&bt, r).await;
+
+            // The kill alone, to learn how many pages it takes; it shadows
+            // and discards, and its `abort` gives every page back
+            let base = disk.metadata().await.allocated_pages;
+            let mut probe = ApplyCtx::default();
+            bt.apply(Some(r), [(key![1], Op::Kill)], &mut probe)
+                .await
+                .unwrap();
+            assert!(!probe.owned.is_empty());
+            assert!(!probe.freed.is_empty());
+            let killed = disk.metadata().await.allocated_pages - base;
+            probe.abort(&bt).await;
+            assert_eq!(disk.metadata().await.allocated_pages, base);
+
+            // Leave the kill enough pages, and the sets after it too few
+            let spare = killed + 20;
+            futures::stream::iter(0..max - spare - base)
+                .for_each(|_| async {
+                    disk.allocate().await.unwrap();
+                })
+                .await;
+            let before = disk.metadata().await.allocated_pages;
+            assert_eq!(before, max - spare);
+
+            let pulled = Cell::new(0);
+            let ops = iter::once((key![1], Op::Kill))
+                .chain((0..500).map(|i| (key![3, i], Op::Set(value!(i)))))
+                .inspect(|_| pulled.set(pulled.get() + 1));
+            let mut ctx = ApplyCtx::default();
+            let res = bt.apply(Some(r), ops, &mut ctx).await;
+
+            assert!(
+                matches!(res, Err(StorageError::MemoryLimitExceeded { .. })),
+                "{res:?}"
+            );
+            // It failed on a set, after the kill and at least one set
+            assert!(
+                (3..=501).contains(&pulled.get()),
+                "the apply pulled `{}` operations",
+                pulled.get()
+            );
+            assert!(ctx.owned.is_empty());
+            assert!(ctx.retired.is_empty());
+            assert!(ctx.freed.is_empty());
+            assert_eq!(disk.metadata().await.allocated_pages, before);
+            assert_eq!(entries(&bt, r).await, old);
+
+            // The free pages are the `spare` ones the apply allocated: none
+            // holds a node of the old tree, so nothing it retired was freed,
+            // and none of them reached the node cache
+            let nodes = reachable(&bt, r).await;
+            let got: Vec<NodeId> = futures::stream::iter(0..spare)
+                .then(|_| async { disk.allocate().await.unwrap() })
+                .collect()
+                .await;
+            got.iter().for_each(|id| {
+                assert!(!nodes.contains(id), "{id:?}");
+                assert!(bt.nodes.get(*id).is_none(), "{id:?}");
+            });
+            assert!(disk.allocate().await.is_err());
         }
     }
 

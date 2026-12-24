@@ -81,7 +81,7 @@ impl NodeCache {
 
 /// A node that a commit removed from a published tree; it stays allocated
 /// until no reader can reach it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Garbage {
     /// A single node: a shadowed original, a merged away sibling or a
     /// collapsed root.
