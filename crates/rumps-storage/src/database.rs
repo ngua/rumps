@@ -122,7 +122,7 @@ use rumps_types::{
 };
 use tokio::sync::RwLock;
 
-use crate::btree::{BTree, BTreeBuilder, BTreeStats};
+use crate::btree::{ApplyCtx, BTree, BTreeBuilder, BTreeStats, Op};
 use crate::engine::{
     Disk, MetadataPage, Opened, SafeReconfiguration, StorageConfig,
     StorageMetadata, Superblock,
@@ -130,7 +130,9 @@ use crate::engine::{
 use crate::error::StorageError;
 use crate::node::NodeId;
 use crate::page::{self, DirtyPageStats};
-use crate::transaction::{Transaction, TransactionBuilder, TransactionManager};
+use crate::transaction::{
+    Transaction, TransactionBuilder, TransactionId, TransactionManager,
+};
 use crate::wal::{CommittedOp, SyncMode, WalOp, WalRecord};
 
 /// Database providing namespace management over a B-tree.
@@ -1232,51 +1234,32 @@ impl Database {
             })
     }
 
-    /// Sets a value on behalf of a committing transaction.
+    /// Applies `ops`, one transaction's operations on `name`, to the tree of
+    /// `name` in one `BTree::apply`, and installs the root it returns: a new
+    /// root replaces the old one, and a tree the apply emptied loses its
+    /// root.
     ///
-    /// This is the internal version used by `Transaction::commit()`, which
-    /// logs the write before calling it, and which, unlike `Database::set`,
-    /// writes a global.
-    pub(crate) async fn set_with_txn(
+    /// `Transaction::commit` calls it once per name it writes, after logging
+    /// the writes, and recovery once per name of each transaction it
+    /// replays; unlike `Database::set`, it writes globals.
+    pub(crate) async fn apply(
         &self,
         name: &Name,
-        key: &Key,
-        val: Value,
+        ops: impl IntoIterator<Item = (Key, Op)>,
     ) -> crate::error::Result<()> {
-        let root = self.ensure_root(name).await?;
-        let new_root = self.btree.set_at(root, key, val).await?;
+        let root = self.get_root(name).await?;
+        let mut ctx = ApplyCtx::default();
+        let new_root = self.btree.apply(root, ops, &mut ctx).await?;
 
-        if new_root != root {
-            self.update_root(name, new_root).await?;
-        }
+        // The retired garbage is dropped, which leaves its nodes allocated:
+        // readers still read from the live root, so one may be walking them
+        ctx.finish(&self.btree).await?;
 
-        Ok(())
-    }
-
-    /// Kills a key/subtree on behalf of a committing transaction.
-    ///
-    /// This is the internal version used by `Transaction::commit()`, which
-    /// logs the kill of a global as one `WalRecord::Kill` before calling it,
-    /// without reading the subtree it removes.
-    pub(crate) async fn kill_with_txn(
-        &self,
-        name: &Name,
-        key: &Key,
-    ) -> crate::error::Result<()> {
-        let opt_root = self.get_root(name).await?;
-        match opt_root {
-            None => Ok(()),
-            Some(root) => {
-                let opt_new_root = self.btree.kill_at(root, key).await?;
-
-                match opt_new_root {
-                    Some(new_root) if new_root != root => {
-                        self.update_root(name, new_root).await
-                    }
-                    None => self.remove_root(name).await.map(|_| ()),
-                    _ => Ok(()),
-                }
-            }
+        match (root, new_root) {
+            (Some(r), Some(n)) if r == n => Ok(()),
+            (_, Some(n)) => self.update_root(name, n).await,
+            (Some(_), None) => self.remove_root(name).await.map(|_| ()),
+            (None, None) => Ok(()),
         }
     }
 
@@ -1336,56 +1319,45 @@ impl Database {
     ///
     /// This is called during `open()` to bring the database to a consistent
     /// state after a crash or unclean shutdown.
+    ///
+    /// Each transaction is replayed with one `Database::apply` per name it
+    /// wrote, as `Transaction::commit` applied it. A commit logs its records
+    /// as one contiguous batch, so the records of a transaction form one run
+    /// of the log; a transaction whose records were not contiguous would
+    /// only take one apply per run, each still in log order.
     async fn recover(
         &self,
         redo: Vec<CommittedOp>,
     ) -> crate::error::Result<()> {
-        stream::iter(redo.into_iter().map(Ok))
-            .try_for_each(|committed_op| async move {
-                match committed_op.op {
-                    WalOp::Set { name, key, value } => {
-                        // Ensure root exists
-                        let root = self.ensure_root(&name).await?;
+        // The operations of one run of a transaction's records, by name, each
+        // name's in log order
+        struct Run {
+            txn_id: TransactionId,
+            ops: BTreeMap<Name, Vec<(Key, Op)>>,
+        }
 
-                        // Apply set operation
-                        let new_root =
-                            self.btree.set_at(root, &key, value).await?;
-
-                        // Update root if changed
-                        if new_root != root {
-                            self.update_root(&name, new_root).await?;
-                        }
-
-                        Ok(())
-                    }
-                    WalOp::Kill { name, key } => {
-                        let opt_root = self.get_root(&name).await?;
-                        match opt_root {
-                            Some(root) => {
-                                // Apply kill operation
-                                let opt_new_root =
-                                    self.btree.kill_at(root, &key).await?;
-
-                                // Update or remove root
-                                match opt_new_root {
-                                    Some(new_root) if new_root != root => {
-                                        self.update_root(&name, new_root).await
-                                    }
-                                    None => self
-                                        .remove_root(&name)
-                                        .await
-                                        .map(|_| ()),
-                                    _ => Ok(()),
-                                }
-                            }
-                            None => Ok(()), // No root = nothing to kill
-                        }
-                    }
+        let runs = redo.into_iter().fold(Vec::<Run>::new(), |mut runs, c| {
+            let (name, key, op) = match c.op {
+                WalOp::Set { name, key, value } => (name, key, Op::Set(value)),
+                WalOp::Kill { name, key } => (name, key, Op::Kill),
+            };
+            match runs.last_mut() {
+                Some(r) if r.txn_id == c.txn_id => {
+                    r.ops.entry(name).or_default().push((key, op))
                 }
-            })
-            .await?;
+                _ => runs.push(Run {
+                    txn_id: c.txn_id,
+                    ops: BTreeMap::from([(name, vec![(key, op)])]),
+                }),
+            }
+            runs
+        });
 
-        Ok(())
+        stream::iter(runs.into_iter().flat_map(|r| r.ops).map(Ok))
+            .try_for_each(
+                |(name, ops)| async move { self.apply(&name, ops).await },
+            )
+            .await
     }
 
     /// Looks up the root `NodeId` for a variable name.
@@ -4148,7 +4120,6 @@ mod tests {
         use tempfile::TempDir;
 
         use super::*;
-        use crate::transaction::TransactionId;
         use crate::wal::{WalReader, WalWriterConfig};
 
         /// A kill of a `10^5` entry subtree is logged as exactly one `Kill`

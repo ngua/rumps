@@ -6,7 +6,7 @@ use std::{future, mem};
 
 use dashmap::DashMap;
 use futures::stream::FuturesUnordered;
-use futures::{Stream, StreamExt, TryStreamExt, try_join};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt, try_join};
 use rumps_types::{DataStatus, Dir, Key, Scan, Subscript, Value};
 use smallvec::SmallVec;
 #[cfg(feature = "debug")]
@@ -82,7 +82,7 @@ impl NodeCache {
 /// A node that a commit removed from a published tree; it stays allocated
 /// until no reader can reach it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Garbage {
+pub(crate) enum Garbage {
     /// A single node: a shadowed original, a merged away sibling or a
     /// collapsed root.
     Node(NodeId),
@@ -103,7 +103,7 @@ enum Garbage {
 /// Owned nodes stay out of the node cache until `finish`, so the cache only
 /// ever holds nodes that can no longer be mutated.
 #[derive(Debug, Default)]
-struct ApplyCtx {
+pub(crate) struct ApplyCtx {
     /// The nodes this apply created or shadowed, which it may mutate.
     owned: HashMap<NodeId, Node>,
     /// The published nodes and subtrees this apply removed.
@@ -277,7 +277,7 @@ impl ApplyCtx {
     /// `delete_tree` gathers: an apply discards only copies it made itself,
     /// which its boundary paths bound, so there are too few of them to be
     /// worth batching.
-    async fn finish(self, tree: &BTree) -> Result<Vec<Garbage>> {
+    pub(crate) async fn finish(self, tree: &BTree) -> Result<Vec<Garbage>> {
         futures::stream::iter(self.freed)
             .map(Ok)
             .try_for_each(|id| tree.allocator.deallocate(id))
@@ -290,6 +290,42 @@ impl ApplyCtx {
 
         Ok(self.retired)
     }
+
+    /// Ends a failed apply, the other way around from `finish`: the pages
+    /// of every node it created are freed, the ones it still owns and the
+    /// ones it discarded alike, no node enters the node cache, and nothing
+    /// it retired is freed.
+    ///
+    /// No published version can reach a node the apply created, since a
+    /// node is shadowed only after its parent and the root the apply
+    /// returns is never installed, while every node it retired is still
+    /// reachable from the root it started from, which therefore keeps its
+    /// contents.
+    ///
+    /// Every page is freed even when freeing another one fails, and those
+    /// failures are dropped: the caller reports the error that failed the
+    /// apply, never one from cleaning up after it, and a page that could
+    /// not be freed is only leaked.
+    async fn abort(self, tree: &BTree) {
+        futures::stream::iter(self.owned.into_keys().chain(self.freed))
+            .for_each(|id| tree.allocator.deallocate(id).map(drop))
+            .await
+    }
+}
+
+/// One operation of an apply, on the key it is paired with.
+///
+/// Neither variant can fail because of what it carries, so every error an
+/// apply returns is an engine failure. Neither looks up or writes any key
+/// but its own, or the ones under it for a `Kill`, so an apply keeps no
+/// state from one operation to the next other than its `ApplyCtx`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Op {
+    /// Inserts the entry at the key, or replaces its value when it exists.
+    Set(Value),
+    /// Removes the entry at the key and every entry whose key starts with
+    /// it.
+    Kill,
 }
 
 /// Statistics tracking for B-tree operations.
@@ -555,6 +591,86 @@ impl BTreeBuilder {
 /// Root-based API - All operations take a `root: NodeId` parameter.
 /// Write operations may return a new root if the tree structure changes.
 impl BTree {
+    /// Applies `ops`, one commit's operations for one name, in the order
+    /// given, to the tree rooted at `root`, or to an empty tree when `root`
+    /// is `None`. Returns the root of the new tree, or `None` when the tree
+    /// became empty.
+    ///
+    /// A commit passes its operations in key order, with a `Kill` before a
+    /// `Set` at the same key; the write buffer holds a later write under a
+    /// killed key only when it came after the kill, so key order is the
+    /// order in which they happened.
+    ///
+    /// Every node the apply changes is owned by `ctx`, shadowing the ones it
+    /// does not own yet, so the tree at `root` keeps its contents, and a
+    /// node is copied at most once however many operations change it. The
+    /// caller ends an apply that succeeds with `ApplyCtx::finish`. One that
+    /// fails ends itself with `ApplyCtx::abort`, which frees every page it
+    /// allocated and leaves `ctx` empty, and returns its own error.
+    ///
+    /// `ctx` arrives empty, a context of this apply alone: a failure aborts
+    /// the whole of it, which would free the nodes an apply that shared it
+    /// had created and lose the garbage that one retired.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let mut ctx = ApplyCtx::default();
+    /// let ops = [(key![1], Op::Kill), (key![1], Op::Set(value!("a")))];
+    /// let new_root = btree.apply(root, ops, &mut ctx).await?;
+    /// let garbage = ctx.finish(&btree).await?;
+    /// ```
+    pub(crate) async fn apply(
+        &self,
+        root: Option<NodeId>,
+        ops: impl IntoIterator<Item = (Key, Op)>,
+        ctx: &mut ApplyCtx,
+    ) -> Result<Option<NodeId>> {
+        // Each step hands `ctx` on to the next through the fold's state,
+        // since a step's future must own the borrow it mutates through
+        let res = futures::stream::iter(ops.into_iter().map(Ok))
+            .try_fold((root, &mut *ctx), |(r, ctx), (key, op)| async move {
+                let r = match (op, r) {
+                    (Op::Set(v), r) => {
+                        // An empty tree starts as a leaf the apply owns
+                        let r = match r {
+                            Some(r) => r,
+                            None => {
+                                let id =
+                                    ctx.create(self, Node::new_leaf()).await?;
+                                update_stats!(self, |stats| {
+                                    stats.node_count += 1;
+                                    stats.height = 1;
+                                });
+                                id
+                            }
+                        };
+                        Some(self.set_at_node(ctx, r, &key, v).await?)
+                    }
+                    (Op::Kill, Some(r)) => {
+                        let r = ctx.own_root(self, r).await?;
+                        if self.remove_prefix_range(ctx, r, &key).await? {
+                            self.shrink_root_chain(ctx, r).await?
+                        } else {
+                            Some(r)
+                        }
+                    }
+                    (Op::Kill, None) => None,
+                };
+                Ok((r, ctx))
+            })
+            .await
+            .map(|(r, _)| r);
+
+        match res {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                mem::take(ctx).abort(self).await;
+                Err(e)
+            }
+        }
+    }
+
     /// Sets a value at the specified key in the tree rooted at `root`, in an
     /// apply of its own.
     ///
@@ -576,11 +692,18 @@ impl BTree {
         value: Value,
     ) -> Result<NodeId> {
         let mut ctx = ApplyCtx::default();
-        let r = self.set_at_node(&mut ctx, root, key, value).await?;
+        let ops = [(key.clone(), Op::Set(value))];
+        let r = self.apply(Some(root), ops, &mut ctx).await?;
 
         // The retired garbage is dropped, which leaves its nodes allocated:
         // readers still read from the live root, so one may be walking them
-        ctx.finish(self).await.map(|_| r)
+        ctx.finish(self).await?;
+
+        r.ok_or_else(|| {
+            StorageError::InvalidOperation(
+                "A set left its tree empty".to_string(),
+            )
+        })
     }
 
     /// Gets the value at `key` in the tree rooted at `root`.
@@ -652,17 +775,12 @@ impl BTree {
         key: &Key,
     ) -> Result<Option<NodeId>> {
         let mut ctx = ApplyCtx::default();
-        let r = ctx.own_root(self, root).await?;
-
-        let new_root = if self.remove_prefix_range(&mut ctx, r, key).await? {
-            self.shrink_root_chain(&mut ctx, r).await?
-        } else {
-            Some(r)
-        };
+        let ops = [(key.clone(), Op::Kill)];
+        let r = self.apply(Some(root), ops, &mut ctx).await?;
 
         // The retired garbage is dropped, which leaves its nodes allocated:
         // readers still read from the live root, so one may be walking them
-        ctx.finish(self).await.map(|_| new_root)
+        ctx.finish(self).await.map(|_| r)
     }
 
     /// Checks the data status of a node (MUMPS `$DATA`).
@@ -1529,7 +1647,7 @@ impl BTree {
         node_id: NodeId,
         prefix: &Key,
     ) -> Result<bool> {
-        enum Op {
+        enum Step {
             Visit(NodeId),
             Fixup {
                 id: NodeId,
@@ -1541,12 +1659,12 @@ impl BTree {
             },
         }
 
-        let mut stack = vec![Op::Visit(node_id)];
+        let mut stack = vec![Step::Visit(node_id)];
         let mut removed = false;
 
-        while let Some(op) = stack.pop() {
-            match op {
-                Op::Visit(nid) => {
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Visit(nid) => {
                     let (start, n_match, leaf) = {
                         let node = ctx.read(self, nid).await?;
                         let start = node
@@ -1579,7 +1697,7 @@ impl BTree {
                         };
 
                         // LIFO: left visits first, then right, then fixup
-                        stack.push(Op::Fixup {
+                        stack.push(Step::Fixup {
                             id: nid,
                             start,
                             end,
@@ -1588,12 +1706,12 @@ impl BTree {
                             right,
                         });
                         if let Some(rc) = right {
-                            stack.push(Op::Visit(rc));
+                            stack.push(Step::Visit(rc));
                         }
-                        stack.push(Op::Visit(left));
+                        stack.push(Step::Visit(left));
                     }
                 }
-                Op::Fixup {
+                Step::Fixup {
                     id,
                     start,
                     end,

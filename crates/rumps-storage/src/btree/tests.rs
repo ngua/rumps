@@ -875,6 +875,192 @@ pub(crate) mod tests {
     }
 
     #[cfg(test)]
+    mod apply_tests {
+        use super::*;
+
+        /// A tree of `n` keys `[0]..[n]`, each set to its own number, deep
+        /// enough to have internal nodes.
+        async fn tree(bt: &BTree, n: i64) -> NodeId {
+            let r = bt.create_tree().await.unwrap();
+            futures::stream::iter(0..n)
+                .fold(r, |r, i| async move {
+                    bt.set_at(r, &key![i], value!(i)).await.unwrap()
+                })
+                .await
+        }
+
+        #[tokio::test]
+        async fn sets_into_an_empty_tree() {
+            let bt = BTreeBuilder::default().build().unwrap();
+            let ops: Vec<_> =
+                (0..20).map(|i| (key![i], Op::Set(value!(i)))).collect();
+
+            let mut ctx = ApplyCtx::default();
+            let r = bt.apply(None, ops, &mut ctx).await.unwrap().unwrap();
+            ctx.finish(&bt).await.unwrap();
+
+            futures::stream::iter(0..20)
+                .for_each(|i| {
+                    let bt = &bt;
+                    async move {
+                        let v = bt.get_at(r, &key![i]).await.unwrap();
+                        assert_eq!(v, Some(value!(i)));
+                    }
+                })
+                .await;
+            assert_valid(&bt, r, "20 sets into an empty tree").await;
+        }
+
+        #[tokio::test]
+        async fn kill_on_an_empty_tree_is_empty() {
+            let bt = BTreeBuilder::default().build().unwrap();
+            let mut ctx = ApplyCtx::default();
+
+            let r = bt.apply(None, [(key![1], Op::Kill)], &mut ctx).await;
+            assert_eq!(r.unwrap(), None);
+            assert!(ctx.owned.is_empty());
+        }
+
+        /// A `KillSet` reaches the apply as a `Kill` followed by a `Set` at
+        /// its key, and a later write under the key follows both.
+        #[tokio::test]
+        async fn kill_then_set_at_one_key() {
+            let bt = BTreeBuilder::default().build().unwrap();
+            let empty = bt.create_tree().await.unwrap();
+            let r = futures::stream::iter([
+                (key![1], value!("a")),
+                (key![1, 2], value!("b")),
+                (key![1, 3], value!("c")),
+                (key![2], value!("d")),
+            ])
+            .fold(empty, |r, (k, v)| {
+                let bt = &bt;
+                async move { bt.set_at(r, &k, v).await.unwrap() }
+            })
+            .await;
+
+            let ops = [
+                (key![1], Op::Kill),
+                (key![1], Op::Set(value!("new"))),
+                (key![1, 4], Op::Set(value!("x"))),
+            ];
+            let mut ctx = ApplyCtx::default();
+            let n = bt.apply(Some(r), ops, &mut ctx).await.unwrap().unwrap();
+            ctx.finish(&bt).await.unwrap();
+
+            let got = |k: Key| {
+                let bt = &bt;
+                async move { bt.get_at(n, &k).await.unwrap() }
+            };
+            assert_eq!(got(key![1]).await, Some(value!("new")));
+            assert_eq!(got(key![1, 2]).await, None);
+            assert_eq!(got(key![1, 3]).await, None);
+            assert_eq!(got(key![1, 4]).await, Some(value!("x")));
+            assert_eq!(got(key![2]).await, Some(value!("d")));
+            assert_valid(&bt, n, "kill then set at one key").await;
+        }
+
+        /// A `KillSet` whose kill empties the tree, which a transaction
+        /// writes whenever everything a global holds sits under the key it
+        /// kills: the set starts a leaf of its own, and the page of the root
+        /// the kill collapsed is not handed to it, since only `finish` frees
+        /// that one.
+        #[tokio::test]
+        async fn kill_empties_the_tree_then_sets() {
+            let bt = BTreeBuilder::default().build().unwrap();
+            let empty = bt.create_tree().await.unwrap();
+            let r = futures::stream::iter([key![1], key![1, 2], key![1, 3]])
+                .fold(empty, |r, k| {
+                    let bt = &bt;
+                    async move {
+                        bt.set_at(r, &k, value!("old")).await.unwrap()
+                    }
+                })
+                .await;
+
+            let ops = [(key![1], Op::Kill), (key![1], Op::Set(value!("new")))];
+            let mut ctx = ApplyCtx::default();
+            let n = bt.apply(Some(r), ops, &mut ctx).await.unwrap().unwrap();
+            // The one discarded node is the copy of the root the kill
+            // collapsed, so the tree did empty, and the leaf the set started
+            // is not that copy's page
+            assert_eq!(ctx.freed.len(), 1);
+            assert!(!ctx.freed.contains(&n));
+            assert_eq!(ctx.retired, vec![Garbage::Node(r)]);
+            ctx.finish(&bt).await.unwrap();
+
+            assert_eq!(
+                bt.get_at(n, &key![1]).await.unwrap(),
+                Some(value!("new"))
+            );
+            assert_eq!(bt.get_at(n, &key![1, 2]).await.unwrap(), None);
+            assert_eq!(bt.get_at(n, &key![1, 3]).await.unwrap(), None);
+            assert_valid(&bt, n, "kill that empties the tree, then a set")
+                .await;
+
+            // The root the apply started from keeps its contents
+            let old = bt.get_at(r, &key![1, 2]).await.unwrap();
+            assert_eq!(old, Some(value!("old")));
+        }
+
+        #[tokio::test]
+        async fn killing_every_key_empties_the_tree() {
+            let bt = BTreeBuilder::default().build().unwrap();
+            let r = tree(&bt, 30).await;
+
+            let ops: Vec<_> = (0..30).map(|i| (key![i], Op::Kill)).collect();
+            let mut ctx = ApplyCtx::default();
+            let n = bt.apply(Some(r), ops, &mut ctx).await.unwrap();
+            ctx.finish(&bt).await.unwrap();
+
+            assert_eq!(n, None);
+        }
+
+        /// `abort` frees the pages of the nodes the apply owns and of the
+        /// ones it discarded, frees nothing it retired, and puts nothing in
+        /// the node cache.
+        #[tokio::test]
+        async fn abort_frees_every_page_the_apply_allocated() {
+            let dir = tempfile::tempdir().unwrap();
+            let disk = Arc::new(
+                engine::Disk::create(
+                    dir.path(),
+                    engine::StorageConfig::default(),
+                    3,
+                    None,
+                )
+                .await
+                .unwrap(),
+            );
+            let bt = BTreeBuilder::default()
+                .storage(Arc::clone(&disk))
+                .build()
+                .unwrap();
+            let r = tree(&bt, 30).await;
+            let before = disk.metadata().await.allocated_pages;
+
+            // Shadow the root, create a node, and discard another one
+            let mut ctx = ApplyCtx::default();
+            let copy = ctx.own_root(&bt, r).await.unwrap();
+            let made = ctx.create(&bt, Node::new_leaf()).await.unwrap();
+            let gone = ctx.create(&bt, Node::new_leaf()).await.unwrap();
+            ctx.retire_subtrees(smallvec![gone]);
+            assert_eq!(ctx.retired, vec![Garbage::Node(r)]);
+            assert_eq!(ctx.freed, vec![gone]);
+
+            ctx.abort(&bt).await;
+
+            assert_eq!(disk.metadata().await.allocated_pages, before);
+            [copy, made, gone]
+                .iter()
+                .for_each(|&id| assert!(bt.nodes.get(id).is_none()));
+
+            // The retired root is still allocated and reads as before
+            assert_eq!(bt.get_at(r, &key![7]).await.unwrap(), Some(value!(7)));
+        }
+    }
+
+    #[cfg(test)]
     mod kill_at_tests {
         use super::*;
 

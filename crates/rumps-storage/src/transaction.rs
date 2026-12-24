@@ -58,6 +58,7 @@ use rumps_types::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
+use crate::btree::Op;
 use crate::database::Database;
 use crate::error::StorageError;
 use crate::node::NodeId;
@@ -1656,12 +1657,9 @@ impl Transaction {
             )
             .await?;
 
-        // Apply all buffered writes using transaction-aware methods.
-        // Group by Name to avoid concurrent modifications to the same B-tree.
-        // Writes within each Name are applied sequentially; different Names run in parallel.
-        //
-        // Drain the write buffer to take ownership without cloning. This is safe
-        // because commit is terminal; the buffer is never accessed after commit.
+        // Group the writes by Name, one `Database::apply` each, and drain
+        // the buffer to take ownership of its keys and values without
+        // cloning: commit is terminal, so nothing reads the buffer after it
         let by_name: BTreeMap<Name, BTreeMap<Key, WriteOp>> = {
             let mut writes = self.writes.write().await;
             mem::take(&mut *writes)
@@ -1713,35 +1711,30 @@ impl Transaction {
         recs.extend(wrote_global.then_some(WalRecord::TxnCommit { txn_id }));
         self.db.wal_append_batch(recs).await?;
 
-        // Process each Name's writes sequentially, but run Names in parallel
+        // One apply per Name, in key order, and the Names in parallel
         stream::iter(by_name.into_iter())
-            .map(|(name, ops)| {
+            .map(|(name, writes)| {
                 let db = db.clone();
                 async move {
-                    // Sequential within this Name (same B-tree)
-                    let name = Arc::new(name);
-                    stream::iter(ops.into_iter().map(Ok))
-                        .try_for_each(|(key, write_op)| {
-                            let db = db.clone();
-                            let name = Arc::clone(&name);
-                            async move {
-                                match write_op {
-                                    WriteOp::Set(val) => {
-                                        db.set_with_txn(&name, &key, val).await
-                                    }
-                                    WriteOp::KillSubtree | WriteOp::Delete => {
-                                        db.kill_with_txn(&name, &key).await
-                                    }
-                                    // The kill first, then the value it
-                                    // leaves at its own key
-                                    WriteOp::KillSet(val) => {
-                                        db.kill_with_txn(&name, &key).await?;
-                                        db.set_with_txn(&name, &key, val).await
-                                    }
-                                }
+                    // A `KillSet` is the kill first, then the value it leaves
+                    // at its own key
+                    let ops = writes.into_iter().flat_map(|(key, write_op)| {
+                        match write_op {
+                            WriteOp::Set(val) => {
+                                [None, Some((key, Op::Set(val)))]
                             }
-                        })
-                        .await
+                            WriteOp::KillSubtree | WriteOp::Delete => {
+                                [Some((key, Op::Kill)), None]
+                            }
+                            WriteOp::KillSet(val) => [
+                                Some((key.clone(), Op::Kill)),
+                                Some((key, Op::Set(val))),
+                            ],
+                        }
+                        .into_iter()
+                        .flatten()
+                    });
+                    db.apply(&name, ops).await
                 }
             })
             .buffer_unordered(16)
