@@ -347,6 +347,108 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn merge_frees_owned_right_node() {
+        let btree = BTreeBuilder::default().build().unwrap();
+        let mut ctx = ApplyCtx::default();
+
+        let leaf = |ks: [i64; 2]| Node {
+            keys: ks.iter().map(|&k| key![k]).collect(),
+            children: smallvec![],
+            values: ks.iter().map(|&k| Arc::new(value!(k))).collect(),
+            is_leaf: true,
+        };
+        let left = ctx.create(&btree, leaf([10, 20])).await.unwrap();
+        let right = ctx.create(&btree, leaf([40, 50])).await.unwrap();
+
+        btree
+            .merge_nodes(&mut ctx, left, key![30], Arc::new(value!(30)), right)
+            .await
+            .unwrap();
+
+        // No reader has seen the owned right node, so it is freed at once
+        // and nothing is retired
+        assert_eq!(ctx.freed, vec![right]);
+        assert!(ctx.retired.is_empty());
+        assert!(!ctx.owned.contains_key(&right));
+        assert_eq!(ctx.owned.get(&left).unwrap().keys.len(), 5);
+
+        ctx.finish(&btree).await.unwrap();
+        assert!(btree.nodes.get(right).is_none());
+    }
+
+    #[tokio::test]
+    async fn retire_subtrees_frees_only_the_owned_part() {
+        let btree = BTreeBuilder::default().build().unwrap();
+        let mut ctx = ApplyCtx::default();
+
+        let leaf = |k: i64| Node {
+            keys: smallvec![key![k]],
+            children: smallvec![],
+            values: smallvec![Arc::new(value!(k))],
+            is_leaf: true,
+        };
+
+        // A published leaf, and an owned internal node over it and an owned
+        // leaf
+        let shared = btree.allocator.allocate().await.unwrap();
+        btree.nodes.insert(shared, Arc::new(leaf(3)));
+        let owned = ctx.create(&btree, leaf(1)).await.unwrap();
+        let top = ctx
+            .create(
+                &btree,
+                Node {
+                    keys: smallvec![key![2]],
+                    children: smallvec![owned, shared],
+                    values: smallvec![Arc::new(value!(2))],
+                    is_leaf: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        ctx.retire_subtrees(&btree, vec![top]).await.unwrap();
+
+        // The owned part is freed, and the published leaf below it retired
+        // by its root without being read
+        let mut freed = ctx.freed.clone();
+        freed.sort();
+        let mut want = vec![top, owned];
+        want.sort();
+        assert_eq!(freed, want);
+        assert_eq!(ctx.retired, vec![Garbage::Subtree(shared)]);
+        assert!(ctx.owned.is_empty());
+        assert_eq!(btree.find_node(shared).await.unwrap().keys.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retire_subtrees_frees_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(
+            engine::Disk::create(
+                dir.path(),
+                engine::StorageConfig::default(),
+                3,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let btree = BTreeBuilder::default()
+            .storage(Arc::clone(&disk))
+            .build()
+            .unwrap();
+        let mut ctx = ApplyCtx::default();
+
+        let id = ctx.create(&btree, Node::new_leaf()).await.unwrap();
+        ctx.retire_subtrees(&btree, vec![id]).await.unwrap();
+        assert_eq!(ctx.freed, vec![id]);
+
+        // The freed page is the next one the allocator hands out
+        let next = ctx.create(&btree, Node::new_leaf()).await.unwrap();
+        assert_eq!(next, id);
+    }
+
     #[cfg(test)]
     mod search_from_node_tests {
         use super::*;
@@ -783,6 +885,68 @@ pub(crate) mod tests {
                     })
                     .await;
             }
+        }
+
+        #[tokio::test]
+        async fn kill_frees_discarded_copies_and_retires_originals() {
+            let btree = BTreeBuilder::default().min_degree(2).build().unwrap();
+            let keys: Vec<Key> = [key![0], key![2]]
+                .into_iter()
+                .chain((0..30).map(|i| key![1, i]))
+                .collect();
+            let root = futures::stream::iter(&keys)
+                .fold(btree.create_tree().await.unwrap(), |r, k| {
+                    let bt = &btree;
+                    async move { bt.set_at(r, k, value!(1)).await.unwrap() }
+                })
+                .await;
+
+            // The kill owns both boundary children wherever its range spans
+            // a separator, and merges the right copy away
+            let mut ctx = ApplyCtx::default();
+            let r = ctx.own_root(&btree, root).await.unwrap();
+            assert!(
+                btree
+                    .remove_prefix_range(&mut ctx, r, &key![1])
+                    .await
+                    .unwrap()
+            );
+            let new_root =
+                btree.shrink_root_chain(&mut ctx, r).await.unwrap().unwrap();
+
+            // Copies merged away are freed, not retired, and leave the
+            // apply; what is retired are their published originals, which
+            // the old root still reads
+            assert!(!ctx.freed.is_empty());
+            ctx.freed.iter().for_each(|id| {
+                assert!(!ctx.owned.contains_key(id));
+                assert!(!ctx.retired.contains(&Garbage::Node(*id)));
+                assert!(!ctx.retired.contains(&Garbage::Subtree(*id)));
+            });
+            assert!(ctx.retired.contains(&Garbage::Node(root)));
+
+            let freed = ctx.freed.clone();
+            ctx.finish(&btree).await.unwrap();
+
+            freed
+                .iter()
+                .for_each(|&id| assert!(btree.nodes.get(id).is_none()));
+            assert_valid(&btree, new_root, "after kill").await;
+            futures::stream::iter(&keys)
+                .for_each(|k| {
+                    let bt = &btree;
+                    async move {
+                        let old = bt.get_at(root, k).await.unwrap();
+                        let new = bt.get_at(new_root, k).await.unwrap();
+                        assert_eq!(old, Some(value!(1)), "{k:?}");
+                        assert_eq!(
+                            new.is_some(),
+                            !k.starts_with(&key![1]),
+                            "{k:?}"
+                        );
+                    }
+                })
+                .await;
         }
 
         #[tokio::test]
