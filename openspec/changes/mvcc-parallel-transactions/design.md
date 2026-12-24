@@ -82,9 +82,11 @@ Removing a node from a tree retires it:
 
 - a shadowed original, a merged-away sibling or a collapsed root that is not owned becomes `Garbage::Node`
 - a subtree unlinked by a kill becomes `Garbage::Subtree(root)` without being walked; when its root is owned, the owned part is walked and freed and each unowned child below it is retired as a subtree. Owned nodes always form a connected top part of the tree, since a node is shadowed only after its parent
-- an owned node that the same apply discards is freed immediately, because no reader has seen it
+- an owned node that the same apply discards is never retired, because no reader has seen it; it is recorded in `freed` and its page released when the apply finishes, not where it is discarded, so that the allocator cannot hand the page back to a later `create` of the same apply while a node the apply unlinked still points to it
 
 The kill path no longer walks the subtree it unlinks, so a kill costs its boundary paths, not the size of the subtree.
+
+An apply that fails frees the other way around: every page it allocated goes back, and nothing it retired is freed. Nothing published can reach a node it created, since a node is shadowed only after its parent and the root pointer changes only on publication, while every retired node is still reachable from the published root, so the tree the apply started from is left exactly as it was.
 
 ### 4. Published versions
 

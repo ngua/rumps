@@ -118,7 +118,7 @@ An apply SHALL copy each node it modifies at most once, however many operations 
 
 ### Requirement: Removed nodes are retired, not freed
 
-An apply SHALL record as garbage each published node it replaces (a shadowed original, a merged-away sibling, a collapsed root) and the root of each published subtree it unlinks. It SHALL NOT walk an unlinked published subtree. A node created and discarded within the same apply SHALL be freed immediately.
+An apply SHALL record as garbage each published node it replaces (a shadowed original, a merged-away sibling, a collapsed root) and the root of each published subtree it unlinks. It SHALL NOT walk an unlinked published subtree. A node created and discarded within the same apply SHALL NOT be retired; its page SHALL be freed when the apply finishes.
 
 #### Scenario: Killing a large subtree
 
@@ -128,4 +128,18 @@ An apply SHALL record as garbage each published node it replaces (a shadowed ori
 #### Scenario: Discarded copy
 
 - **WHEN** an apply copies a node and a later operation in the same apply merges the copy away
-- **THEN** the copy is freed immediately and its published original is retired
+- **THEN** the copy is freed when the apply finishes rather than retired, no `create` of that apply is handed its page, and its published original is retired
+
+### Requirement: A failed apply leaves no allocated pages behind
+
+An apply that returns an error SHALL free every page it allocated and SHALL NOT free any node it retired. No published version can reach a node the apply created, since a node is shadowed only after its parent and the tree's root pointer changes only when the apply's result is published; the nodes it retired are still reachable from the published root, so the tree it started from is unchanged.
+
+#### Scenario: An apply fails partway
+
+- **WHEN** an apply fails after shadowing nodes, creating new ones and discarding copies of its own
+- **THEN** every page it allocated is free, no node it retired is freed, and the root it started from still reads its old contents
+
+#### Scenario: Allocation is unchanged by a failed apply
+
+- **WHEN** an injected failure aborts an apply on a disk-backed database
+- **THEN** `DatabaseStats.storage.allocated_pages` equals its value before the apply

@@ -366,8 +366,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        // No reader has seen the owned right node, so it is freed at once
-        // and nothing is retired
+        // No reader has seen the owned right node, so it leaves the apply
+        // to be freed and nothing is retired
         assert_eq!(ctx.freed, vec![right]);
         assert!(ctx.retired.is_empty());
         assert!(!ctx.owned.contains_key(&right));
@@ -407,7 +407,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        ctx.retire_subtrees(&btree, vec![top]).await.unwrap();
+        ctx.retire_subtrees(smallvec![top]);
 
         // The owned part is freed, and the published leaf below it retired
         // by its root without being read
@@ -421,8 +421,11 @@ pub(crate) mod tests {
         assert_eq!(btree.find_node(shared).await.unwrap().keys.len(), 1);
     }
 
+    /// A page a discarded node held is not handed back while the apply
+    /// runs, so nothing a node still points to can be reallocated under it;
+    /// `finish` frees it, and only then is it allocatable again.
     #[tokio::test]
-    async fn retire_subtrees_frees_on_disk() {
+    async fn discarded_pages_are_freed_by_finish() {
         let dir = tempfile::tempdir().unwrap();
         let disk = Arc::new(
             engine::Disk::create(
@@ -441,12 +444,18 @@ pub(crate) mod tests {
         let mut ctx = ApplyCtx::default();
 
         let id = ctx.create(&btree, Node::new_leaf()).await.unwrap();
-        ctx.retire_subtrees(&btree, vec![id]).await.unwrap();
+        ctx.retire_subtrees(smallvec![id]);
         assert_eq!(ctx.freed, vec![id]);
 
-        // The freed page is the next one the allocator hands out
+        // Still allocated, so the apply cannot be handed it back
         let next = ctx.create(&btree, Node::new_leaf()).await.unwrap();
-        assert_eq!(next, id);
+        assert_ne!(next, id);
+
+        ctx.finish(&btree).await.unwrap();
+
+        // Freed with the apply, the page is the next one handed out
+        let mut after = ApplyCtx::default();
+        assert_eq!(after.create(&btree, Node::new_leaf()).await.unwrap(), id);
     }
 
     #[cfg(test)]

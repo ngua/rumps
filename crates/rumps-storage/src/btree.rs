@@ -108,12 +108,13 @@ struct ApplyCtx {
     owned: HashMap<NodeId, Node>,
     /// The published nodes and subtrees this apply removed.
     retired: Vec<Garbage>,
-    /// The owned nodes this apply discarded, each freed where it was
-    /// discarded, since no reader has seen it.
+    /// The owned nodes this apply discarded, which no reader has seen;
+    /// `finish` frees their pages.
     ///
-    /// This is a record, not a queue: the allocator can hand a freed page
-    /// back to a later `create` of the same apply, so a `NodeId` recorded
-    /// here can also name a live entry of `owned`.
+    /// They are freed there rather than where they are discarded so that
+    /// the allocator cannot hand a page back to a later `create` of the
+    /// same apply, which would let a new node alias one that a node the
+    /// apply unlinked still points to.
     freed: Vec<NodeId>,
 }
 
@@ -222,28 +223,19 @@ impl ApplyCtx {
     }
 
     /// Discards the node `id`, which the caller has unlinked from the tree
-    /// or is about to: an owned node leaves the apply, its page is freed at
-    /// once, since no reader has seen it, and it is recorded in `freed` and
+    /// or is about to: an owned node leaves the apply, is recorded in
+    /// `freed` for `finish` to free, since no reader has seen it, and is
     /// returned, while a node the apply does not own is retired as
     /// `Garbage::Node`.
-    ///
-    /// The next `create` may reuse the page of an owned `id`, so a caller
-    /// that unlinks `id` only afterwards must drop the pointer to it by
-    /// position, never by looking for `id`.
-    async fn discard(
-        &mut self,
-        tree: &BTree,
-        id: NodeId,
-    ) -> Result<Option<Node>> {
+    fn discard(&mut self, id: NodeId) -> Option<Node> {
         match self.owned.remove(&id) {
             Some(n) => {
-                tree.allocator.deallocate(id).await?;
                 self.freed.push(id);
-                Ok(Some(n))
+                Some(n)
             }
             None => {
                 self.retired.push(Garbage::Node(id));
-                Ok(None)
+                None
             }
         }
     }
@@ -252,7 +244,7 @@ impl ApplyCtx {
     /// copied from the node cache when the apply does not own it; the copy
     /// is unconditional for the reason `own_root` gives.
     async fn remove(&mut self, tree: &BTree, id: NodeId) -> Result<Node> {
-        match self.discard(tree, id).await? {
+        match self.discard(id) {
             Some(n) => Ok(n),
             None => tree.load_node(id).await.map(|n| (*n).clone()),
         }
@@ -260,38 +252,42 @@ impl ApplyCtx {
 
     /// Discards the subtrees rooted at `ids`, which the caller has unlinked
     /// from the tree, walking only their owned part: each owned node leaves
-    /// the apply, its page is freed at once and it is recorded in `freed`,
-    /// and each node the apply does not own is retired as
-    /// `Garbage::Subtree` without being read. Owned nodes form a connected
-    /// top part of the tree, so nothing below a node the apply does not own
-    /// is owned.
-    async fn retire_subtrees(
-        &mut self,
-        tree: &BTree,
-        mut ids: Vec<NodeId>,
-    ) -> Result<()> {
+    /// the apply and is recorded in `freed` for `finish` to free, and each
+    /// node the apply does not own is retired as `Garbage::Subtree` without
+    /// being read. Owned nodes form a connected top part of the tree, so
+    /// nothing below a node the apply does not own is owned.
+    fn retire_subtrees(&mut self, mut ids: ChildVec) {
         while let Some(id) = ids.pop() {
             match self.owned.remove(&id) {
                 Some(n) => {
-                    tree.allocator.deallocate(id).await?;
                     self.freed.push(id);
                     ids.extend(n.children);
                 }
                 None => self.retired.push(Garbage::Subtree(id)),
             }
         }
-
-        Ok(())
     }
 
-    /// Ends the apply: every owned node enters the node cache as a dirty
-    /// node, never to be mutated again. Returns the garbage the apply
-    /// retired.
+    /// Ends the apply: the pages of the nodes it discarded are freed, and
+    /// every owned node enters the node cache as a dirty node, never to be
+    /// mutated again. Returns the garbage the apply retired.
+    ///
+    /// The apply's last mutation is over by now, so nothing points to a
+    /// page freed here. Each is freed on its own, unlike the deallocations
+    /// `delete_tree` gathers: an apply discards only copies it made itself,
+    /// which its boundary paths bound, so there are too few of them to be
+    /// worth batching.
     async fn finish(self, tree: &BTree) -> Result<Vec<Garbage>> {
+        futures::stream::iter(self.freed)
+            .map(Ok)
+            .try_for_each(|id| tree.allocator.deallocate(id))
+            .await?;
+
         futures::stream::iter(self.owned)
             .map(Ok)
             .try_for_each(|(id, n)| tree.save_node(id, n))
             .await?;
+
         Ok(self.retired)
     }
 }
@@ -1542,7 +1538,6 @@ impl BTree {
                 n_match: usize,
                 left: NodeId,
                 right: Option<NodeId>,
-                interior: Vec<NodeId>,
             },
         }
 
@@ -1552,7 +1547,7 @@ impl BTree {
         while let Some(op) = stack.pop() {
             match op {
                 Op::Visit(nid) => {
-                    let (start, n_match, leaf, interior) = {
+                    let (start, n_match, leaf) = {
                         let node = ctx.read(self, nid).await?;
                         let start = node
                             .keys
@@ -1564,14 +1559,7 @@ impl BTree {
                             .skip(start)
                             .take_while(|k| k.starts_with(prefix))
                             .count();
-                        let interior: Vec<NodeId> = node
-                            .children
-                            .iter()
-                            .take(start + n_match)
-                            .skip(start + 1)
-                            .copied()
-                            .collect();
-                        (start, n_match, node.is_leaf, interior)
+                        (start, n_match, node.is_leaf)
                     };
                     let end = start + n_match;
 
@@ -1598,7 +1586,6 @@ impl BTree {
                             n_match,
                             left,
                             right,
-                            interior,
                         });
                         if let Some(rc) = right {
                             stack.push(Op::Visit(rc));
@@ -1613,13 +1600,28 @@ impl BTree {
                     n_match,
                     left,
                     right,
-                    interior,
                 } => {
                     if n_match > 0 {
-                        // Matching separators and their (now retired)
-                        // interior children must be removed from this node.
-                        // The two boundary children, stripped of matching
-                        // keys by the visits above, are merged back together.
+                        // Every key in an interior child's subtree matches
+                        // the prefix (they sit between two matching
+                        // separators in this node), so these are retired
+                        // whole without being read. Nothing has touched this
+                        // node's children since the `Visit` that chose
+                        // `start` and `end`, so they still lie between the
+                        // boundary pair
+                        let interior: ChildVec = ctx
+                            .read_owned(id)?
+                            .children
+                            .iter()
+                            .take(end)
+                            .skip(start + 1)
+                            .copied()
+                            .collect();
+
+                        // Matching separators and their interior children
+                        // must be removed from this node. The two boundary
+                        // children, stripped of matching keys by the visits
+                        // above, are merged back together.
                         match right {
                             Some(rc) => {
                                 self.merge_boundary_pair(
@@ -1640,15 +1642,9 @@ impl BTree {
                             }
                         }
 
-                        // All keys in interior subtrees match the prefix
-                        // (they sit between two matching separators in this
-                        // node), so they are retired whole without being
-                        // read, once the merge above has unlinked them. An
-                        // owned one is freed at once, so retiring them before
-                        // the visits below, which can `create` nodes, would
-                        // let a new node take the page of one that this node
-                        // still points to
-                        ctx.retire_subtrees(self, interior).await?;
+                        // The merge above unlinked them, which is what
+                        // `retire_subtrees` asks of its caller
+                        ctx.retire_subtrees(interior);
 
                         removed = true;
                     }
@@ -1948,7 +1944,7 @@ impl BTree {
             };
             flow = match (empty, leaf, child) {
                 (true, true, _) => {
-                    ctx.discard(self, cur).await?;
+                    ctx.discard(cur);
                     update_stats!(self, |stats| {
                         stats.height = 0;
                         stats.node_count = stats.node_count.saturating_sub(1);
@@ -1956,7 +1952,7 @@ impl BTree {
                     ControlFlow::Break(None)
                 }
                 (true, false, Some(child)) => {
-                    ctx.discard(self, cur).await?;
+                    ctx.discard(cur);
                     update_stats!(self, |stats| {
                         stats.height = stats.height.saturating_sub(1);
                         stats.node_count = stats.node_count.saturating_sub(1);
