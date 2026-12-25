@@ -102,8 +102,8 @@ RUMPS uses a three-layer architecture that separates concerns between the =Datab
 1. *Database == Logical Coordinator*
    - Knows about variable =Name=s (like =^PATIENT=)
    - Logs /logical/ WAL records that include Names for meaningful recovery
-   - Manages namespace mapping with lazy-loading from registry
-     - If this were moved down to the B-Tree, we would need to load /all/ global roots immediately into memory
+   - Manages namespace mapping, built from the registry when the database opens
+     - If this were moved down to the B-Tree, the tree would need to know about =Name=s, which is exactly what this separation avoids
 
 2. *B-Tree == Pure Tree Operations*
    - Operates ONLY on =NodeId=s with zero knowledge of =Name=s or WAL
@@ -179,7 +179,7 @@ Maps global names to their B-tree root pages:
 └────────────────────────────────────────────────────────────────┘
 #+end_example
 
-When the database opens, we /lazily/ load globals from this registry. The first access to =^PATIENT= reads the registry, finds the root page, and caches it.
+When the database opens, we read every global from this registry into the initial version, so a read of =^PATIENT= finds its root page without consulting the registry again.
 
 ** Page Cache
 Reading from disk for every operation would be painfully slow. The storage layer maintains an LRU (Least Recently Used) page cache:

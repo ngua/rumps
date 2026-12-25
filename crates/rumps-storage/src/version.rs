@@ -99,6 +99,15 @@ impl Version {
         }
     }
 
+    /// A version with the timestamps and chain of this one, and `roots` in
+    /// place of its root map.
+    ///
+    /// The new version does not supersede this one: neither keeps the other
+    /// alive, and this version keeps no garbage for it.
+    pub(crate) fn with_roots(&self, roots: OrdMap<Name, NodeId>) -> Self {
+        Self::new(self.ts, self.seq, roots, Arc::clone(&self.chain))
+    }
+
     /// Supersedes this version with `next`, handing it `garbage`: the nodes
     /// that the commits newly published in `next` retired.
     ///

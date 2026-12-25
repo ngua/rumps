@@ -91,9 +91,9 @@
 //! ┌─────────────────────────────────────────────────────────────────────────┐
 //! │  Database                       BTree                                   │
 //! │  ────────                       ─────                                   │
-//! │  roots: BTreeMap<Name, NodeId>  nodes: HashMap<NodeId, Node>            │
-//! │  (lazy-loaded from registry)    (no names, no roots!)                   │
-//! │  (sharded)                                                              │
+//! │  current: ArcSwap<Version>      nodes: HashMap<NodeId, Node>            │
+//! │  (built from registry at open)  (no names, no roots!)                   │
+//! │                                                                         │
 //! │         │                              │                                │
 //! │         │ lookup/create root           │ load/save nodes                │
 //! │         ▼                              ▼                                │
@@ -115,12 +115,14 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicBool};
 
+use arc_swap::ArcSwap;
 use fs2::FileExt;
 use futures::stream::{self, Stream, StreamExt, TryStreamExt};
+use imbl::OrdMap;
 use rumps_types::{
     DataStatus, Increment, Key, Name, Result, Scan, Subscript, Value,
 };
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, mpsc};
 
 use crate::btree::{ApplyCtx, BTree, BTreeBuilder, BTreeStats, Op};
 use crate::engine::{
@@ -132,7 +134,9 @@ use crate::node::NodeId;
 use crate::page::{self, DirtyPageStats};
 use crate::transaction::{
     Transaction, TransactionBuilder, TransactionId, TransactionManager,
+    TransactionTimestamp,
 };
+use crate::version::{Chain, Version};
 use crate::wal::{CommittedOp, SyncMode, WalOp, WalRecord};
 
 /// Database providing namespace management over a B-tree.
@@ -143,8 +147,8 @@ use crate::wal::{CommittedOp, SyncMode, WalOp, WalRecord};
 ///
 /// # Two Namespaces
 ///
-/// - **Globals** (`^NAME`): Persistent, backed by disk storage. Roots are
-///   lazy-loaded from the registry and cached in memory.
+/// - **Globals** (`^NAME`): Persistent, backed by disk storage. Their roots
+///   are read from the registry when the database opens.
 /// - **Locals** (`NAME`): Ephemeral, memory-only. Created on first access,
 ///   discarded when the database closes.
 ///
@@ -155,18 +159,21 @@ use crate::wal::{CommittedOp, SyncMode, WalOp, WalRecord};
 ///
 /// # Thread Safety
 ///
-/// `Database` is designed for shared access via `Arc<Database>`. All
-/// operations use interior mutability with `RwLock` for concurrent access.
+/// `Database` is designed for shared access via `Arc<Database>`. The root
+/// of each name's tree is read from the current version without a lock,
+/// and replaced by swapping in a new version.
 #[derive(Clone)]
 pub struct Database {
-    /// Name → root `NodeId` mapping.
+    /// The current version, which maps each name with a nonempty tree to
+    /// its root.
     ///
-    /// For globals with persistent storage, entries are lazy-loaded from
-    /// the registry on first access and cached here. For locals and
-    /// in-memory databases, entries are created on demand.
-    ///
-    /// Uses `BTreeMap` for ordered iteration (MUMPS `$ORDER` over names).
-    roots: Arc<RwLock<BTreeMap<Name, NodeId>>>,
+    /// Built from the registry at open, so a global absent from it has an
+    /// empty tree; replaced by a new version whenever a root changes.
+    current: Arc<ArcSwap<Version>>,
+
+    /// Held across the read, modify and write of `Database::increment`,
+    /// so that concurrent increments are serialized.
+    increments: Arc<Mutex<()>>,
 
     /// The underlying B-tree (operates on `NodeId`s only).
     btree: Arc<BTree>,
@@ -174,8 +181,8 @@ pub struct Database {
     /// The `Disk` that persists globals, or `None` for an in-memory
     /// database.
     ///
-    /// When `Some`, globals are persisted to disk and lazy-loaded from
-    /// the registry.
+    /// When `Some`, globals are persisted to disk, and the registry holds
+    /// their roots.
     storage: Option<Arc<Disk>>,
 
     /// Transaction manager for coordinating concurrent transactions.
@@ -290,7 +297,8 @@ impl Database {
         );
 
         Ok(Self {
-            roots: Arc::new(RwLock::new(BTreeMap::new())),
+            current: Self::initial(OrdMap::new()),
+            increments: Arc::new(Mutex::new(())),
             btree,
             storage: Some(storage),
             txn_manager: Arc::new(TransactionManager::default()),
@@ -301,7 +309,7 @@ impl Database {
     /// Opens an existing persistent database from the specified directory.
     ///
     /// Loads the database from disk, runs WAL recovery, and replays committed
-    /// operations. Globals are lazy-loaded from the registry on first access.
+    /// operations. The root of every global is read from the registry here.
     ///
     /// The path should be a directory containing `data.db` (created by
     /// [`create()`]). The configuration is restored from the database's
@@ -637,8 +645,8 @@ impl Database {
 
     /// Atomically increments a numeric value at the given path.
     ///
-    /// The read-modify-write is performed under the roots write lock,
-    /// so concurrent increments on the same local are serialized.
+    /// The read-modify-write is performed under one lock shared by every
+    /// increment, so concurrent increments on the same local are serialized.
     ///
     /// If the key does not exist, it is treated as `Value::Integer(0)`.
     /// Returns the new value after incrementing.
@@ -674,21 +682,13 @@ impl Database {
         if matches!(name, Name::Global(_)) {
             Err(StorageError::GlobalRequiresTransaction.into())
         } else {
-            // Inlines `get`/`set` to hold the roots write lock across the
-            // entire read-modify-write; calling them separately would release
-            // the lock between the read and write, allowing a concurrent
-            // increment to observe stale state. This is fine in practice
-            // since the entire operation is in-memory and short-lived.
-            let mut roots = self.roots.write().await;
+            // Held until the new root is published, so that a concurrent
+            // increment cannot read the value this one replaces. This is
+            // fine in practice since the entire operation is in-memory and
+            // short-lived.
+            let _held = self.increments.lock().await;
 
-            let root = match roots.get(name).copied() {
-                Some(r) => r,
-                None => {
-                    let r = self.btree.create_tree().await?;
-                    roots.insert(name.clone(), r);
-                    r
-                }
-            };
+            let root = self.ensure_root(name).await?;
 
             let cur = self.btree.get_at(root, key).await?;
             let val = cur.unwrap_or(Value::Integer(0));
@@ -697,7 +697,7 @@ impl Database {
             let new_root = self.btree.set_at(root, key, new.clone()).await?;
 
             if new_root != root {
-                roots.insert(name.clone(), new_root);
+                self.update_root(name, new_root).await?;
             }
 
             Ok(new)
@@ -727,7 +727,7 @@ impl Database {
     /// # });
     /// ```
     pub async fn get(&self, name: &Name, key: &Key) -> Result<Option<Value>> {
-        let opt_root = self.get_root(name).await?;
+        let opt_root = self.get_root(name);
         Ok(match opt_root {
             Some(root) => self.btree.get_at(root, key).await?,
             None => None,
@@ -777,7 +777,7 @@ impl Database {
         if matches!(name, Name::Global(_)) {
             Err(StorageError::GlobalRequiresTransaction)
         } else {
-            let opt_root = self.get_root(name).await?;
+            let opt_root = self.get_root(name);
             match opt_root {
                 None => Ok(()),
                 Some(root) => {
@@ -787,7 +787,7 @@ impl Database {
                         Some(new_root) if new_root != root => {
                             self.update_root(name, new_root).await
                         }
-                        None => self.remove_root(name).await.map(|_| ()),
+                        None => self.remove_root(name).await,
                         _ => Ok(()),
                     }
                 }
@@ -825,7 +825,7 @@ impl Database {
     /// # });
     /// ```
     pub async fn data(&self, name: &Name, key: &Key) -> Result<DataStatus> {
-        let opt_root = self.get_root(name).await?;
+        let opt_root = self.get_root(name);
         Ok(match opt_root {
             Some(root) => self.btree.data_at(root, key).await?,
             None => DataStatus::NoData,
@@ -871,7 +871,7 @@ impl Database {
         name: &Name,
         after: Option<&Key>,
     ) -> Result<Option<Key>> {
-        let opt_root = self.get_root(name).await?;
+        let opt_root = self.get_root(name);
         Ok(match opt_root {
             Some(root) => self.btree.query_at(root, after).await?,
             None => None,
@@ -923,7 +923,7 @@ impl Database {
         prefix: &Key,
         after: Option<&Subscript>,
     ) -> Result<Option<Subscript>> {
-        let opt_root = self.get_root(name).await?;
+        let opt_root = self.get_root(name);
         Ok(match opt_root {
             Some(root) => self.btree.order_at(root, prefix, after).await?,
             None => None,
@@ -933,7 +933,7 @@ impl Database {
     /// Returns a list of all global variable names in the database.
     ///
     /// For persistent databases, this returns globals from the registry.
-    /// For in-memory databases, this returns globals from the cached roots.
+    /// For in-memory databases, this returns globals from the current version.
     /// Names are returned in sorted order.
     pub async fn list_globals(&self) -> Vec<String> {
         match self.storage.as_ref() {
@@ -944,9 +944,9 @@ impl Database {
                 .map(|(name, _)| name)
                 .collect(),
             None => self
+                .current
+                .load()
                 .roots
-                .read()
-                .await
                 .keys()
                 .filter_map(|n| match n {
                     Name::Global(g) => Some(g.to_string()),
@@ -992,7 +992,7 @@ impl Database {
         name: &Name,
         scan: impl Into<Scan>,
     ) -> Result<impl Stream<Item = Result<(Key, Value)>> + Send + '_> {
-        let opt_root = self.get_root(name).await?;
+        let opt_root = self.get_root(name);
         let s = match opt_root {
             Some(root) => self
                 .btree
@@ -1016,7 +1016,7 @@ impl Database {
         key: Key,
         end: Bound<Key>,
     ) -> Result<impl Stream<Item = Result<(Key, Value)>> + Send + '_> {
-        let opt_root = self.get_root(name).await?;
+        let opt_root = self.get_root(name);
         let s = match opt_root {
             Some(root) => self
                 .btree
@@ -1066,7 +1066,7 @@ impl Database {
             None => None,
         };
         DatabaseStats {
-            root_count: self.roots.read().await.len(),
+            root_count: self.root_count(),
             btree: self.btree.stats().await,
             dirty,
             storage,
@@ -1247,7 +1247,7 @@ impl Database {
         name: &Name,
         ops: impl IntoIterator<Item = (Key, Op)>,
     ) -> crate::error::Result<()> {
-        let root = self.get_root(name).await?;
+        let root = self.get_root(name);
         let mut ctx = ApplyCtx::default();
         let new_root = self.btree.apply(root, ops, &mut ctx).await?;
 
@@ -1258,7 +1258,7 @@ impl Database {
         match (root, new_root) {
             (Some(r), Some(n)) if r == n => Ok(()),
             (_, Some(n)) => self.update_root(name, n).await,
-            (Some(_), None) => self.remove_root(name).await.map(|_| ()),
+            (Some(_), None) => self.remove_root(name).await,
             (None, None) => Ok(()),
         }
     }
@@ -1306,7 +1306,8 @@ impl Database {
         txn_manager: Arc<TransactionManager>,
     ) -> crate::error::Result<Self> {
         Ok(Self {
-            roots: Arc::new(RwLock::new(BTreeMap::new())),
+            current: Self::initial(OrdMap::new()),
+            increments: Arc::new(Mutex::new(())),
             btree,
             storage: None,
             txn_manager,
@@ -1360,48 +1361,35 @@ impl Database {
             .await
     }
 
-    /// Looks up the root `NodeId` for a variable name.
+    /// The current version of a database whose names have the trees rooted
+    /// at `roots`.
+    fn initial(roots: OrdMap<Name, NodeId>) -> Arc<ArcSwap<Version>> {
+        // Only a superseded version sends garbage, and a root changes by
+        // replacing the current version rather than superseding it, so the
+        // channel has no receiver.
+        let (tx, _) = mpsc::unbounded_channel();
+        let ts = TransactionTimestamp::from(0);
+        let chain = Arc::new(Chain::new(tx, ts));
+        Arc::new(ArcSwap::from_pointee(Version::new(ts, None, roots, chain)))
+    }
+
+    /// Replaces the current version with one whose root map is the current
+    /// one changed by `f`, and evaluates to the version it replaced.
     ///
-    /// For in-memory databases, simply checks the local cache.
-    /// For persistent databases, lazy-loads globals from the registry
-    /// if not already cached.
-    async fn get_root(
-        &self,
-        name: &Name,
-    ) -> crate::error::Result<Option<NodeId>> {
-        // Check cache first
-        let cached = {
-            let roots = self.roots.read().await;
-            roots.get(name).copied()
-        };
+    /// `f` may run more than once, when a concurrent call replaces the
+    /// current version first.
+    fn publish(&self, f: impl Fn(&mut OrdMap<Name, NodeId>)) -> Arc<Version> {
+        self.current.rcu(|v| {
+            let mut roots = v.roots.clone();
+            f(&mut roots);
+            v.with_roots(roots)
+        })
+    }
 
-        match cached {
-            Some(root) => Ok(Some(root)),
-            None => {
-                // Cache miss - for globals with storage, lazy-load from registry
-                match (name, self.storage.as_ref()) {
-                    (Name::Global(g), Some(storage)) => {
-                        let opt_page = storage.registry_get(g).await;
-
-                        // Convert PageId to NodeId and cache if found
-                        if let Some(page_id) = opt_page {
-                            let node_id = NodeId::from(page_id);
-                            // Cache the loaded root
-                            {
-                                let mut roots_guard = self.roots.write().await;
-                                roots_guard
-                                    .entry(name.clone())
-                                    .or_insert(node_id);
-                            }
-                            Ok(Some(node_id))
-                        } else {
-                            Ok(None)
-                        }
-                    }
-                    _ => Ok(None), // Locals or no storage
-                }
-            }
-        }
+    /// The root of the tree of `name` in the current version, or `None`
+    /// when its tree is empty.
+    fn get_root(&self, name: &Name) -> Option<NodeId> {
+        self.current.load().roots.get(name).copied()
     }
 
     /// Gets or creates a root for a variable name.
@@ -1409,55 +1397,56 @@ impl Database {
     /// If the variable doesn't exist, creates a new empty tree and returns
     /// its root. For persistent globals, also registers the new root in
     /// the storage registry.
-    ///
-    /// # Returns
-    ///
-    /// The root `NodeId` for the variable (existing or newly created).
     async fn ensure_root(&self, name: &Name) -> crate::error::Result<NodeId> {
-        // Check cache first, and lazy-load from registry if needed
-        let existing = self.get_root(name).await?;
-
-        match existing {
+        match self.get_root(name) {
             Some(root) => Ok(root),
             None => {
-                // Create new tree
                 let root = self.btree.create_tree().await?;
 
-                // Cache the new root
-                {
-                    let mut roots = self.roots.write().await;
-                    // Double-check in case another task created it
+                // `or_insert` keeps the root of a concurrent `ensure_root`
+                // that published first, so the version this one replaced
+                // says which of the two trees survives
+                let prev = self.publish(|roots| {
                     roots.entry(name.clone()).or_insert(root);
-                }
+                });
 
-                // For globals with storage, register in registry
-                if let (Name::Global(g), Some(storage)) =
-                    (name, self.storage.as_ref())
-                {
-                    storage
-                        .registry_insert(
-                            g.to_string(),
-                            crate::page::PageId::from(root),
-                        )
-                        .await?;
-                }
+                match prev.roots.get(name).copied() {
+                    // The other task registers its own root
+                    Some(kept) => {
+                        self.btree.delete_tree(root).await?;
+                        Ok(kept)
+                    }
+                    None => {
+                        // For globals with storage, register in registry
+                        if let (Name::Global(g), Some(storage)) =
+                            (name, self.storage.as_ref())
+                        {
+                            storage
+                                .registry_insert(
+                                    g.to_string(),
+                                    crate::page::PageId::from(root),
+                                )
+                                .await?;
+                        }
 
-                Ok(root)
+                        Ok(root)
+                    }
+                }
             }
         }
     }
 
-    /// Removes a variable's root from the cache.
+    /// Removes a variable's root from the current version.
     ///
-    /// This does NOT delete the tree's nodes - use `delete_tree()` on
-    /// the B-tree for that. This only removes the name → root mapping.
+    /// This does NOT delete the tree's nodes; use `delete_tree()` on the
+    /// B-tree for that. This only removes the mapping from `name` to its
+    /// root.
     ///
     /// For persistent globals, also removes from the registry.
-    async fn remove_root(
-        &self,
-        name: &Name,
-    ) -> crate::error::Result<Option<NodeId>> {
-        let removed = self.roots.write().await.remove(name);
+    async fn remove_root(&self, name: &Name) -> crate::error::Result<()> {
+        self.publish(|roots| {
+            roots.remove(name);
+        });
 
         // For globals with storage, remove from registry
         if let (Name::Global(g), Some(storage)) = (name, self.storage.as_ref())
@@ -1465,7 +1454,7 @@ impl Database {
             storage.registry_remove(g).await?;
         }
 
-        Ok(removed)
+        Ok(())
     }
 
     /// Updates the root for a variable name.
@@ -1477,10 +1466,9 @@ impl Database {
         name: &Name,
         new_root: NodeId,
     ) -> crate::error::Result<()> {
-        {
-            let mut roots = self.roots.write().await;
+        self.publish(|roots| {
             roots.insert(name.clone(), new_root);
-        }
+        });
 
         // For globals with storage, update registry
         if let (Name::Global(g), Some(storage)) = (name, self.storage.as_ref())
@@ -1496,9 +1484,9 @@ impl Database {
         Ok(())
     }
 
-    /// Returns the number of cached roots (variables).
-    async fn root_count(&self) -> usize {
-        self.roots.read().await.len()
+    /// Returns the number of names with a root in the current version.
+    fn root_count(&self) -> usize {
+        self.current.load().roots.len()
     }
 }
 
@@ -1568,7 +1556,11 @@ impl Drop for Database {
 /// transaction manager. Use [`Database::debug()`] to obtain this.
 #[derive(Debug, Clone)]
 pub struct DatabaseStats {
-    /// Number of root variables (globals + locals) currently cached.
+    /// Number of names (globals + locals) with a nonempty tree in the
+    /// current version.
+    ///
+    /// For a persistent database this counts every global in the registry
+    /// from the moment it opens, not only the ones accessed since.
     pub root_count: usize,
     /// B-tree statistics (requires `debug` feature; zeros otherwise).
     pub btree: BTreeStats,
@@ -1734,7 +1726,8 @@ impl DatabaseBuilder {
         }
 
         Ok(Database {
-            roots: Arc::new(RwLock::new(BTreeMap::new())),
+            current: Database::initial(OrdMap::new()),
+            increments: Arc::new(Mutex::new(())),
             btree: Arc::new(builder.build()?),
             storage: Some(storage),
             txn_manager: Arc::new(TransactionManager::default()),
@@ -1817,8 +1810,16 @@ impl DatabaseOverride {
 
         let btree = Arc::new(builder.build()?);
 
+        let roots = storage
+            .registry_entries()
+            .await
+            .into_iter()
+            .map(|(g, pid)| (Name::Global(g.into()), NodeId::from(pid)))
+            .collect();
+
         let db = Database {
-            roots: Arc::new(RwLock::new(BTreeMap::new())),
+            current: Database::initial(roots),
+            increments: Arc::new(Mutex::new(())),
             btree,
             storage: Some(Arc::clone(&storage)),
             txn_manager: Arc::new(TransactionManager::default()),
@@ -2357,18 +2358,18 @@ mod tests {
     #[tokio::test]
     async fn in_memory_creates_empty_database() {
         let db = Database::in_memory().unwrap();
-        assert_eq!(db.root_count().await, 0);
+        assert_eq!(db.root_count(), 0);
     }
 
     #[tokio::test]
     async fn get_root_returns_none_for_unknown() {
         let db = Database::in_memory().unwrap();
         let name = global!("TEST");
-        assert!(db.get_root(&name).await.unwrap().is_none());
+        assert!(db.get_root(&name).is_none());
     }
 
     #[tokio::test]
-    async fn ensure_root_creates_and_caches() {
+    async fn ensure_root_creates_once() {
         let db = Database::in_memory().unwrap();
         let name = global!("TEST");
 
@@ -2377,33 +2378,32 @@ mod tests {
 
         // Same root returned
         assert_eq!(root1, root2);
-        assert_eq!(db.root_count().await, 1);
+        assert_eq!(db.root_count(), 1);
     }
 
     #[tokio::test]
-    async fn ensure_root_returns_cached_on_second_call() {
+    async fn ensure_root_returns_the_published_root_on_second_call() {
         let db = Database::in_memory().unwrap();
         let name = global!("TEST");
 
         let root1 = db.ensure_root(&name).await.unwrap();
-        assert!(db.get_root(&name).await.unwrap().is_some());
+        assert!(db.get_root(&name).is_some());
 
         let root2 = db.ensure_root(&name).await.unwrap();
         assert_eq!(root1, root2);
     }
 
     #[tokio::test]
-    async fn remove_root_removes_from_cache() {
+    async fn remove_root_drops_the_mapping() {
         let db = Database::in_memory().unwrap();
         let name = global!("TEST");
 
-        let root = db.ensure_root(&name).await.unwrap();
-        assert_eq!(db.root_count().await, 1);
+        db.ensure_root(&name).await.unwrap();
+        assert_eq!(db.root_count(), 1);
 
-        let removed = db.remove_root(&name).await.unwrap();
-        assert_eq!(removed, Some(root));
-        assert_eq!(db.root_count().await, 0);
-        assert!(db.get_root(&name).await.unwrap().is_none());
+        db.remove_root(&name).await.unwrap();
+        assert_eq!(db.root_count(), 0);
+        assert!(db.get_root(&name).is_none());
     }
 
     #[tokio::test]
@@ -2417,7 +2417,7 @@ mod tests {
 
         // Different roots for same name in different namespaces
         assert_ne!(global_root, local_root);
-        assert_eq!(db.root_count().await, 2);
+        assert_eq!(db.root_count(), 2);
     }
 
     #[tokio::test]
@@ -2430,9 +2430,40 @@ mod tests {
 
         db.update_root(&name, new_root).await.unwrap();
 
-        let fetched = db.get_root(&name).await.unwrap();
+        let fetched = db.get_root(&name);
         assert_eq!(fetched, Some(new_root));
         assert_ne!(fetched, Some(root1));
+    }
+
+    /// `Database::increment` holds one lock across its read, modify and
+    /// write, so concurrent increments of one local never lose an update.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_increments_do_not_lose_updates() {
+        const N: i64 = 100;
+
+        let db = Database::in_memory().unwrap();
+        let name = local!("CTR");
+        let key = rumps_types::key![1];
+
+        let incs: Vec<_> = (0..N)
+            .map(|_| {
+                let db = db.clone();
+                let name = name.clone();
+                let key = key.clone();
+                tokio::spawn(async move {
+                    db.increment(&name, &key, Increment::from(1i64)).await
+                })
+            })
+            .collect();
+
+        let vals: Vec<Value> = stream::iter(incs)
+            .then(|h| async move { h.await.unwrap() })
+            .try_collect()
+            .await
+            .unwrap();
+
+        assert_eq!(vals.len(), usize::try_from(N).unwrap());
+        assert_eq!(db.get(&name, &key).await.unwrap(), Some(Value::Integer(N)));
     }
 
     #[tokio::test]
@@ -2448,7 +2479,7 @@ mod tests {
             let name = global!("PATIENT");
 
             let root = db.ensure_root(&name).await.unwrap();
-            assert_eq!(db.root_count().await, 1);
+            assert_eq!(db.root_count(), 1);
 
             // Flush and close
             db.flush().await.unwrap();
@@ -2462,10 +2493,10 @@ mod tests {
             let db = Database::open(&db_path).await.unwrap();
             let name = global!("PATIENT");
 
-            // Root should be lazy-loaded from registry
-            let loaded_root = db.get_root(&name).await.unwrap();
+            // The initial version holds the root read from the registry
+            let loaded_root = db.get_root(&name);
             assert_eq!(loaded_root, Some(root));
-            assert_eq!(db.root_count().await, 1);
+            assert_eq!(db.root_count(), 1);
 
             db.close().await.unwrap();
         }
@@ -2486,7 +2517,7 @@ mod tests {
             let r2 = db.ensure_root(&global!("VAR2")).await.unwrap();
             let r3 = db.ensure_root(&global!("VAR3")).await.unwrap();
 
-            assert_eq!(db.root_count().await, 3);
+            assert_eq!(db.root_count(), 3);
 
             db.flush().await.unwrap();
             db.close().await.unwrap();
@@ -2498,18 +2529,9 @@ mod tests {
         {
             let db = Database::open(&db_path).await.unwrap();
 
-            assert_eq!(
-                db.get_root(&global!("VAR1")).await.unwrap(),
-                Some(root1)
-            );
-            assert_eq!(
-                db.get_root(&global!("VAR2")).await.unwrap(),
-                Some(root2)
-            );
-            assert_eq!(
-                db.get_root(&global!("VAR3")).await.unwrap(),
-                Some(root3)
-            );
+            assert_eq!(db.get_root(&global!("VAR1")), Some(root1));
+            assert_eq!(db.get_root(&global!("VAR2")), Some(root2));
+            assert_eq!(db.get_root(&global!("VAR3")), Some(root3));
 
             db.close().await.unwrap();
         }
@@ -4448,7 +4470,7 @@ mod tests {
             .await;
             let a = global!("A");
 
-            let root = db.get_root(&a).await.unwrap().unwrap();
+            let root = db.get_root(&a).unwrap();
             let kept = db
                 .btree
                 .search_from_node(root, &key![1, 4])
@@ -4462,7 +4484,7 @@ mod tests {
 
             #[cfg(feature = "debug")]
             assert_eq!(db.debug().await.btree.entries_read, read);
-            let root = db.get_root(&a).await.unwrap().unwrap();
+            let root = db.get_root(&a).unwrap();
             let after = db
                 .btree
                 .search_from_node(root, &key![1, 4])
@@ -4741,7 +4763,7 @@ mod tests {
                             );
 
                             // A tree that reads right can still be invalid
-                            if let Some(r) = db.get_root(name).await.unwrap() {
+                            if let Some(r) = db.get_root(name) {
                                 assert_valid(&db.btree, r, &at).await;
                             }
 
