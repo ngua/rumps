@@ -683,7 +683,7 @@ impl BTree {
     /// ```ignore
     /// let new_root = btree.set_at(root, &key, "John Doe".into()).await?;
     /// // The root always changes, so the Database layer always updates it
-    /// db.update_root(&name, new_root).await;
+    /// db.update_root(&mut publ, &name, new_root).await;
     /// ```
     pub(crate) async fn set_at(
         &self,
@@ -696,7 +696,8 @@ impl BTree {
         let r = self.apply(Some(root), ops, &mut ctx).await?;
 
         // The retired garbage is dropped, which leaves its nodes allocated:
-        // readers still read from the live root, so one may be walking them
+        // no version receives it, so nothing tells when the last reader
+        // that can reach them is gone
         ctx.finish(self).await?;
 
         r.ok_or_else(|| {
@@ -765,8 +766,8 @@ impl BTree {
     ///
     /// ```ignore
     /// match btree.kill_at(root, &key).await? {
-    ///     Some(new_root) => db.update_root(&name, new_root).await,
-    ///     None => db.remove_root(&name).await,
+    ///     Some(new_root) => db.update_root(&mut publ, &name, new_root).await,
+    ///     None => db.remove_root(&mut publ, &name).await,
     /// }
     /// ```
     pub(crate) async fn kill_at(
@@ -779,7 +780,8 @@ impl BTree {
         let r = self.apply(Some(root), ops, &mut ctx).await?;
 
         // The retired garbage is dropped, which leaves its nodes allocated:
-        // readers still read from the live root, so one may be walking them
+        // no version receives it, so nothing tells when the last reader
+        // that can reach them is gone
         ctx.finish(self).await.map(|_| r)
     }
 

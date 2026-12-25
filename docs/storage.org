@@ -582,11 +582,18 @@ All writes to globals /must/ occur within transactions. This ensures:
    - Reads merge the buffer over the pinned version
 
 3a. Commit
-   - Validate the write set for conflicts, then record it
-   - Apply the buffered writes, logging one SET or KILL per
-     write (writes to one global are applied in order; globals are
-     applied in parallel)
-   - Log TXN_COMMIT
+   - Take the publication mutex, held until the commit is published
+   - Validate the write set for conflicts, then record it, which
+     assigns the commit timestamp
+   - Log one SET or KILL per write to a global, then TXN_COMMIT,
+     as one batch
+   - Apply the buffered writes (writes to one global are applied in
+     order; globals are applied in parallel), each from the current
+     version
+   - Publish every new root in one version at the commit timestamp;
+     the version it supersedes receives the nodes the applies
+     retired, which are freed once no reader pins it
+   - Release the publication mutex
    - fsync WAL (durability point!)
    - Write the dirty pages to the data file and fsync it
 

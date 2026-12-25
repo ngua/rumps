@@ -13,6 +13,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use arc_swap::ArcSwap;
 use imbl::OrdMap;
 use rumps_types::Name;
 use tokio::sync::mpsc::UnboundedSender;
@@ -157,15 +158,6 @@ impl Version {
         self.roots.get(name).copied()
     }
 
-    /// A version with the timestamps and chain of this one, and `roots` in
-    /// place of its root map.
-    ///
-    /// The new version does not supersede this one: neither keeps the other
-    /// alive, and this version keeps no garbage for it.
-    pub(crate) fn with_roots(&self, roots: OrdMap<Name, NodeId>) -> Self {
-        Self::new(self.ts, self.seq, roots, Arc::clone(&self.chain))
-    }
-
     /// Supersedes this version with `next`, handing it `garbage`: the nodes
     /// that the commits newly published in `next` retired.
     ///
@@ -212,6 +204,72 @@ impl Version {
     }
 }
 
+/// The right to replace the current version, which one task holds at a
+/// time.
+///
+/// `Database` keeps it behind its publication mutex, and every change of a
+/// root happens while holding it, from reading the roots it starts from to
+/// publishing the version that follows. No other task can therefore
+/// publish in between, so the versions form one chain, each superseded by
+/// the next in increasing timestamp order; a version that a concurrent
+/// publication left out of the chain would never be handed the garbage of
+/// the commits after it, and the garbage it was handed would be freed while
+/// a reader pinned before it could still reach it.
+pub(crate) struct Publication {
+    /// The current version, which `readers` shares for pinning.
+    current: Arc<ArcSwap<Version>>,
+}
+
+impl Publication {
+    /// The right to replace the current version, which starts as `v`.
+    pub(crate) fn new(v: Version) -> Self {
+        Self {
+            current: Arc::new(ArcSwap::from_pointee(v)),
+        }
+    }
+
+    /// A handle on the current version, for readers to pin it without
+    /// holding this; a reader only loads from it and never stores.
+    pub(crate) fn readers(&self) -> Arc<ArcSwap<Version>> {
+        Arc::clone(&self.current)
+    }
+
+    /// The current version, which no other task can replace while this is
+    /// held.
+    pub(crate) fn current(&self) -> Arc<Version> {
+        self.current.load_full()
+    }
+
+    /// Publishes the version that follows the current one: at timestamp
+    /// `ts`, with the root map of the current version changed by `f`, and
+    /// at WAL position `seq`, or the current version's when `seq` is
+    /// `None`. The current version is superseded by it and receives
+    /// `garbage`, the nodes that the commits it includes retired.
+    ///
+    /// Fails, publishing nothing, when `ts` is not newer than the current
+    /// version's timestamp; see `Version::supersede`.
+    pub(crate) fn publish(
+        &mut self,
+        ts: TransactionTimestamp,
+        seq: Option<WalSequence>,
+        f: impl FnOnce(&mut OrdMap<Name, NodeId>),
+        garbage: Vec<Garbage>,
+    ) -> Result<()> {
+        let cur = self.current();
+        let mut roots = cur.roots.clone();
+        f(&mut roots);
+        let next = Arc::new(Version::new(
+            ts,
+            seq.or(cur.seq),
+            roots,
+            Arc::clone(&cur.chain),
+        ));
+        cur.supersede(Arc::clone(&next), garbage)?;
+        self.current.store(next);
+        Ok(())
+    }
+}
+
 impl Drop for Version {
     /// Releases this version and the run of successors it was the last
     /// holder of, one at a time rather than recursively, and records the
@@ -239,6 +297,7 @@ impl Drop for Version {
 mod tests {
     use std::iter;
 
+    use rumps_types::local;
     use tokio::sync::mpsc::{self, UnboundedReceiver};
 
     use super::*;
@@ -373,6 +432,77 @@ mod tests {
             ]
         );
         assert_eq!(c.oldest(), TransactionTimestamp::from(3));
+    }
+
+    /// A publication supersedes the current version with the next one,
+    /// which takes the place of the current version and keeps its WAL
+    /// position unless given one, and hands the superseded version the
+    /// garbage, which it releases once dropped.
+    #[test]
+    fn publish_supersedes_the_current_version() {
+        let (c, mut rx) = chain();
+        let v0 = Version::new(
+            TransactionTimestamp::from(0),
+            Some(WalSequence::from(3)),
+            OrdMap::new(),
+            Arc::clone(&c),
+        );
+        let mut publ = Publication::new(v0);
+        let readers = publ.readers();
+        let pin = readers.load_full();
+
+        publ.publish(
+            TransactionTimestamp::from(1),
+            None,
+            |r| {
+                r.insert(local!("A"), NodeId::from(5));
+            },
+            vec![Garbage::Node(NodeId::from(7))],
+        )
+        .unwrap();
+        let v1 = readers.load_full();
+        assert_eq!(v1.ts, TransactionTimestamp::from(1));
+        assert_eq!(v1.seq, Some(WalSequence::from(3)));
+        assert_eq!(v1.root(&local!("A")), Some(NodeId::from(5)));
+        assert!(Arc::ptr_eq(&v1, &publ.current()));
+
+        publ.publish(
+            TransactionTimestamp::from(2),
+            Some(WalSequence::from(9)),
+            |r| {
+                r.remove(&local!("A"));
+            },
+            vec![],
+        )
+        .unwrap();
+        let v2 = readers.load_full();
+        assert_eq!(v2.seq, Some(WalSequence::from(9)));
+        assert!(v2.roots.is_empty());
+
+        drop(v1);
+        assert!(received(&mut rx).is_empty());
+        drop(pin);
+        assert_eq!(received(&mut rx), vec![Garbage::Node(NodeId::from(7))]);
+        assert_eq!(c.oldest(), TransactionTimestamp::from(2));
+    }
+
+    /// A publication at a timestamp that is not newer than the current
+    /// version's publishes nothing.
+    #[test]
+    fn publish_at_an_older_timestamp_fails() {
+        let (c, _rx) = chain();
+        let mut publ = Publication::new(Version::new(
+            TransactionTimestamp::from(4),
+            None,
+            OrdMap::new(),
+            Arc::clone(&c),
+        ));
+
+        assert!(matches!(
+            publ.publish(TransactionTimestamp::from(4), None, |_| (), vec![]),
+            Err(StorageError::InvalidOperation(_))
+        ));
+        assert_eq!(publ.current().ts, TransactionTimestamp::from(4));
     }
 
     #[test]

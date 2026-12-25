@@ -107,12 +107,12 @@
 //! [`Name`]: rumps_types::Name
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicBool, AtomicU64};
+use std::{fs, mem};
 
 use arc_swap::ArcSwap;
 use fs2::FileExt;
@@ -123,7 +123,7 @@ use rumps_types::{
 };
 use tokio::sync::{Mutex, mpsc};
 
-use crate::btree::{ApplyCtx, BTree, BTreeBuilder, BTreeStats, Op};
+use crate::btree::{ApplyCtx, BTree, BTreeBuilder, BTreeStats, Garbage, Op};
 use crate::engine::{
     Disk, MetadataPage, Opened, SafeReconfiguration, StorageConfig,
     StorageMetadata, Superblock,
@@ -135,8 +135,8 @@ use crate::transaction::{
     Transaction, TransactionBuilder, TransactionId, TransactionManager,
     TransactionTimestamp,
 };
-use crate::version::{Chain, Reclaimer, Version};
-use crate::wal::{CommittedOp, SyncMode, WalOp, WalRecord};
+use crate::version::{Chain, Publication, Reclaimer, Version};
+use crate::wal::{CommittedOp, SyncMode, WalOp, WalRecord, WalSequence};
 
 /// Database providing namespace management over a B-tree.
 ///
@@ -160,19 +160,27 @@ use crate::wal::{CommittedOp, SyncMode, WalOp, WalRecord};
 ///
 /// `Database` is designed for shared access via `Arc<Database>`. The root
 /// of each name's tree is read from the current version without a lock,
-/// and replaced by swapping in a new version.
+/// and replaced by publishing a new version under the publication mutex.
 #[derive(Clone)]
 pub struct Database {
     /// The current version, which maps each name with a nonempty tree to
     /// its root.
     ///
     /// Built from the registry at open, so a global absent from it has an
-    /// empty tree; replaced by a new version whenever a root changes.
+    /// empty tree; replaced by a new version whenever a root changes, only
+    /// through `publication`.
     current: Arc<ArcSwap<Version>>,
 
-    /// Held across the read, modify and write of `Database::increment`,
-    /// so that concurrent increments are serialized.
-    increments: Arc<Mutex<()>>,
+    /// The publication mutex: the only way to replace `current`.
+    ///
+    /// Every change of a root holds it from reading the root it starts
+    /// from to publishing the version that follows: a commit across its
+    /// validation, WAL append, applies and publication, and a write to a
+    /// local outside a transaction across its read, apply and publication.
+    /// Each publication therefore builds on the version before it, so no
+    /// change of a root is lost to a concurrent one, and the versions form
+    /// one chain in timestamp order.
+    pub(crate) publication: Arc<Mutex<Publication>>,
 
     /// The underlying B-tree (operates on `NodeId`s only).
     btree: Arc<BTree>,
@@ -298,9 +306,10 @@ impl Database {
                 .build()?,
         );
 
+        let publ = Self::initial(&btree, OrdMap::new()).await;
         Ok(Self {
-            current: Self::initial(&btree, OrdMap::new()).await,
-            increments: Arc::new(Mutex::new(())),
+            current: publ.readers(),
+            publication: Arc::new(Mutex::new(publ)),
             btree,
             storage: Some(storage),
             txn_manager: Arc::new(TransactionManager::default()),
@@ -632,13 +641,16 @@ impl Database {
         if matches!(name, Name::Global(_)) {
             Err(StorageError::GlobalRequiresTransaction.into())
         } else {
-            // Locals can be modified directly (no WAL, no persistence)
-            let root = self.ensure_root(name).await?;
+            // Locals can be modified directly (no WAL, no persistence). The
+            // publication is held from reading the root to publishing the
+            // new one, so that no concurrent change of the root is lost
+            let mut publ = self.publication.lock().await;
+            let root = self.ensure_root(&mut publ, name).await?;
 
             let new_root = self.btree.set_at(root, key, val).await?;
 
             if new_root != root {
-                self.update_root(name, new_root).await?;
+                self.update_root(&mut publ, name, new_root).await?;
             }
 
             Ok(())
@@ -647,8 +659,9 @@ impl Database {
 
     /// Atomically increments a numeric value at the given path.
     ///
-    /// The read-modify-write is performed under one lock shared by every
-    /// increment, so concurrent increments on the same local are serialized.
+    /// The read-modify-write is performed under the publication mutex, held
+    /// by every change of a root, so concurrent increments on the same local
+    /// are serialized.
     ///
     /// If the key does not exist, it is treated as `Value::Integer(0)`.
     /// Returns the new value after incrementing.
@@ -685,12 +698,13 @@ impl Database {
             Err(StorageError::GlobalRequiresTransaction.into())
         } else {
             // Held until the new root is published, so that a concurrent
-            // increment cannot read the value this one replaces. This is
-            // fine in practice since the entire operation is in-memory and
-            // short-lived.
-            let _held = self.increments.lock().await;
+            // increment cannot read the value this one replaces. It is the
+            // publication, which every commit holds as well, so the wait is
+            // bounded by whichever commit holds it rather than by this
+            // read-modify-write, which is in memory and short-lived.
+            let mut publ = self.publication.lock().await;
 
-            let root = self.ensure_root(name).await?;
+            let root = self.ensure_root(&mut publ, name).await?;
 
             let cur = self.btree.get_at(root, key).await?;
             let val = cur.unwrap_or(Value::Integer(0));
@@ -699,7 +713,7 @@ impl Database {
             let new_root = self.btree.set_at(root, key, new.clone()).await?;
 
             if new_root != root {
-                self.update_root(name, new_root).await?;
+                self.update_root(&mut publ, name, new_root).await?;
             }
 
             Ok(new)
@@ -778,7 +792,10 @@ impl Database {
         if matches!(name, Name::Global(_)) {
             Err(StorageError::GlobalRequiresTransaction)
         } else {
-            let opt_root = self.get_root(name);
+            // Held from reading the root to publishing the new one, as in
+            // `Database::set`
+            let mut publ = self.publication.lock().await;
+            let opt_root = publ.current().root(name);
             match opt_root {
                 None => Ok(()),
                 Some(root) => {
@@ -786,9 +803,9 @@ impl Database {
 
                     match opt_new_root {
                         Some(new_root) if new_root != root => {
-                            self.update_root(name, new_root).await
+                            self.update_root(&mut publ, name, new_root).await
                         }
-                        None => self.remove_root(name).await,
+                        None => self.remove_root(&mut publ, name).await,
                         _ => Ok(()),
                     }
                 }
@@ -1240,47 +1257,48 @@ impl Database {
             })
     }
 
-    /// Applies `ops`, one transaction's operations on `name`, to the tree of
-    /// `name` in one `BTree::apply`, and installs the root it returns: a new
-    /// root replaces the old one, and a tree the apply emptied loses its
-    /// root.
+    /// Applies `ops`, one transaction's operations on `name`, in one
+    /// `BTree::apply` to the tree of `name` in the version current under
+    /// `publ`, and ends the apply, which moves the nodes it owns into the
+    /// node cache. Returns the root the apply left and the garbage it
+    /// retired, without publishing either: `Database::publish` does, once
+    /// every name of the transaction is applied, so that no reader sees
+    /// part of it.
     ///
     /// `Transaction::commit` calls it once per name it writes, after logging
     /// the writes, and recovery once per name of each transaction it
     /// replays; unlike `Database::set`, it writes globals.
     pub(crate) async fn apply(
         &self,
-        name: &Name,
+        publ: &Publication,
+        name: Name,
         ops: impl IntoIterator<Item = (Key, Op)>,
-    ) -> crate::error::Result<()> {
-        let root = self.get_root(name);
+    ) -> crate::error::Result<Applied> {
         let mut ctx = ApplyCtx::default();
-        let new_root = self.btree.apply(root, ops, &mut ctx).await?;
-
-        // The retired garbage is dropped, which leaves its nodes allocated:
-        // readers still read from the live root, so one may be walking them
-        ctx.finish(&self.btree).await?;
-
-        match (root, new_root) {
-            (Some(r), Some(n)) if r == n => Ok(()),
-            (_, Some(n)) => self.update_root(name, n).await,
-            (Some(_), None) => self.remove_root(name).await,
-            (None, None) => Ok(()),
-        }
+        let root = publ.current().root(&name);
+        let root = self.btree.apply(root, ops, &mut ctx).await?;
+        let garbage = ctx.finish(&self.btree).await?;
+        Ok(Applied {
+            name,
+            root,
+            garbage,
+        })
     }
 
-    /// Appends `recs` to the WAL as one contiguous batch.
+    /// Appends `recs` to the WAL as one contiguous batch, and returns the
+    /// sequence of its last record.
     ///
-    /// Does nothing when `recs` is empty or the database is in memory.
+    /// Does nothing and returns `None` when `recs` is empty or the database
+    /// is in memory.
     pub(crate) async fn wal_append_batch(
         &self,
         recs: Vec<WalRecord>,
-    ) -> crate::error::Result<()> {
+    ) -> crate::error::Result<Option<WalSequence>> {
         match self.storage.as_ref() {
             Some(storage) if !recs.is_empty() => {
-                storage.wal_append_batch(recs).await.map(|_| ())
+                storage.wal_append_batch(recs).await.map(Some)
             }
-            _ => Ok(()),
+            _ => Ok(None),
         }
     }
 
@@ -1312,9 +1330,10 @@ impl Database {
         btree: Arc<BTree>,
         txn_manager: Arc<TransactionManager>,
     ) -> crate::error::Result<Self> {
+        let publ = Self::initial(&btree, OrdMap::new()).await;
         Ok(Self {
-            current: Self::initial(&btree, OrdMap::new()).await,
-            increments: Arc::new(Mutex::new(())),
+            current: publ.readers(),
+            publication: Arc::new(Mutex::new(publ)),
             btree,
             storage: None,
             txn_manager,
@@ -1329,10 +1348,13 @@ impl Database {
     /// state after a crash or unclean shutdown.
     ///
     /// Each transaction is replayed with one `Database::apply` per name it
-    /// wrote, as `Transaction::commit` applied it. A commit logs its records
-    /// as one contiguous batch, so the records of a transaction form one run
-    /// of the log; a transaction whose records were not contiguous would
-    /// only take one apply per run, each still in log order.
+    /// wrote, as `Transaction::commit` applied it, and published as one
+    /// version at a timestamp of its own, carrying the WAL position of the
+    /// last record replayed into it. A commit logs its records as one
+    /// contiguous batch, so the records of a transaction form one run of
+    /// the log; a transaction whose records were not contiguous would only
+    /// take one apply per name and one version per run, each still in log
+    /// order.
     async fn recover(
         &self,
         redo: Vec<CommittedOp>,
@@ -1341,6 +1363,9 @@ impl Database {
         // name's in log order
         struct Run {
             txn_id: TransactionId,
+            /// The WAL position of the run's last record so far, which the
+            /// version the run publishes carries.
+            seq: WalSequence,
             ops: BTreeMap<Name, Vec<(Key, Op)>>,
         }
 
@@ -1351,33 +1376,47 @@ impl Database {
             };
             match runs.last_mut() {
                 Some(r) if r.txn_id == c.txn_id => {
-                    r.ops.entry(name).or_default().push((key, op))
+                    r.seq = c.seq;
+                    r.ops.entry(name).or_default().push((key, op));
                 }
                 _ => runs.push(Run {
                     txn_id: c.txn_id,
+                    seq: c.seq,
                     ops: BTreeMap::from([(name, vec![(key, op)])]),
                 }),
             }
             runs
         });
 
-        stream::iter(runs.into_iter().flat_map(|r| r.ops).map(Ok))
-            .try_for_each(
-                |(name, ops)| async move { self.apply(&name, ops).await },
-            )
+        let mut publ = self.publication.lock().await;
+        stream::iter(runs.into_iter().map(Ok))
+            .try_fold(&mut *publ, |publ, r| async move {
+                let seq = r.seq;
+                let applied = stream::iter(r.ops.into_iter().map(Ok))
+                    .and_then(|(name, ops)| self.apply(publ, name, ops))
+                    .try_collect()
+                    .await?;
+                let ts = self.txn_manager.current_timestamp();
+                self.publish(publ, ts, Some(seq), applied).await?;
+                Ok(publ)
+            })
             .await
+            .map(drop)
     }
 
-    /// The current version of a database whose names have the trees rooted
-    /// at `roots` in `btree`, on a chain whose garbage goes to a new
-    /// reclaimer of `btree`.
+    /// The publication of a database whose names have the trees rooted at
+    /// `roots` in `btree`, at timestamp `0`, on a chain whose garbage goes
+    /// to a new reclaimer of `btree`.
+    ///
+    /// Every commit has a newer timestamp, since `TransactionManager`
+    /// hands out timestamps from `1`.
     async fn initial(
         btree: &Arc<BTree>,
         roots: OrdMap<Name, NodeId>,
-    ) -> Arc<ArcSwap<Version>> {
+    ) -> Publication {
         let ts = TransactionTimestamp::from(0);
         let chain = Arc::new(Chain::new(Self::reclaimer(btree).await, ts));
-        Arc::new(ArcSwap::from_pointee(Version::new(ts, None, roots, chain)))
+        Publication::new(Version::new(ts, None, roots, chain))
     }
 
     /// Starts the background reclaimer of `btree`, and returns the chain's
@@ -1443,17 +1482,55 @@ impl Database {
         })
     }
 
-    /// Replaces the current version with one whose root map is the current
-    /// one changed by `f`, and evaluates to the version it replaced.
+    /// Publishes, under `publ`, the version that follows the current one at
+    /// timestamp `ts` and WAL position `seq`, or the current version's when
+    /// `seq` is `None`. In it, each name of `applied` has the root its apply
+    /// left, or no root when the apply emptied its tree, and the version it
+    /// supersedes receives the garbage of every apply in `applied`.
     ///
-    /// `f` may run more than once, when a concurrent call replaces the
-    /// current version first.
-    fn publish(&self, f: impl Fn(&mut OrdMap<Name, NodeId>)) -> Arc<Version> {
-        self.current.rcu(|v| {
-            let mut roots = v.roots.clone();
-            f(&mut roots);
-            v.with_roots(roots)
-        })
+    /// Once the version is published, the registry follows the root of
+    /// each persistent global in `applied`.
+    pub(crate) async fn publish(
+        &self,
+        publ: &mut Publication,
+        ts: TransactionTimestamp,
+        seq: Option<WalSequence>,
+        mut applied: Vec<Applied>,
+    ) -> crate::error::Result<()> {
+        let garbage = applied
+            .iter_mut()
+            .flat_map(|a| mem::take(&mut a.garbage))
+            .collect();
+        publ.publish(
+            ts,
+            seq,
+            |roots| {
+                applied.iter().for_each(|a| match a.root {
+                    Some(r) => {
+                        roots.insert(a.name.clone(), r);
+                    }
+                    None => {
+                        roots.remove(&a.name);
+                    }
+                })
+            },
+            garbage,
+        )?;
+
+        stream::iter(applied.into_iter().map(Ok))
+            .try_for_each(|a| async move {
+                match (a.name, self.storage.as_ref(), a.root) {
+                    (Name::Global(g), Some(s), Some(r)) => {
+                        s.registry_insert(g.to_string(), page::PageId::from(r))
+                            .await
+                    }
+                    (Name::Global(g), Some(s), None) => {
+                        s.registry_remove(&g).await
+                    }
+                    _ => Ok(()),
+                }
+            })
+            .await
     }
 
     /// The root of the tree of `name` in the current version, or `None`
@@ -1462,102 +1539,90 @@ impl Database {
         self.current.load().root(name)
     }
 
-    /// Gets or creates a root for a variable name.
+    /// Gets or creates the root of the tree of `name` under `publ`.
     ///
-    /// If the variable doesn't exist, creates a new empty tree and returns
-    /// its root. For persistent globals, also registers the new root in
-    /// the storage registry.
-    async fn ensure_root(&self, name: &Name) -> crate::error::Result<NodeId> {
-        match self.get_root(name) {
+    /// When `name` has no tree, creates an empty one and publishes it with
+    /// `update_root`, so a `set` or `increment` that creates a name
+    /// publishes twice, once for the empty tree and once for the write, and
+    /// a reader can pin the version in between, in which the name exists
+    /// with an empty tree. Task `6.10` removes both, along with this method,
+    /// when a write to a local becomes an implicit commit whose
+    /// `BTree::apply` creates the tree from `None`.
+    async fn ensure_root(
+        &self,
+        publ: &mut Publication,
+        name: &Name,
+    ) -> crate::error::Result<NodeId> {
+        match publ.current().root(name) {
             Some(root) => Ok(root),
             None => {
                 let root = self.btree.create_tree().await?;
-
-                // `or_insert` keeps the root of a concurrent `ensure_root`
-                // that published first, so the version this one replaced
-                // says which of the two trees survives
-                let prev = self.publish(|roots| {
-                    roots.entry(name.clone()).or_insert(root);
-                });
-
-                match prev.root(name) {
-                    // The other task registers its own root
-                    Some(kept) => {
-                        self.btree.delete_tree(root).await?;
-                        Ok(kept)
-                    }
-                    None => {
-                        // For globals with storage, register in registry
-                        if let (Name::Global(g), Some(storage)) =
-                            (name, self.storage.as_ref())
-                        {
-                            storage
-                                .registry_insert(
-                                    g.to_string(),
-                                    crate::page::PageId::from(root),
-                                )
-                                .await?;
-                        }
-
-                        Ok(root)
-                    }
-                }
+                self.update_root(publ, name, root).await.map(|()| root)
             }
         }
     }
 
-    /// Removes a variable's root from the current version.
+    /// Publishes, under `publ`, a version in which `name` has no tree, at a
+    /// timestamp of its own; for a persistent global, also removes it from
+    /// the registry.
     ///
     /// This does NOT delete the tree's nodes; use `delete_tree()` on the
     /// B-tree for that. This only removes the mapping from `name` to its
     /// root.
-    ///
-    /// For persistent globals, also removes from the registry.
-    async fn remove_root(&self, name: &Name) -> crate::error::Result<()> {
-        self.publish(|roots| {
-            roots.remove(name);
-        });
-
-        // For globals with storage, remove from registry
-        if let (Name::Global(g), Some(storage)) = (name, self.storage.as_ref())
-        {
-            storage.registry_remove(g).await?;
-        }
-
-        Ok(())
+    async fn remove_root(
+        &self,
+        publ: &mut Publication,
+        name: &Name,
+    ) -> crate::error::Result<()> {
+        let ts = self.txn_manager.current_timestamp();
+        let applied = Applied {
+            name: name.clone(),
+            root: None,
+            garbage: Vec::new(),
+        };
+        self.publish(publ, ts, None, vec![applied]).await
     }
 
-    /// Updates the root for a variable name.
+    /// Publishes, under `publ`, a version in which `new_root` is the root of
+    /// the tree of `name`, at a timestamp of its own; for a persistent
+    /// global, also records it in the registry.
     ///
     /// Called after operations that change the tree structure (splits,
     /// merges) which may result in a new root `NodeId`.
     async fn update_root(
         &self,
+        publ: &mut Publication,
         name: &Name,
         new_root: NodeId,
     ) -> crate::error::Result<()> {
-        self.publish(|roots| {
-            roots.insert(name.clone(), new_root);
-        });
-
-        // For globals with storage, update registry
-        if let (Name::Global(g), Some(storage)) = (name, self.storage.as_ref())
-        {
-            storage
-                .registry_insert(
-                    g.to_string(),
-                    crate::page::PageId::from(new_root),
-                )
-                .await?;
-        }
-
-        Ok(())
+        let ts = self.txn_manager.current_timestamp();
+        let applied = Applied {
+            name: name.clone(),
+            root: Some(new_root),
+            garbage: Vec::new(),
+        };
+        self.publish(publ, ts, None, vec![applied]).await
     }
 
     /// Returns the number of names with a root in the current version.
     fn root_count(&self) -> usize {
         self.current.load().roots.len()
     }
+}
+
+/// What applying one name's operations left: the root of the name's tree
+/// after the apply, or `None` when the apply emptied it, and the nodes the
+/// apply retired, which stay allocated until no reader can reach them.
+///
+/// `Database::publish` installs both, for every name of a commit at once.
+#[derive(Debug)]
+pub(crate) struct Applied {
+    /// The name whose tree was applied to.
+    name: Name,
+    /// The root the apply left, or `None` for an empty tree.
+    root: Option<NodeId>,
+    /// The nodes the apply retired.
+    garbage: Vec<Garbage>,
 }
 
 /// Automatic cleanup on drop.
@@ -1800,9 +1865,10 @@ impl DatabaseBuilder {
 
         let btree = Arc::new(builder.build()?);
 
+        let publ = Database::initial(&btree, OrdMap::new()).await;
         Ok(Database {
-            current: Database::initial(&btree, OrdMap::new()).await,
-            increments: Arc::new(Mutex::new(())),
+            current: publ.readers(),
+            publication: Arc::new(Mutex::new(publ)),
             btree,
             storage: Some(storage),
             txn_manager: Arc::new(TransactionManager::default()),
@@ -1892,9 +1958,10 @@ impl DatabaseOverride {
             .map(|(g, pid)| (Name::Global(g.into()), NodeId::from(pid)))
             .collect();
 
+        let publ = Database::initial(&btree, roots).await;
         let db = Database {
-            current: Database::initial(&btree, roots).await,
-            increments: Arc::new(Mutex::new(())),
+            current: publ.readers(),
+            publication: Arc::new(Mutex::new(publ)),
             btree,
             storage: Some(Arc::clone(&storage)),
             txn_manager: Arc::new(TransactionManager::default()),
@@ -2532,8 +2599,14 @@ mod tests {
         let db = Database::in_memory().await.unwrap();
         let name = global!("TEST");
 
-        let root1 = db.ensure_root(&name).await.unwrap();
-        let root2 = db.ensure_root(&name).await.unwrap();
+        let root1 = db
+            .ensure_root(&mut *db.publication.lock().await, &name)
+            .await
+            .unwrap();
+        let root2 = db
+            .ensure_root(&mut *db.publication.lock().await, &name)
+            .await
+            .unwrap();
 
         // Same root returned
         assert_eq!(root1, root2);
@@ -2545,10 +2618,16 @@ mod tests {
         let db = Database::in_memory().await.unwrap();
         let name = global!("TEST");
 
-        let root1 = db.ensure_root(&name).await.unwrap();
+        let root1 = db
+            .ensure_root(&mut *db.publication.lock().await, &name)
+            .await
+            .unwrap();
         assert!(db.get_root(&name).is_some());
 
-        let root2 = db.ensure_root(&name).await.unwrap();
+        let root2 = db
+            .ensure_root(&mut *db.publication.lock().await, &name)
+            .await
+            .unwrap();
         assert_eq!(root1, root2);
     }
 
@@ -2557,10 +2636,14 @@ mod tests {
         let db = Database::in_memory().await.unwrap();
         let name = global!("TEST");
 
-        db.ensure_root(&name).await.unwrap();
+        db.ensure_root(&mut *db.publication.lock().await, &name)
+            .await
+            .unwrap();
         assert_eq!(db.root_count(), 1);
 
-        db.remove_root(&name).await.unwrap();
+        db.remove_root(&mut *db.publication.lock().await, &name)
+            .await
+            .unwrap();
         assert_eq!(db.root_count(), 0);
         assert!(db.get_root(&name).is_none());
     }
@@ -2571,8 +2654,14 @@ mod tests {
         let global = global!("X");
         let local = local!("X");
 
-        let global_root = db.ensure_root(&global).await.unwrap();
-        let local_root = db.ensure_root(&local).await.unwrap();
+        let global_root = db
+            .ensure_root(&mut *db.publication.lock().await, &global)
+            .await
+            .unwrap();
+        let local_root = db
+            .ensure_root(&mut *db.publication.lock().await, &local)
+            .await
+            .unwrap();
 
         // Different roots for same name in different namespaces
         assert_ne!(global_root, local_root);
@@ -2584,10 +2673,15 @@ mod tests {
         let db = Database::in_memory().await.unwrap();
         let name = global!("TEST");
 
-        let root1 = db.ensure_root(&name).await.unwrap();
+        let root1 = db
+            .ensure_root(&mut *db.publication.lock().await, &name)
+            .await
+            .unwrap();
         let new_root = NodeId::from(999u64);
 
-        db.update_root(&name, new_root).await.unwrap();
+        db.update_root(&mut *db.publication.lock().await, &name, new_root)
+            .await
+            .unwrap();
 
         let fetched = db.get_root(&name);
         assert_eq!(fetched, Some(new_root));
@@ -2625,6 +2719,109 @@ mod tests {
         assert_eq!(db.get(&name, &key).await.unwrap(), Some(Value::Integer(N)));
     }
 
+    /// Writes to a local outside a transaction and commits that write the
+    /// same local all hold the publication from reading its root to
+    /// publishing the new one, so each builds on the last and none is lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_writes_to_one_local_lose_no_update() {
+        const N: i64 = 100;
+
+        let db = Database::in_memory().await.unwrap();
+        let name = local!("L");
+
+        let writes: Vec<_> = (0..N)
+            .map(|i| {
+                let db = db.clone();
+                let name = name.clone();
+                tokio::spawn(async move {
+                    let k = rumps_types::key![i];
+                    if i % 2 == 0 {
+                        db.set(&name, &k, Value::Integer(i)).await
+                    } else {
+                        let txn = db.txn().await?;
+                        txn.set(&name, &k, Value::Integer(i)).await?;
+                        Ok(txn.commit().await?)
+                    }
+                })
+            })
+            .collect();
+
+        stream::iter(writes)
+            .then(|h| async move { h.await.unwrap() })
+            .try_collect::<Vec<()>>()
+            .await
+            .unwrap();
+
+        let got: Vec<(Key, Value)> = db
+            .collect(&name, Scan::forward(..))
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let want: Vec<(Key, Value)> = (0..N)
+            .map(|i| (rumps_types::key![i], Value::Integer(i)))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    /// The nodes a commit retires are freed once no pin can reach them:
+    /// the version the commit superseded holds them until it is dropped.
+    #[tokio::test]
+    async fn commit_garbage_is_freed_once_unpinned() {
+        use std::time::Duration;
+
+        use futures::future;
+        use rumps_types::key;
+        use tokio::{task, time};
+
+        use crate::btree::tests::tests::reachable;
+
+        let db = Database::in_memory().await.unwrap();
+        let a = global!("A");
+        let txn = db.txn().await.unwrap();
+        let init: Vec<(Key, Value)> =
+            (0..100).map(|i| (key![1, i], Value::Integer(i))).collect();
+        txn.set_many(&a, &init).await.unwrap();
+        txn.commit().await.unwrap();
+
+        let pin = db.pin();
+        let old = reachable(&db.btree, pin.root(&a).unwrap()).await;
+
+        let txn = db.txn().await.unwrap();
+        txn.kill(&a, &key![1]).await.unwrap();
+        txn.set(&a, &key![2], Value::Integer(2)).await.unwrap();
+        txn.commit().await.unwrap();
+
+        let new = reachable(&db.btree, db.pin().root(&a).unwrap()).await;
+        let gone: Vec<NodeId> = old.difference(&new).copied().collect();
+        assert!(!gone.is_empty());
+
+        // `pin` still reaches every retired node
+        stream::iter(0..10).for_each(|_| task::yield_now()).await;
+        gone.iter().for_each(|&id| {
+            assert!(db.btree.resolve_node(id).is_some(), "{id:?}");
+        });
+
+        drop(pin);
+        time::timeout(
+            Duration::from_secs(5),
+            stream::repeat(())
+                .take_while(|_| {
+                    future::ready(
+                        gone.iter()
+                            .any(|&id| db.btree.resolve_node(id).is_some()),
+                    )
+                })
+                .for_each(|_| task::yield_now()),
+        )
+        .await
+        .unwrap();
+        new.iter().for_each(|&id| {
+            assert!(db.btree.resolve_node(id).is_some(), "{id:?}");
+        });
+    }
+
     #[tokio::test]
     async fn disk_persistence_create_and_reopen() {
         use tempfile::TempDir;
@@ -2637,7 +2834,10 @@ mod tests {
             let db = Database::create(&db_path).await.unwrap();
             let name = global!("PATIENT");
 
-            let root = db.ensure_root(&name).await.unwrap();
+            let root = db
+                .ensure_root(&mut *db.publication.lock().await, &name)
+                .await
+                .unwrap();
             assert_eq!(db.root_count(), 1);
 
             // Flush and close
@@ -2672,9 +2872,27 @@ mod tests {
         let (root1, root2, root3) = {
             let db = Database::create(&db_path).await.unwrap();
 
-            let r1 = db.ensure_root(&global!("VAR1")).await.unwrap();
-            let r2 = db.ensure_root(&global!("VAR2")).await.unwrap();
-            let r3 = db.ensure_root(&global!("VAR3")).await.unwrap();
+            let r1 = db
+                .ensure_root(
+                    &mut *db.publication.lock().await,
+                    &global!("VAR1"),
+                )
+                .await
+                .unwrap();
+            let r2 = db
+                .ensure_root(
+                    &mut *db.publication.lock().await,
+                    &global!("VAR2"),
+                )
+                .await
+                .unwrap();
+            let r3 = db
+                .ensure_root(
+                    &mut *db.publication.lock().await,
+                    &global!("VAR3"),
+                )
+                .await
+                .unwrap();
 
             assert_eq!(db.root_count(), 3);
 

@@ -671,12 +671,16 @@ pub(crate) struct TransactionManager {
     /// not ordering guarantees. Transaction IDs are opaque identifiers.
     next_txn_id: AtomicU64,
 
-    /// Monotonically increasing timestamp for snapshot isolation.
+    /// Monotonically increasing timestamp for snapshot isolation; the next
+    /// one handed out, starting at `1`, above the `0` of a database's
+    /// initial version.
     ///
     /// Uses `AtomicU64` with `Relaxed` ordering; relative ordering between
-    /// transactions is established by `committed_writes` (which uses a lock).
-    /// What matters is `commit_ts > start_ts` for the same transaction, which
-    /// is guaranteed since both are fetched sequentially within the txn lifecycle.
+    /// commits is established by the publication mutex, under which each
+    /// commit takes its timestamp and publishes its version. What matters is
+    /// `commit_ts > start_ts` for the same transaction, which holds since
+    /// its start timestamp is that of a version published before it took
+    /// its commit timestamp.
     next_timestamp: AtomicU64,
 
     /// Currently active transactions (`txn_id` → metadata).
@@ -698,7 +702,7 @@ impl TransactionManager {
     pub(crate) fn new(max_concurrent: usize) -> Self {
         Self {
             next_txn_id: AtomicU64::new(1), // Transaction IDs start at 1
-            next_timestamp: AtomicU64::new(0),
+            next_timestamp: AtomicU64::new(1),
             active: RwLock::new(HashMap::new()),
             committed_writes: RwLock::new(Vec::new()),
             max_concurrent,
@@ -719,12 +723,21 @@ impl TransactionManager {
         )
     }
 
-    /// Registers a new transaction as active. Returns
-    /// `TooManyConcurrentTransactions` if the limit is reached.
+    /// Registers the transaction `id` as active, starting at the timestamp
+    /// of the version `pin` takes, and returns that version. Returns
+    /// `TooManyConcurrentTransactions`, without pinning, if the limit is
+    /// reached.
+    ///
+    /// `pin` runs under the lock of the active set. `cleanup_old_commits`
+    /// runs under the publication mutex, so it either sees the transaction,
+    /// or read the active set before the transaction pinned, while no
+    /// commit could publish; every write set it removes was then published
+    /// at or below the transaction's start timestamp, or never published.
     pub(crate) async fn register(
         &self,
-        metadata: TransactionMetadata,
-    ) -> crate::error::Result<()> {
+        id: TransactionId,
+        pin: impl FnOnce() -> Arc<Version>,
+    ) -> crate::error::Result<Arc<Version>> {
         let mut active = self.active.write().await;
 
         if active.len() >= self.max_concurrent {
@@ -732,8 +745,9 @@ impl TransactionManager {
                 limit: self.max_concurrent,
             })
         } else {
-            active.insert(metadata.id, metadata);
-            Ok(())
+            let v = pin();
+            active.insert(id, TransactionMetadata::new(id, v.ts));
+            Ok(v)
         }
     }
 
@@ -1232,21 +1246,11 @@ impl TransactionBuilder {
         // Allocate unique transaction ID from manager
         let id = db.txn_manager.allocate_txn_id();
 
-        // Get current timestamp for snapshot isolation. Not yet the `ts` of
-        // the pinned version, which stays `0` until commits publish
-        // versions of their own
-        let start_ts = db.txn_manager.current_timestamp();
-
-        // Register transaction with manager
-        let metadata = TransactionMetadata::new(id, start_ts);
-        db.txn_manager.register(metadata).await?;
-
         // Every read of the transaction resolves against this version,
-        // merged with its write buffer. It is pinned after `start_ts` is
-        // read, so that it includes every commit at or below `start_ts`
-        // that has been published by now; validation checks every commit
-        // above it
-        let pin = db.pin();
+        // merged with its write buffer, and its `ts` is the start timestamp:
+        // the version includes every commit at or below it, and validation
+        // checks every commit above it
+        let pin = db.txn_manager.register(id, || db.pin()).await?;
 
         // Calculate timeout deadline
         let timeout = self
@@ -1256,7 +1260,6 @@ impl TransactionBuilder {
         Ok(Transaction {
             id,
             state: Arc::new(RwLock::new(TransactionState::Active)),
-            start_timestamp: start_ts,
             db: self.db,
             isolation: self.isolation,
             conflict_strategy: self.conflict_strategy,
@@ -1306,7 +1309,6 @@ pub struct Transaction {
     // Identity & Lifecycle
     id: TransactionId,
     state: Arc<RwLock<TransactionState>>,
-    start_timestamp: TransactionTimestamp,
 
     // Database Reference
     db: Database,
@@ -1320,7 +1322,8 @@ pub struct Transaction {
     // Write Buffering, per name
     writes: Arc<RwLock<BTreeMap<Name, Writes>>>,
 
-    /// The version pinned at start, which every read resolves against.
+    /// The version pinned at start, which every read resolves against; its
+    /// `ts` is the transaction's start timestamp.
     ///
     /// Every clone of the transaction shares it, and it is released once
     /// the last clone is dropped. Each `collect` stream holds a reference
@@ -1341,7 +1344,6 @@ impl Clone for Transaction {
         Self {
             id: self.id,
             state: Arc::clone(&self.state),
-            start_timestamp: self.start_timestamp,
             db: self.db.clone(),
             isolation: self.isolation,
             conflict_strategy: self.conflict_strategy,
@@ -1602,19 +1604,28 @@ impl Transaction {
     ///
     /// This validates the transaction for conflicts, logs all of its writes
     /// to globals in one WAL batch, applies them through the database layer,
-    /// and flushes to disk.
+    /// publishes them as one version, and flushes to disk.
     ///
-    /// # Commit Protocol (Phase 4: Concurrent Transaction Commits)
+    /// # Commit Protocol
     ///
     /// 1. Build write set from buffered writes
-    /// 2. Atomically validate + record (brief serialization point)
-    /// 3. Append the WAL records of every write to a global, followed by
+    /// 2. Take the publication mutex, which steps 3 to 6 hold
+    /// 3. Atomically validate + record, which assigns the commit timestamp
+    /// 4. Append the WAL records of every write to a global, followed by
     ///    `TxnCommit`, with one `append_batch`
-    /// 4. Apply writes in parallel (grouped by Name)
-    /// 5. Flush (group commit batches concurrent flushes)
+    /// 5. Apply writes in parallel (grouped by Name), each from the current
+    ///    version
+    /// 6. Publish every Name's new root in one version at the commit
+    ///    timestamp, superseding the current version and handing it the
+    ///    garbage the applies retired
+    /// 7. Flush (group commit batches concurrent flushes)
     ///
     /// The atomic validate+record step prevents race conditions where two
     /// transactions both pass validation before either records their commit.
+    /// Holding the publication mutex from step 3 to step 6 makes the
+    /// timestamps of the published versions increase along the chain, puts
+    /// commits in the log in timestamp order, and lets no reader see part of
+    /// a commit. A transaction that wrote nothing skips steps 2 to 6.
     ///
     /// Fails if the transaction has already been committed/aborted, or if
     /// conflict detection rejects it.
@@ -1633,87 +1644,111 @@ impl Transaction {
             }
         }
 
+        // The buffer is locked before the publication, so that a commit never
+        // waits for it while holding the publication, and stays locked until
+        // it is drained; the cost is that a read on a clone of this
+        // transaction waits for the publication too, not only for the drain.
+        // A commit that fails validation leaves the buffer as it was, for a
+        // retry
+        let mut writes = self.writes.write().await;
+
         // Build write set for conflict detection
-        let write_set: HashSet<(Name, Key)> = {
-            let writes = self.writes.read().await;
-            writes
-                .iter()
-                .flat_map(|(n, w)| w.ops.keys().map(|k| (n.clone(), k.clone())))
-                .collect()
-        };
+        let write_set: HashSet<(Name, Key)> = writes
+            .iter()
+            .flat_map(|(n, w)| w.ops.keys().map(|k| (n.clone(), k.clone())))
+            .collect();
 
-        // Atomically validate and record (brief serialization point).
-        // This prevents race conditions where two transactions both pass
-        // validation before either records their commit.
-        self.db
-            .txn_manager
-            .validate_and_record(
-                self.id,
-                self.start_timestamp,
-                write_set,
-                self.conflict_strategy,
-            )
-            .await?;
+        // A transaction that wrote nothing has nothing to validate, apply or
+        // publish
+        if write_set.is_empty() {
+            drop(writes);
+        } else {
+            // Held across validation, the WAL append, the applies and
+            // publication, so that the version this commit publishes follows
+            // the one its applies started from, and its timestamp is above
+            // that of every version published before it
+            let mut publ = self.db.publication.lock().await;
 
-        // Group the writes by Name, one `Database::apply` each, and drain
-        // the buffer to take ownership of its keys and values without
-        // cloning: commit is terminal, so nothing reads the buffer after it
-        let by_name: BTreeMap<Name, BTreeMap<Key, WriteOp>> = {
-            let mut writes = self.writes.write().await;
-            mem::take(&mut *writes)
-                .into_iter()
-                .map(|(n, w)| (n, w.ops))
-                .collect()
-        };
+            // Atomically validate and record. This prevents race conditions
+            // where two transactions both pass validation before either
+            // records their commit.
+            let ts = self
+                .db
+                .txn_manager
+                .validate_and_record(
+                    self.id,
+                    self.pin.ts,
+                    write_set,
+                    self.conflict_strategy,
+                )
+                .await?;
 
-        let db = self.db.clone();
-        let txn_id = self.id;
+            // Group the writes by Name, one `Database::apply` each, and
+            // drain the buffer to take ownership of its keys and values
+            // without cloning: commit is terminal, so nothing reads the
+            // buffer after it
+            let by_name: BTreeMap<Name, BTreeMap<Key, WriteOp>> =
+                mem::take(&mut *writes)
+                    .into_iter()
+                    .map(|(n, w)| (n, w.ops))
+                    .collect();
+            drop(writes);
 
-        // Log every write to a global, then `TxnCommit`, as one batch before
-        // applying any of them. A `KillSet` is a `Kill` followed by a `Set`
-        // of its key, the order in which it is applied.
-        let global_ops = || {
-            by_name
-                .iter()
-                .filter(|(n, _)| matches!(n, Name::Global(_)))
-                .flat_map(|(n, ops)| ops.iter().map(move |(k, op)| (n, k, op)))
-        };
-        // One record per write, two for a `KillSet`, plus the `TxnCommit`
-        let n_recs = global_ops()
-            .map(|(_, _, op)| match op {
-                WriteOp::KillSet(_) => 2,
-                WriteOp::Set(_) | WriteOp::Delete | WriteOp::KillSubtree => 1,
-            })
-            .sum::<usize>();
-        let wrote_global = n_recs > 0;
-        let buf = Vec::with_capacity(n_recs + usize::from(wrote_global));
-        let mut recs = global_ops().fold(buf, |mut recs, (n, k, op)| {
-            let (kill, val) = match op {
-                WriteOp::Set(val) => (false, Some(val.clone())),
-                WriteOp::KillSubtree | WriteOp::Delete => (true, None),
-                WriteOp::KillSet(val) => (true, Some(val.clone())),
+            // Log every write to a global, then `TxnCommit`, as one batch
+            // before applying any of them. A `KillSet` is a `Kill` followed
+            // by a `Set` of its key, the order in which it is applied.
+            let txn_id = self.id;
+            let global_ops = || {
+                by_name
+                    .iter()
+                    .filter(|(n, _)| matches!(n, Name::Global(_)))
+                    .flat_map(|(n, ops)| {
+                        ops.iter().map(move |(k, op)| (n, k, op))
+                    })
             };
-            recs.extend(kill.then(|| WalRecord::Kill {
-                txn_id,
-                name: n.clone(),
-                key: k.clone(),
-            }));
-            recs.extend(val.map(|value| WalRecord::Set {
-                txn_id,
-                name: n.clone(),
-                key: k.clone(),
-                value,
-            }));
-            recs
-        });
-        recs.extend(wrote_global.then_some(WalRecord::TxnCommit { txn_id }));
-        self.db.wal_append_batch(recs).await?;
+            // One record per write, two for a `KillSet`, plus the `TxnCommit`
+            let n_recs = global_ops()
+                .map(|(_, _, op)| match op {
+                    WriteOp::KillSet(_) => 2,
+                    WriteOp::Set(_)
+                    | WriteOp::Delete
+                    | WriteOp::KillSubtree => 1,
+                })
+                .sum::<usize>();
+            let wrote_global = n_recs > 0;
+            let buf = Vec::with_capacity(n_recs + usize::from(wrote_global));
+            let mut recs = global_ops().fold(buf, |mut recs, (n, k, op)| {
+                let (kill, val) = match op {
+                    WriteOp::Set(val) => (false, Some(val.clone())),
+                    WriteOp::KillSubtree | WriteOp::Delete => (true, None),
+                    WriteOp::KillSet(val) => (true, Some(val.clone())),
+                };
+                recs.extend(kill.then(|| WalRecord::Kill {
+                    txn_id,
+                    name: n.clone(),
+                    key: k.clone(),
+                }));
+                recs.extend(val.map(|value| WalRecord::Set {
+                    txn_id,
+                    name: n.clone(),
+                    key: k.clone(),
+                    value,
+                }));
+                recs
+            });
+            recs.extend(
+                wrote_global.then_some(WalRecord::TxnCommit { txn_id }),
+            );
+            // Under the publication, so the log holds commits in timestamp
+            // order
+            let seq = self.db.wal_append_batch(recs).await?;
 
-        // One apply per Name, in key order, and the Names in parallel
-        stream::iter(by_name.into_iter())
-            .map(|(name, writes)| {
-                let db = db.clone();
-                async move {
+            let publ = &mut *publ;
+
+            // One apply per Name, in key order, and the Names in parallel,
+            // each from the version current under `publ`
+            let applied = stream::iter(by_name.into_iter())
+                .map(|(name, writes)| {
                     // A `KillSet` is the kill first, then the value it leaves
                     // at its own key
                     let ops = writes.into_iter().flat_map(|(key, write_op)| {
@@ -1732,20 +1767,26 @@ impl Transaction {
                         .into_iter()
                         .flatten()
                     });
-                    db.apply(&name, ops).await
-                }
-            })
-            .buffer_unordered(16)
-            .try_for_each(|()| future::ready(Ok(())))
-            .await?;
+                    self.db.apply(publ, name, ops)
+                })
+                .buffer_unordered(16)
+                .try_collect()
+                .await?;
+
+            // Every Name at once, in one version at the commit timestamp
+            self.db.publish(publ, ts, seq, applied).await?;
+
+            // Under the publication, so that no commit records a write set
+            // while old ones are pruned
+            self.db.txn_manager.cleanup_old_commits().await;
+        }
 
         // Sync the WAL as the sync mode requires and flush (group commit
         // batches concurrent flushes)
         self.db.flush().await?;
 
-        // Unregister transaction from manager and cleanup old commits
+        // Unregister transaction from manager
         self.db.txn_manager.complete(self.id).await?;
-        self.db.txn_manager.cleanup_old_commits().await;
 
         // Update state to Committed
         {
@@ -2228,6 +2269,40 @@ mod tests {
 
         assert_eq!(map.get(&id1_copy), Some(&"txn1"));
         assert_eq!(map.get(&id2), Some(&"txn2"));
+    }
+
+    /// A commit publishes every name it writes in one version at its commit
+    /// timestamp, the first of which is `1`, and a transaction started
+    /// after it starts at that timestamp; a read-only commit publishes
+    /// nothing.
+    #[tokio::test]
+    async fn commit_publishes_one_version_at_its_timestamp() {
+        use rumps_types::{global, key, local};
+
+        let db = Database::in_memory().await.unwrap();
+        let before = db.pin();
+        assert_eq!(before.ts, TransactionTimestamp::from(0));
+
+        let txn = db.txn().await.unwrap();
+        assert_eq!(txn.pin.ts, before.ts);
+        txn.set(&global!("A"), &key![1], Value::Integer(1))
+            .await
+            .unwrap();
+        txn.set(&local!("B"), &key![1], Value::Integer(2))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        let after = db.pin();
+        assert_eq!(after.ts, TransactionTimestamp::from(1));
+        assert!(before.roots.is_empty());
+        assert!(after.root(&global!("A")).is_some());
+        assert!(after.root(&local!("B")).is_some());
+
+        let txn = db.txn().await.unwrap();
+        assert_eq!(txn.pin.ts, after.ts);
+        txn.commit().await.unwrap();
+        assert!(Arc::ptr_eq(&db.pin(), &after));
     }
 
     /// Tests for `Transaction::order` ($ORDER semantics).
