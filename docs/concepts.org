@@ -275,7 +275,7 @@ This is useful for:
 - *Ephemeral data*: You might want very fast throughput (see notes above) and access to hierarchical data, but don't need persistence or durability
 
 #+begin_src rust
-let db = Database::in_memory()?;
+let db = Database::in_memory().await?;
 
 // Still need transactions for globals; you get proper multi-transaction
 // coordination, just without persistence

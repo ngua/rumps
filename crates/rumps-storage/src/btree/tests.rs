@@ -50,7 +50,7 @@ pub(crate) mod tests {
     }
 
     /// The `NodeId`s of every node of the tree at `root`.
-    async fn reachable(bt: &BTree, root: NodeId) -> HashSet<NodeId> {
+    pub(crate) async fn reachable(bt: &BTree, root: NodeId) -> HashSet<NodeId> {
         let mut stack = vec![root];
         let mut seen = HashSet::new();
 
@@ -1402,6 +1402,127 @@ pub(crate) mod tests {
                 assert!(bt.nodes.get(*id).is_none(), "{id:?}");
             });
             assert!(disk.allocate().await.is_err());
+        }
+    }
+
+    #[cfg(test)]
+    mod reclaim_tests {
+        use super::*;
+
+        /// A tree built by one apply, so that the node cache holds exactly
+        /// its nodes, and a second apply that kills `[1]`, unlinking whole
+        /// subtrees, and sets `[3]`, shadowing a path. Returns both roots
+        /// and the second apply's garbage, which holds both kinds.
+        async fn retired(bt: &BTree) -> (NodeId, NodeId, Vec<Garbage>) {
+            let init = [key![0], key![2]]
+                .into_iter()
+                .chain((0..200).map(|i| key![1, i]))
+                .map(|k| (k, Op::Set(value!(1))));
+            let mut ctx = ApplyCtx::default();
+            let r0 = bt.apply(None, init, &mut ctx).await.unwrap().unwrap();
+            ctx.finish(bt).await.unwrap();
+
+            let ops = [(key![1], Op::Kill), (key![3], Op::Set(value!(3)))];
+            let mut ctx = ApplyCtx::default();
+            let r1 = bt.apply(Some(r0), ops, &mut ctx).await.unwrap().unwrap();
+            let g = ctx.finish(bt).await.unwrap();
+
+            assert!(g.iter().any(|g| matches!(g, Garbage::Node(_))), "{g:?}");
+            assert!(
+                g.iter().any(|g| matches!(g, Garbage::Subtree(_))),
+                "{g:?}"
+            );
+            (r0, r1, g)
+        }
+
+        /// Reclaiming the garbage of an apply removes from the node cache
+        /// every node only the old root reaches, and nothing the new root
+        /// reaches.
+        #[tokio::test]
+        async fn reclaim_removes_exactly_the_garbage_from_the_cache() {
+            let bt = BTreeBuilder::default().min_degree(2).build().unwrap();
+            let (r0, r1, g) = retired(&bt).await;
+            let new = reachable(&bt, r1).await;
+            let old = reachable(&bt, r0).await;
+            let want = entries(&bt, r1).await;
+
+            futures::stream::iter(g)
+                .for_each(|g| bt.reclaim(g).map(Result::unwrap))
+                .await;
+
+            old.difference(&new).for_each(|id| {
+                assert!(bt.nodes.get(*id).is_none(), "{id:?}");
+            });
+            assert_eq!(bt.node_count(), new.len());
+            assert_eq!(entries(&bt, r1).await, want);
+            assert_valid(&bt, r1, "after reclaiming").await;
+        }
+
+        /// On disk, reclaiming frees the page of every node only the old
+        /// root reaches, including nodes of an unlinked subtree that the
+        /// cache no longer holds, which the walk loads from disk.
+        #[tokio::test]
+        async fn reclaim_frees_pages_and_loads_evicted_nodes() {
+            let dir = tempfile::tempdir().unwrap();
+            let disk = Arc::new(
+                engine::Disk::create(
+                    dir.path(),
+                    engine::StorageConfig::default(),
+                    2,
+                    None,
+                )
+                .await
+                .unwrap(),
+            );
+            let bt = BTreeBuilder::default()
+                .min_degree(2)
+                .storage(Arc::clone(&disk))
+                .build()
+                .unwrap();
+            let (r0, r1, g) = retired(&bt).await;
+            let new = reachable(&bt, r1).await;
+            let gone: HashSet<NodeId> =
+                reachable(&bt, r0).await.difference(&new).copied().collect();
+
+            // Write every node, then drop from the cache every node beneath
+            // the unlinked subtrees' roots
+            disk.flush_with_resolver(|id| bt.resolve_node(id))
+                .await
+                .unwrap();
+            let subtrees: Vec<NodeId> = g
+                .iter()
+                .filter_map(|g| match g {
+                    Garbage::Subtree(id) => Some(*id),
+                    Garbage::Node(_) => None,
+                })
+                .collect();
+            let below: HashSet<NodeId> = futures::stream::iter(&subtrees)
+                .then(|&id| reachable(&bt, id))
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .flatten()
+                .filter(|id| !subtrees.contains(id))
+                .collect();
+            assert!(!below.is_empty());
+            below.iter().for_each(|&id| {
+                bt.nodes.remove(id);
+            });
+
+            let before = disk.metadata().await.allocated_pages;
+            futures::stream::iter(g)
+                .for_each(|g| bt.reclaim(g).map(Result::unwrap))
+                .await;
+
+            assert_eq!(
+                disk.metadata().await.allocated_pages,
+                before - u64::try_from(gone.len()).unwrap()
+            );
+            gone.iter().for_each(|id| {
+                assert!(bt.nodes.get(*id).is_none(), "{id:?}");
+            });
+            assert_eq!(bt.node_count(), new.len());
+            assert_valid(&bt, r1, "after reclaiming").await;
         }
     }
 

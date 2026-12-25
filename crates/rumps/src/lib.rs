@@ -10,7 +10,7 @@
 //! use rumps::{Database, global, local, key, value};
 //!
 //! // Create an in-memory database
-//! let db = Database::in_memory()?;
+//! let db = Database::in_memory().await?;
 //!
 //! // Locals can be set directly (no transaction needed)
 //! db.set(&local!("CACHE"), &key!["user", 123], value!("data")).await?;

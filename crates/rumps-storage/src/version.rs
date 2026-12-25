@@ -23,11 +23,57 @@ use crate::node::NodeId;
 use crate::transaction::TransactionTimestamp;
 use crate::wal::WalSequence;
 
+/// The half of the reclaimer that the chain holds: where the garbage of a
+/// released version is queued, and how much of it is still waiting to be
+/// freed.
+///
+/// The count rises as garbage is queued and falls as each item is freed,
+/// so it reads `0` exactly when nothing this chain retired is waiting.
+/// `Database` holds the other half: the task that receives the garbage,
+/// frees each item and then counts it off.
+#[derive(Debug)]
+pub(crate) struct Reclaimer {
+    /// Sends the garbage of each released version to the reclaimer task.
+    tx: UnboundedSender<Vec<Garbage>>,
+    /// The items queued and not yet freed, shared with that task.
+    pending: Arc<AtomicU64>,
+}
+
+impl Reclaimer {
+    /// The chain's half of a reclaimer that receives on the other end of
+    /// `tx` and decrements `pending` as it frees each item.
+    pub(crate) fn new(
+        tx: UnboundedSender<Vec<Garbage>>,
+        pending: Arc<AtomicU64>,
+    ) -> Self {
+        Self { tx, pending }
+    }
+
+    /// Queues `garbage`, which counts as pending until the reclaimer frees
+    /// it.
+    ///
+    /// The count rises before the send, so it never reads low. The
+    /// reclaimer is gone only when its runtime has shut down, and then the
+    /// garbage no longer needs freeing, so it stops being pending.
+    fn send(&self, garbage: Vec<Garbage>) {
+        let n = garbage.len() as u64;
+        self.pending.fetch_add(n, Ordering::AcqRel);
+        self.tx.send(garbage).unwrap_or_else(|_| {
+            self.pending.fetch_sub(n, Ordering::AcqRel);
+        });
+    }
+
+    /// The number of garbage items queued and not yet freed.
+    pub(crate) fn pending(&self) -> u64 {
+        self.pending.load(Ordering::Acquire)
+    }
+}
+
 /// The state that every version of one database shares: where released
 /// garbage goes, and the oldest pinned timestamp.
 pub(crate) struct Chain {
-    /// Sends the garbage of each released version to the reclaimer.
-    reclaim: UnboundedSender<Vec<Garbage>>,
+    /// Where the garbage of each released version goes.
+    reclaim: Reclaimer,
     /// The `ts` of the oldest version still alive.
     oldest: AtomicU64,
 }
@@ -35,10 +81,7 @@ pub(crate) struct Chain {
 impl Chain {
     /// Creates the shared state of a chain whose first version has
     /// timestamp `ts`.
-    pub(crate) fn new(
-        reclaim: UnboundedSender<Vec<Garbage>>,
-        ts: TransactionTimestamp,
-    ) -> Self {
+    pub(crate) fn new(reclaim: Reclaimer, ts: TransactionTimestamp) -> Self {
         Self {
             reclaim,
             oldest: AtomicU64::new(ts.into()),
@@ -51,6 +94,15 @@ impl Chain {
     /// never decreases, since a new pin always takes the current version.
     pub(crate) fn oldest(&self) -> TransactionTimestamp {
         self.oldest.load(Ordering::Acquire).into()
+    }
+
+    /// The number of garbage items released to the reclaimer and not yet
+    /// freed.
+    ///
+    /// It is `0` when every node this chain has retired is free, which is
+    /// what a checkpoint needs to call its page bitmap exact.
+    pub(crate) fn pending(&self) -> u64 {
+        self.reclaim.pending()
     }
 }
 
@@ -153,9 +205,7 @@ impl Version {
     fn release(&mut self) -> Option<Arc<Self>> {
         self.next.take().map(|n| {
             if !n.garbage.is_empty() {
-                // The reclaimer is gone only when the database is shutting
-                // down, and then the garbage no longer needs freeing.
-                self.chain.reclaim.send(n.garbage).ok();
+                self.chain.reclaim.send(n.garbage);
             }
             n.version
         })
@@ -193,9 +243,15 @@ mod tests {
 
     use super::*;
 
+    /// A chain with no reclaimer behind it, so that nothing it releases is
+    /// ever counted off as freed.
     fn chain() -> (Arc<Chain>, UnboundedReceiver<Vec<Garbage>>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (Arc::new(Chain::new(tx, TransactionTimestamp::from(0))), rx)
+        let reclaim = Reclaimer::new(tx, Arc::new(AtomicU64::new(0)));
+        (
+            Arc::new(Chain::new(reclaim, TransactionTimestamp::from(0))),
+            rx,
+        )
     }
 
     fn version(c: &Arc<Chain>, ts: u64) -> Arc<Version> {
@@ -224,6 +280,47 @@ mod tests {
         assert_eq!(received(&mut rx), vec![Garbage::Node(NodeId::from(7))]);
         assert_eq!(c.oldest(), TransactionTimestamp::from(2));
         assert_eq!(Arc::strong_count(&v2), 1);
+    }
+
+    /// Garbage counts as pending from the moment it is released, item by
+    /// item, and a chain that has released nothing has none.
+    #[test]
+    fn released_garbage_counts_as_pending() {
+        let (c, _rx) = chain();
+        let v1 = version(&c, 1);
+        let v2 = version(&c, 2);
+        v1.supersede(
+            Arc::clone(&v2),
+            vec![
+                Garbage::Node(NodeId::from(7)),
+                Garbage::Subtree(NodeId::from(8)),
+            ],
+        )
+        .unwrap();
+        v2.supersede(version(&c, 3), vec![]).unwrap();
+
+        // Superseding alone releases nothing: `v1` still holds the garbage
+        assert_eq!(c.pending(), 0);
+
+        drop(v1);
+        assert_eq!(c.pending(), 2);
+
+        drop(v2);
+        assert_eq!(c.pending(), 2);
+    }
+
+    /// With the reclaimer gone, released garbage no longer needs freeing
+    /// and does not count as pending.
+    #[test]
+    fn garbage_released_without_a_reclaimer_is_not_pending() {
+        let (c, rx) = chain();
+        let v1 = version(&c, 1);
+        v1.supersede(version(&c, 2), vec![Garbage::Node(NodeId::from(7))])
+            .unwrap();
+
+        drop(rx);
+        drop(v1);
+        assert_eq!(c.pending(), 0);
     }
 
     #[test]

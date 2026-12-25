@@ -1093,9 +1093,9 @@ mod tests {
 
         async fn test_state() -> AppState {
             AppState {
-                db: rumps_storage::Database::in_memory().unwrap(),
+                db: rumps_storage::Database::in_memory().await.unwrap(),
                 config: Config::default(),
-                sessions: Arc::new(Manager::new().unwrap()),
+                sessions: Arc::new(Manager::new().await.unwrap()),
                 txns: Arc::new(transaction::Store::new()),
                 validator: Arc::new(crate::auth::NoopValidator),
             }

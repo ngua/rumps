@@ -25,9 +25,9 @@ impl Harness {
     async fn new() -> Self {
         let validator: Arc<dyn Validator> = Method::None.try_into().unwrap();
         let state = AppState {
-            db: rumps_storage::Database::in_memory().unwrap(),
+            db: rumps_storage::Database::in_memory().await.unwrap(),
             config: Config::default(),
-            sessions: Arc::new(crate::session::Manager::new().unwrap()),
+            sessions: Arc::new(crate::session::Manager::new().await.unwrap()),
             txns: Arc::new(crate::transaction::Store::new()),
             validator,
         };
@@ -38,7 +38,7 @@ impl Harness {
     async fn with_body_limit(limit: usize) -> Self {
         let validator: Arc<dyn Validator> = Method::None.try_into().unwrap();
         let state = AppState {
-            db: rumps_storage::Database::in_memory().unwrap(),
+            db: rumps_storage::Database::in_memory().await.unwrap(),
             config: Config {
                 server: crate::config::Server {
                     body_limit: Some(limit),
@@ -46,7 +46,7 @@ impl Harness {
                 },
                 ..Config::default()
             },
-            sessions: Arc::new(crate::session::Manager::new().unwrap()),
+            sessions: Arc::new(crate::session::Manager::new().await.unwrap()),
             txns: Arc::new(crate::transaction::Store::new()),
             validator,
         };
@@ -59,9 +59,9 @@ impl Harness {
         let validator: Arc<dyn Validator> =
             Method::Bearer(src).try_into().unwrap();
         let state = AppState {
-            db: rumps_storage::Database::in_memory().unwrap(),
+            db: rumps_storage::Database::in_memory().await.unwrap(),
             config: Config::default(),
-            sessions: Arc::new(crate::session::Manager::new().unwrap()),
+            sessions: Arc::new(crate::session::Manager::new().await.unwrap()),
             txns: Arc::new(crate::transaction::Store::new()),
             validator,
         };
@@ -71,9 +71,9 @@ impl Harness {
 
     async fn with_validator(v: Arc<dyn Validator>) -> Self {
         let state = AppState {
-            db: rumps_storage::Database::in_memory().unwrap(),
+            db: rumps_storage::Database::in_memory().await.unwrap(),
             config: Config::default(),
-            sessions: Arc::new(crate::session::Manager::new().unwrap()),
+            sessions: Arc::new(crate::session::Manager::new().await.unwrap()),
             txns: Arc::new(crate::transaction::Store::new()),
             validator: v,
         };

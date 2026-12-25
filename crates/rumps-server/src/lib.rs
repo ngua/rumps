@@ -161,7 +161,7 @@ impl Server {
         }
 
         let db = Database::open(&self.config.database.path).await?;
-        let sessions = Arc::new(session::Manager::new()?);
+        let sessions = Arc::new(session::Manager::new().await?);
         let txns = Arc::new(transaction::Store::new());
 
         let session_timeout =

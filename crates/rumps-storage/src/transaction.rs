@@ -970,7 +970,7 @@ pub enum ConflictStrategy {
 /// use rumps_storage::{Database, ConflictStrategy};
 /// use rumps_types::{global, key, value};
 ///
-/// let db = Database::in_memory()?;
+/// let db = Database::in_memory().await?;
 ///
 /// // Simple transaction
 /// db.build_transaction()
@@ -1284,7 +1284,7 @@ impl TransactionBuilder {
 /// use rumps_storage::Database;
 /// use rumps_types::{global, key, Value};
 ///
-/// let db = Database::in_memory()?;
+/// let db = Database::in_memory().await?;
 ///
 /// db.transaction(|txn| async move {
 ///     txn.set(&global!("DATA"), &key![1], Value::from("hello")).await?;
@@ -2238,7 +2238,7 @@ mod tests {
 
         #[tokio::test]
         async fn buffered_set_visible() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("TEST");
 
             db.transaction(|txn| async move {
@@ -2278,7 +2278,7 @@ mod tests {
 
         #[tokio::test]
         async fn buffered_kill_skipped() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("TEST");
 
             // First commit some data
@@ -2323,7 +2323,7 @@ mod tests {
 
         #[tokio::test]
         async fn kill_subtree_excluded() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("TEST");
 
             // Commit data under multiple subscripts
@@ -2363,7 +2363,7 @@ mod tests {
 
         #[tokio::test]
         async fn merged_snapshot_and_buffer() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("TEST");
 
             // Commit some data
@@ -2425,7 +2425,7 @@ mod tests {
 
         #[tokio::test]
         async fn empty_returns_none() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("TEST");
 
             db.transaction(|txn| async move {
@@ -2443,7 +2443,7 @@ mod tests {
 
         #[tokio::test]
         async fn buffer_overrides_snapshot() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("TEST");
 
             // Commit [1, "A"]
@@ -2489,7 +2489,7 @@ mod tests {
 
         #[tokio::test]
         async fn nonexistent_defaults_to_zero() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("CTR");
 
             db.transaction(|txn| {
@@ -2511,7 +2511,7 @@ mod tests {
 
         #[tokio::test]
         async fn increment_existing_integer() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("CTR");
 
             db.transaction(|txn| {
@@ -2531,7 +2531,7 @@ mod tests {
 
         #[tokio::test]
         async fn increment_promotes_to_double() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("CTR");
 
             db.transaction(|txn| {
@@ -2551,7 +2551,7 @@ mod tests {
 
         #[tokio::test]
         async fn increment_negative_delta() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("CTR");
 
             db.transaction(|txn| {
@@ -2571,7 +2571,7 @@ mod tests {
 
         #[tokio::test]
         async fn increment_zero_delta() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("CTR");
 
             db.transaction(|txn| {
@@ -2591,7 +2591,7 @@ mod tests {
 
         #[tokio::test]
         async fn increment_non_numeric_errors() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("CTR");
 
             let r = db
@@ -2619,7 +2619,7 @@ mod tests {
         use crate::Database;
 
         async fn setup_db(vals: &[i64]) -> Database {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("T");
             let pairs: Vec<(Key, Value)> =
                 vals.iter().map(|&v| (key![v], value!(v))).collect();
@@ -2831,7 +2831,7 @@ mod tests {
 
         /// A database holding `^A{1,"y"}`, `^A{1,2,9}` and `^A{3,"z"}`.
         async fn seeded() -> Database {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("A");
             db.transaction(|txn| async move {
                 txn.set(&name, &key![1, "y"], value!(2)).await?;
@@ -3082,7 +3082,7 @@ mod tests {
         /// globals, in place.
         #[tokio::test]
         async fn kill_removes_only_its_own_range() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let a = global!("A");
             let b = global!("B");
             let txn = db.txn().await.unwrap();
@@ -3160,7 +3160,7 @@ mod tests {
         /// the entries beneath it.
         #[tokio::test]
         async fn kill_hides_its_own_key() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("A");
             let n = name.clone();
             db.transaction(|txn| async move {
@@ -3192,7 +3192,7 @@ mod tests {
         /// exposed, so this buffers it directly.
         #[tokio::test]
         async fn delete_hides_only_its_own_key() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("A");
             let n = name.clone();
             db.transaction(|txn| async move {
@@ -3246,7 +3246,7 @@ mod tests {
         /// so `data` and `order` agree with `query` and `collect`.
         #[tokio::test]
         async fn kill_of_the_only_descendant() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("A");
             let n = name.clone();
             db.transaction(|txn| async move {
@@ -3285,7 +3285,7 @@ mod tests {
         /// A delete of a key's only descendant leaves the key with no data.
         #[tokio::test]
         async fn delete_of_the_only_descendant() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("A");
             let n = name.clone();
             db.transaction(|txn| async move {
@@ -3532,7 +3532,7 @@ mod tests {
         /// not the siblings that `prefix_upper_bound` would cover.
         #[tokio::test]
         async fn kill_of_a_key_ending_at_a_ceiling() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("A");
             let n = name.clone();
             db.transaction(|txn| async move {
@@ -3597,7 +3597,7 @@ mod tests {
         /// and over subscripts whose every entry is killed.
         #[tokio::test]
         async fn order_skips_killed_subscripts() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("A");
             let n = name.clone();
             db.transaction(|txn| async move {
@@ -3643,7 +3643,7 @@ mod tests {
         #[cfg(feature = "debug")]
         #[tokio::test]
         async fn reads_skip_a_large_killed_subtree() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = global!("A");
             let n = name.clone();
             let pairs: Vec<(Key, Value)> =

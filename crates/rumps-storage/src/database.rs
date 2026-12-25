@@ -13,7 +13,7 @@
 //! use rumps_types::{global, local, key, Value};
 //!
 //! // Create an in-memory database (no disk I/O)
-//! let db = Database::in_memory()?;
+//! let db = Database::in_memory().await?;
 //!
 //! // Locals can be set directly (no transaction needed)
 //! db.set(&local!("TEMP"), &key![1, "NAME"], Value::from("Alice")).await?;
@@ -112,7 +112,7 @@ use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{self, AtomicBool};
+use std::sync::atomic::{self, AtomicBool, AtomicU64};
 
 use arc_swap::ArcSwap;
 use fs2::FileExt;
@@ -135,7 +135,7 @@ use crate::transaction::{
     Transaction, TransactionBuilder, TransactionId, TransactionManager,
     TransactionTimestamp,
 };
-use crate::version::{Chain, Version};
+use crate::version::{Chain, Reclaimer, Version};
 use crate::wal::{CommittedOp, SyncMode, WalOp, WalRecord};
 
 /// Database providing namespace management over a B-tree.
@@ -205,12 +205,14 @@ impl Database {
     /// # Examples
     ///
     /// ```
+    /// # tokio_test::block_on(async {
     /// use rumps_storage::Database;
     ///
     /// let db = Database::builder()
     ///     .min_degree(5)
-    ///     .in_memory()?;
+    ///     .in_memory().await?;
     /// # Ok::<(), rumps_storage::Error>(())
+    /// # });
     /// ```
     ///
     /// [`in_memory()`]: Self::in_memory
@@ -233,7 +235,7 @@ impl Database {
     /// use rumps_storage::Database;
     /// use rumps_types::{local, key, Value};
     ///
-    /// let db = Database::in_memory()?;
+    /// let db = Database::in_memory().await?;
     ///
     /// // Use as a cache for computed values
     /// db.set(&local!("CACHE"), &key!["user", 123], Value::from("cached_data")).await?;
@@ -243,11 +245,12 @@ impl Database {
     /// # Ok::<(), rumps_storage::Error>(())
     /// # });
     /// ```
-    pub fn in_memory() -> Result<Self> {
+    pub async fn in_memory() -> Result<Self> {
         Ok(Self::with_btree(
             Arc::new(BTreeBuilder::default().build()?),
             Arc::new(TransactionManager::default()),
-        )?)
+        )
+        .await?)
     }
 
     /// Creates a new persistent database in the specified directory.
@@ -296,7 +299,7 @@ impl Database {
         );
 
         Ok(Self {
-            current: Self::initial(OrdMap::new()),
+            current: Self::initial(&btree, OrdMap::new()).await,
             increments: Arc::new(Mutex::new(())),
             btree,
             storage: Some(storage),
@@ -347,7 +350,7 @@ impl Database {
     /// use rumps_storage::Database;
     /// use rumps_types::{global, key, Value};
     ///
-    /// let db = Database::in_memory()?;
+    /// let db = Database::in_memory().await?;
     ///
     /// db.transaction(|txn| async move {
     ///     txn.set(&global!("PATIENT"), &key![123, "NAME"], Value::from("Bob")).await?;
@@ -384,7 +387,7 @@ impl Database {
     /// use rumps_storage::Database;
     /// use rumps_types::{global, key, Value};
     ///
-    /// let db = Database::in_memory()?;
+    /// let db = Database::in_memory().await?;
     ///
     /// let txn = db.txn().await?;
     /// txn.set(&global!("DATA"), &key![1], Value::from("hello")).await?;
@@ -408,7 +411,7 @@ impl Database {
     /// use rumps_storage::{Database, ConflictStrategy};
     /// use rumps_types::{global, key, value};
     ///
-    /// let db = Database::in_memory()?;
+    /// let db = Database::in_memory().await?;
     ///
     /// db.build_transaction()
     ///     .timeout(5000)
@@ -611,7 +614,7 @@ impl Database {
     /// use rumps_storage::Database;
     /// use rumps_types::{local, global, key, Value};
     ///
-    /// let db = Database::in_memory()?;
+    /// let db = Database::in_memory().await?;
     ///
     /// // For locals (no transaction needed):
     /// db.set(&local!("TEMP"), &key![1], Value::from("test")).await?;
@@ -660,7 +663,7 @@ impl Database {
     /// use rumps_storage::Database;
     /// use rumps_types::{local, key, value, Increment};
     ///
-    /// let db = Database::in_memory()?;
+    /// let db = Database::in_memory().await?;
     ///
     /// // Increment a nonexistent key (defaults to `0`)
     /// let v = db.increment(&local!("CTR"), &key![1], Increment::from(5i64)).await?;
@@ -717,7 +720,7 @@ impl Database {
     /// use rumps_storage::Database;
     /// use rumps_types::{local, key, Value};
     ///
-    /// let db = Database::in_memory()?;
+    /// let db = Database::in_memory().await?;
     /// db.set(&local!("DATA"), &key![1, "NAME"], Value::from("Alice")).await?;
     ///
     /// let name = db.get(&local!("DATA"), &key![1, "NAME"]).await?;
@@ -746,7 +749,7 @@ impl Database {
     /// use rumps_storage::Database;
     /// use rumps_types::{local, global, key, Value};
     ///
-    /// let db = Database::in_memory()?;
+    /// let db = Database::in_memory().await?;
     ///
     /// // Set some local data
     /// db.set(&local!("TEMP"), &key![1, "A"], Value::from("a")).await?;
@@ -808,7 +811,7 @@ impl Database {
     /// use rumps_storage::Database;
     /// use rumps_types::{local, key, Value, DataStatus};
     ///
-    /// let db = Database::in_memory()?;
+    /// let db = Database::in_memory().await?;
     /// db.set(&local!("DATA"), &key![1, "A"], Value::from("val")).await?;
     ///
     /// // Key `[1]` has descendants but no value
@@ -851,7 +854,7 @@ impl Database {
     /// use rumps_storage::Database;
     /// use rumps_types::{local, key, Value};
     ///
-    /// let db = Database::in_memory()?;
+    /// let db = Database::in_memory().await?;
     /// db.set(&local!("DATA"), &key![1], Value::from("a")).await?;
     /// db.set(&local!("DATA"), &key![2], Value::from("b")).await?;
     /// db.set(&local!("DATA"), &key![10], Value::from("c")).await?;
@@ -901,7 +904,7 @@ impl Database {
     /// use rumps_storage::Database;
     /// use rumps_types::{local, key, Value, Subscript};
     ///
-    /// let db = Database::in_memory()?;
+    /// let db = Database::in_memory().await?;
     /// db.set(&local!("DATA"), &key![1, "A"], Value::from("a")).await?;
     /// db.set(&local!("DATA"), &key![1, "B"], Value::from("b")).await?;
     /// db.set(&local!("DATA"), &key![2, "C"], Value::from("c")).await?;
@@ -985,7 +988,7 @@ impl Database {
     /// use rumps_types::{local, key, Scan, Value};
     /// use futures::TryStreamExt;
     ///
-    /// let db = Database::in_memory()?;
+    /// let db = Database::in_memory().await?;
     /// let name = local!("DATA");
     /// db.set(&name, &key![1, "A"], Value::from("x")).await?;
     /// db.set(&name, &key![1, "B"], Value::from("y")).await?;
@@ -1051,7 +1054,7 @@ impl Database {
     /// # tokio_test::block_on(async {
     /// use rumps_storage::Database;
     ///
-    /// let db = Database::in_memory()?;
+    /// let db = Database::in_memory().await?;
     /// let stats = db.debug().await;
     ///
     /// assert!(stats.in_memory);
@@ -1303,13 +1306,14 @@ impl Database {
 
     /// Creates a database with a custom B-tree.
     ///
-    /// Useful for testing with specific B-tree configurations.
-    fn with_btree(
+    /// Useful for testing with specific B-tree configurations. It is
+    /// `async` because the reclaimer it starts needs a runtime.
+    async fn with_btree(
         btree: Arc<BTree>,
         txn_manager: Arc<TransactionManager>,
     ) -> crate::error::Result<Self> {
         Ok(Self {
-            current: Self::initial(OrdMap::new()),
+            current: Self::initial(&btree, OrdMap::new()).await,
             increments: Arc::new(Mutex::new(())),
             btree,
             storage: None,
@@ -1365,15 +1369,57 @@ impl Database {
     }
 
     /// The current version of a database whose names have the trees rooted
-    /// at `roots`.
-    fn initial(roots: OrdMap<Name, NodeId>) -> Arc<ArcSwap<Version>> {
-        // Only a superseded version sends garbage, and a root changes by
-        // replacing the current version rather than superseding it, so the
-        // channel has no receiver.
-        let (tx, _) = mpsc::unbounded_channel();
+    /// at `roots` in `btree`, on a chain whose garbage goes to a new
+    /// reclaimer of `btree`.
+    async fn initial(
+        btree: &Arc<BTree>,
+        roots: OrdMap<Name, NodeId>,
+    ) -> Arc<ArcSwap<Version>> {
         let ts = TransactionTimestamp::from(0);
-        let chain = Arc::new(Chain::new(tx, ts));
+        let chain = Arc::new(Chain::new(Self::reclaimer(btree).await, ts));
         Arc::new(ArcSwap::from_pointee(Version::new(ts, None, roots, chain)))
+    }
+
+    /// Starts the background reclaimer of `btree`, and returns the chain's
+    /// half of it: the sender that feeds it the garbage of each released
+    /// version, and the count of what it has not freed yet.
+    ///
+    /// The reclaimer frees garbage one item at a time, in the order it
+    /// arrives, with `BTree::reclaim`, counting each item off as it goes,
+    /// and ends once the sender and every clone of it are dropped, which
+    /// happens when every version of the chain is. It holds `btree`
+    /// weakly, so that it does not keep the storage, and the lock on its
+    /// directory, alive after the last handle to the database is dropped;
+    /// garbage released after that needs no freeing. A failure to free an
+    /// item leaks its pages and is reported on `stderr`, since no caller
+    /// is waiting for it.
+    ///
+    /// It is `async` because it spawns, which needs a runtime.
+    async fn reclaimer(btree: &Arc<BTree>) -> Reclaimer {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let pending = Arc::new(AtomicU64::new(0));
+        let bt = Arc::downgrade(btree);
+        let count = Arc::clone(&pending);
+        tokio::spawn(
+            stream::poll_fn(move |cx| rx.poll_recv(cx))
+                .flat_map(stream::iter)
+                .for_each(move |g| {
+                    let bt = bt.upgrade();
+                    let count = Arc::clone(&count);
+                    async move {
+                        if let Some(bt) = bt {
+                            bt.reclaim(g).await.unwrap_or_else(|e| {
+                                eprintln!("rumps: failed to reclaim {g:?}: {e}")
+                            })
+                        }
+                        // The item has left the queue either way: freed,
+                        // leaked by the failure above, or dropped because
+                        // the tree it belonged to is already gone
+                        count.fetch_sub(1, atomic::Ordering::AcqRel);
+                    }
+                }),
+        );
+        Reclaimer::new(tx, pending)
     }
 
     /// Pins the current version: no node reachable from it is freed until
@@ -1627,12 +1673,14 @@ pub struct DatabaseStats {
 /// For in-memory databases with custom B-tree settings:
 ///
 /// ```
+/// # tokio_test::block_on(async {
 /// use rumps_storage::Database;
 ///
 /// let db = Database::builder()
 ///     .min_degree(5)
-///     .in_memory()?;
+///     .in_memory().await?;
 /// # Ok::<(), rumps_storage::Error>(())
+/// # });
 /// ```
 ///
 /// # Configuration Persistence
@@ -1710,7 +1758,7 @@ impl DatabaseBuilder {
     ///
     /// In-memory databases ignore storage configuration (cache size, WAL, etc.)
     /// but respect B-tree settings (`min_degree`, `max_memory_bytes`).
-    pub fn in_memory(self) -> Result<Database> {
+    pub async fn in_memory(self) -> Result<Database> {
         let mut builder = BTreeBuilder::default();
         if let Some(deg) = self.min_degree {
             builder = builder.min_degree(deg);
@@ -1721,7 +1769,8 @@ impl DatabaseBuilder {
         Ok(Database::with_btree(
             Arc::new(builder.build()?),
             Arc::new(TransactionManager::default()),
-        )?)
+        )
+        .await?)
     }
 
     /// Creates a new persistent database in the specified directory.
@@ -1749,10 +1798,12 @@ impl DatabaseBuilder {
             builder = builder.max_memory_bytes(bytes);
         }
 
+        let btree = Arc::new(builder.build()?);
+
         Ok(Database {
-            current: Database::initial(OrdMap::new()),
+            current: Database::initial(&btree, OrdMap::new()).await,
             increments: Arc::new(Mutex::new(())),
-            btree: Arc::new(builder.build()?),
+            btree,
             storage: Some(storage),
             txn_manager: Arc::new(TransactionManager::default()),
             closed: Arc::new(AtomicBool::new(false)),
@@ -1842,7 +1893,7 @@ impl DatabaseOverride {
             .collect();
 
         let db = Database {
-            current: Database::initial(roots),
+            current: Database::initial(&btree, roots).await,
             increments: Arc::new(Mutex::new(())),
             btree,
             storage: Some(Arc::clone(&storage)),
@@ -2381,20 +2432,104 @@ mod tests {
 
     #[tokio::test]
     async fn in_memory_creates_empty_database() {
-        let db = Database::in_memory().unwrap();
+        let db = Database::in_memory().await.unwrap();
         assert_eq!(db.root_count(), 0);
+    }
+
+    mod reclaimer {
+        use std::iter;
+        use std::time::Duration;
+
+        use futures::future;
+        use rumps_types::{key, value};
+        use tokio::{task, time};
+
+        use super::*;
+        use crate::btree::tests::tests::reachable;
+
+        /// A reclaimer frees the garbage a version received when it is
+        /// superseded only once the last pin of that version drops, and
+        /// then frees every node the successor does not reach and counts
+        /// each one off, leaving nothing pending.
+        #[tokio::test]
+        async fn frees_garbage_once_its_version_is_released() {
+            let bt = Arc::new(BTreeBuilder::default().build().unwrap());
+            let init = (0..100)
+                .map(|i| (key![1, i], Op::Set(value!(i))))
+                .chain(iter::once((key![2], Op::Set(value!(2)))));
+            let mut ctx = ApplyCtx::default();
+            let r0 = bt.apply(None, init, &mut ctx).await.unwrap().unwrap();
+            ctx.finish(&bt).await.unwrap();
+
+            let mut ctx = ApplyCtx::default();
+            let r1 = bt
+                .apply(Some(r0), [(key![1], Op::Kill)], &mut ctx)
+                .await
+                .unwrap()
+                .unwrap();
+            let g = ctx.finish(&bt).await.unwrap();
+            let new = reachable(&bt, r1).await;
+            let gone: Vec<NodeId> =
+                reachable(&bt, r0).await.difference(&new).copied().collect();
+            assert!(!gone.is_empty());
+
+            let ts = TransactionTimestamp::from(0);
+            let chain =
+                Arc::new(Chain::new(Database::reclaimer(&bt).await, ts));
+            let version = |ts: u64, r: NodeId| {
+                Arc::new(Version::new(
+                    TransactionTimestamp::from(ts),
+                    None,
+                    OrdMap::unit(global!("A"), r),
+                    Arc::clone(&chain),
+                ))
+            };
+            let v0 = version(0, r0);
+            let v1 = version(1, r1);
+            v0.supersede(Arc::clone(&v1), g).unwrap();
+
+            // A reader still pins `v0`, so its garbage stays
+            let pin = Arc::clone(&v0);
+            drop(v0);
+            stream::iter(0..10).for_each(|_| task::yield_now()).await;
+            gone.iter().for_each(|&id| {
+                assert!(bt.resolve_node(id).is_some(), "{id:?}");
+            });
+            assert_eq!(chain.pending(), 0, "released while `v0` was pinned");
+
+            drop(pin);
+            time::timeout(
+                Duration::from_secs(5),
+                stream::repeat(())
+                    .take_while(|_| {
+                        future::ready(
+                            chain.pending() != 0
+                                || gone
+                                    .iter()
+                                    .any(|&id| bt.resolve_node(id).is_some()),
+                        )
+                    })
+                    .for_each(|_| task::yield_now()),
+            )
+            .await
+            .unwrap();
+            new.iter().for_each(|&id| {
+                assert!(bt.resolve_node(id).is_some(), "{id:?}");
+            });
+            assert_eq!(bt.node_count(), new.len());
+        }
     }
 
     #[tokio::test]
     async fn get_root_returns_none_for_unknown() {
-        let db = Database::in_memory().unwrap();
+        let db = Database::in_memory().await.unwrap();
         let name = global!("TEST");
         assert!(db.get_root(&name).is_none());
     }
 
     #[tokio::test]
     async fn ensure_root_creates_once() {
-        let db = Database::in_memory().unwrap();
+        let db = Database::in_memory().await.unwrap();
         let name = global!("TEST");
 
         let root1 = db.ensure_root(&name).await.unwrap();
@@ -2407,7 +2542,7 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_root_returns_the_published_root_on_second_call() {
-        let db = Database::in_memory().unwrap();
+        let db = Database::in_memory().await.unwrap();
         let name = global!("TEST");
 
         let root1 = db.ensure_root(&name).await.unwrap();
@@ -2419,7 +2554,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_root_drops_the_mapping() {
-        let db = Database::in_memory().unwrap();
+        let db = Database::in_memory().await.unwrap();
         let name = global!("TEST");
 
         db.ensure_root(&name).await.unwrap();
@@ -2432,7 +2567,7 @@ mod tests {
 
     #[tokio::test]
     async fn global_and_local_have_separate_roots() {
-        let db = Database::in_memory().unwrap();
+        let db = Database::in_memory().await.unwrap();
         let global = global!("X");
         let local = local!("X");
 
@@ -2446,7 +2581,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_root_changes_mapping() {
-        let db = Database::in_memory().unwrap();
+        let db = Database::in_memory().await.unwrap();
         let name = global!("TEST");
 
         let root1 = db.ensure_root(&name).await.unwrap();
@@ -2465,7 +2600,7 @@ mod tests {
     async fn concurrent_increments_do_not_lose_updates() {
         const N: i64 = 100;
 
-        let db = Database::in_memory().unwrap();
+        let db = Database::in_memory().await.unwrap();
         let name = local!("CTR");
         let key = rumps_types::key![1];
 
@@ -2644,7 +2779,7 @@ mod tests {
 
     #[tokio::test]
     async fn global_set_without_transaction_fails() {
-        let db = Database::in_memory().unwrap();
+        let db = Database::in_memory().await.unwrap();
         let name = global!("TEST");
 
         // Direct set on global should fail
@@ -2661,7 +2796,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_set_without_transaction_works() {
-        let db = Database::in_memory().unwrap();
+        let db = Database::in_memory().await.unwrap();
         let name = local!("TEMP");
 
         // Direct set on local should work
@@ -2676,7 +2811,7 @@ mod tests {
 
     #[tokio::test]
     async fn transaction_commit_applies_changes() {
-        let db = Database::in_memory().unwrap();
+        let db = Database::in_memory().await.unwrap();
         let name = global!("TEST");
 
         // Set within transaction
@@ -2700,7 +2835,7 @@ mod tests {
 
     #[tokio::test]
     async fn transaction_rollback_discards_changes() {
-        let db = Database::in_memory().unwrap();
+        let db = Database::in_memory().await.unwrap();
         let name = global!("TEST");
 
         // First, set an initial value
@@ -2745,7 +2880,7 @@ mod tests {
 
     #[tokio::test]
     async fn transaction_manager_allocates_unique_ids() {
-        let db = Database::in_memory().unwrap();
+        let db = Database::in_memory().await.unwrap();
 
         // Create multiple transactions and verify they get unique IDs
         let id1 = db.txn_manager.allocate_txn_id();
@@ -2763,7 +2898,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_write_conflict_detection() {
-        let db = Database::in_memory().unwrap();
+        let db = Database::in_memory().await.unwrap();
         let name = rumps_types::global!("TEST");
         let key = rumps_types::key![1];
 
@@ -2801,7 +2936,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_overlapping_writes_no_conflict() {
-        let db = Database::in_memory().unwrap();
+        let db = Database::in_memory().await.unwrap();
         let name = rumps_types::global!("TEST");
 
         // Start both transactions
@@ -2834,7 +2969,7 @@ mod tests {
 
         #[tokio::test]
         async fn basic_transaction_works() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = rumps_types::global!("TEST");
             let key = rumps_types::key![1];
 
@@ -2853,7 +2988,7 @@ mod tests {
 
         #[tokio::test]
         async fn transaction_with_timeout() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = rumps_types::global!("TEST");
             let key = rumps_types::key![1];
 
@@ -2873,7 +3008,7 @@ mod tests {
 
         #[tokio::test]
         async fn transaction_with_retries() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = rumps_types::global!("TEST");
             let key = rumps_types::key![1];
 
@@ -2901,7 +3036,7 @@ mod tests {
         async fn chained_config_works() {
             use crate::ConflictStrategy;
 
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = rumps_types::global!("TEST");
             let key = rumps_types::key![1];
 
@@ -2929,7 +3064,7 @@ mod tests {
 
         #[tokio::test]
         async fn transaction_rollback_on_error() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = rumps_types::global!("TEST");
             let key = rumps_types::key![1];
 
@@ -2966,7 +3101,7 @@ mod tests {
 
         #[tokio::test]
         async fn transaction_returns_value() {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let name = rumps_types::global!("TEST");
             let key = rumps_types::key![1];
 
@@ -3119,7 +3254,7 @@ mod tests {
         /// N transactions writing to disjoint keys should all succeed.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn concurrent_commits_no_conflict() {
-            let db = Arc::new(Database::in_memory().unwrap());
+            let db = Arc::new(Database::in_memory().await.unwrap());
             let n = 10i64;
             let name = rumps_types::global!("TEST");
 
@@ -3171,7 +3306,7 @@ mod tests {
         /// N transactions writing to same key; first-committer wins.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn concurrent_commits_with_conflict() {
-            let db = Arc::new(Database::in_memory().unwrap());
+            let db = Arc::new(Database::in_memory().await.unwrap());
             let n = 5i64;
             let name = rumps_types::global!("TEST");
             let key = rumps_types::key![1];
@@ -3238,7 +3373,7 @@ mod tests {
         /// Stress test: many threads hammering random keys.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn stress_concurrent_random_keys() {
-            let db = Arc::new(Database::in_memory().unwrap());
+            let db = Arc::new(Database::in_memory().await.unwrap());
             let n_txns = 50i64;
             let n_keys = 20i64;
             let name = rumps_types::global!("STRESS");
@@ -3305,7 +3440,7 @@ mod tests {
             use std::sync::Barrier;
             use std::sync::atomic::{AtomicUsize, Ordering};
 
-            let db = Arc::new(Database::in_memory().unwrap());
+            let db = Arc::new(Database::in_memory().await.unwrap());
             let name = rumps_types::global!("RACE");
             let key = rumps_types::key![1];
             let n_trials = 20i64;
@@ -3407,7 +3542,7 @@ mod tests {
         /// Concurrent commits across multiple globals should parallelize.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn concurrent_commits_multi_global() {
-            let db = Arc::new(Database::in_memory().unwrap());
+            let db = Arc::new(Database::in_memory().await.unwrap());
             let n = 10i64;
 
             // Each transaction writes to its own global
@@ -4375,7 +4510,7 @@ mod tests {
         /// A database whose global `^A` holds `pairs`, committed in one
         /// transaction
         async fn seeded(pairs: Vec<(Key, Value)>) -> Database {
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             db.transaction(|txn| async move {
                 txn.set_many(&global!("A"), &pairs).await
             })
@@ -4575,7 +4710,7 @@ mod tests {
             assert_eq!(entries(&db, &a, Scan::reverse(..)).await, want);
 
             // A transaction that set the key itself, against an empty `^A`
-            let db = Database::in_memory().unwrap();
+            let db = Database::in_memory().await.unwrap();
             let txn = db.txn().await.unwrap();
             txn.set(&a, &key![1, 2, 3], value!("x")).await.unwrap();
             assert_eq!(txn_entries(&txn, &a, Scan::forward(..)).await, want);
@@ -4705,7 +4840,11 @@ mod tests {
         /// no successor; kills are as deep, and now and then of the whole
         /// variable
         async fn agree_with_model(deg: usize, seed: u64) {
-            let db = Database::builder().min_degree(deg).in_memory().unwrap();
+            let db = Database::builder()
+                .min_degree(deg)
+                .in_memory()
+                .await
+                .unwrap();
             let name = local!("M");
             let subs = [
                 Subscript::Boolean(false),

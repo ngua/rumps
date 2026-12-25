@@ -1127,6 +1127,25 @@ impl BTree {
         .await
     }
 
+    /// Frees `g`, which no reader can reach any more: a `Garbage::Node`
+    /// leaves the node cache and its page is freed, and a
+    /// `Garbage::Subtree` is walked and every node in it freed the same
+    /// way, loading from disk the nodes the cache does not hold.
+    ///
+    /// A node leaves the cache before its page is freed, so a page handed
+    /// back to the allocator is never still readable under its old
+    /// `NodeId`. An in-memory tree has no pages, so it only removes nodes
+    /// from the cache.
+    pub(crate) async fn reclaim(&self, g: Garbage) -> Result<()> {
+        match g {
+            Garbage::Node(id) => {
+                self.nodes.remove(id);
+                self.allocator.deallocate(id).await
+            }
+            Garbage::Subtree(id) => self.delete_tree(id).await.map(drop),
+        }
+    }
+
     /// Returns the minimum degree of this B-tree.
     ///
     /// # Examples

@@ -49,7 +49,7 @@ const MODES: [Mode; 2] = [Mode::InMemory, Mode::OnDisk];
 /// meaningless since there's no actual disk I/O.
 fn create_db(mode: Mode, rt: &Runtime) -> (Option<TempDir>, Database) {
     match mode {
-        Mode::InMemory => (None, Database::in_memory().unwrap()),
+        Mode::InMemory => (None, rt.block_on(Database::in_memory()).unwrap()),
         Mode::OnDisk => {
             let dir =
                 TempDir::new_in(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
@@ -870,7 +870,7 @@ fn bench_increment_local(c: &mut Criterion) {
     let mut group = c.benchmark_group("increment_local");
 
     group.bench_function("single_key", |b| {
-        let db = Database::in_memory().unwrap();
+        let db = rt.block_on(Database::in_memory()).unwrap();
         let name = local!("CTR");
 
         b.iter(|| {

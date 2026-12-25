@@ -101,11 +101,11 @@ pub(crate) struct Manager {
 }
 
 impl Manager {
-    pub(crate) fn new() -> Result<Self> {
+    pub(crate) async fn new() -> Result<Self> {
         Ok(Self {
             sessions: DashMap::new(),
             counter: AtomicU64::new(0),
-            locals_db: Database::in_memory()?,
+            locals_db: Database::in_memory().await?,
         })
     }
 

@@ -15,9 +15,9 @@ use crate::transaction::Store;
 
 async fn serve_with(v: Arc<dyn Validator>) -> String {
     let state = AppState {
-        db: rumps_storage::Database::in_memory().unwrap(),
+        db: rumps_storage::Database::in_memory().await.unwrap(),
         config: Config::default(),
-        sessions: Arc::new(Manager::new().unwrap()),
+        sessions: Arc::new(Manager::new().await.unwrap()),
         txns: Arc::new(Store::new()),
         validator: v,
     };
