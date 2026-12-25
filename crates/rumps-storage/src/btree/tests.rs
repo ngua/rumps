@@ -64,7 +64,7 @@ pub(crate) mod tests {
 
     /// Every entry of the tree at `root`, in key order.
     async fn entries(bt: &BTree, root: NodeId) -> Vec<(Key, Value)> {
-        bt.entries_at(root, Scan::from(None), None)
+        bt.entries_at((), root, Scan::from(None), None)
             .try_collect()
             .await
             .unwrap()
@@ -788,7 +788,7 @@ pub(crate) mod tests {
             assert!(top.keys.contains(&key![1, "b"]), "promoted to the root");
 
             let found: Vec<(Key, Value)> = btree
-                .entries_at(root, Scan::forward(..), None)
+                .entries_at((), root, Scan::forward(..), None)
                 .try_filter(|(k, _)| future::ready(*k == key![1, "b"]))
                 .try_collect()
                 .await
@@ -822,7 +822,7 @@ pub(crate) mod tests {
             let root = btree.set_at(root, &key![6], value!(60)).await.unwrap();
 
             let found: Vec<(Key, Value)> = btree
-                .entries_at(root, Scan::forward(..), None)
+                .entries_at((), root, Scan::forward(..), None)
                 .try_collect()
                 .await
                 .unwrap();
@@ -857,7 +857,7 @@ pub(crate) mod tests {
                 .unwrap();
 
             let found: Vec<(Key, Value)> = btree
-                .entries_at(root, Scan::forward(..), None)
+                .entries_at((), root, Scan::forward(..), None)
                 .try_collect()
                 .await
                 .unwrap();
@@ -1796,13 +1796,13 @@ pub(crate) mod tests {
             assert_eq!(bt.query_at(r, None).await.unwrap(), Some(key![1, 0]));
             let want: Vec<Key> = (0..6i64).map(|i| key![1, i]).collect();
             let fwd: Vec<Key> = bt
-                .entries_at(r, Scan::forward(..), None)
+                .entries_at((), r, Scan::forward(..), None)
                 .map_ok(|(k, _)| k)
                 .try_collect()
                 .await
                 .unwrap();
             let rev: Vec<Key> = bt
-                .entries_at(r, Scan::reverse(..), None)
+                .entries_at((), r, Scan::reverse(..), None)
                 .map_ok(|(k, _)| k)
                 .try_collect()
                 .await
@@ -1851,7 +1851,7 @@ pub(crate) mod tests {
                         .filter(|k| !k.starts_with(&key![g]))
                         .collect();
                     let got: Vec<Key> = bt
-                        .entries_at(r, Scan::reverse(..), None)
+                        .entries_at((), r, Scan::reverse(..), None)
                         .map_ok(|(k, _)| k)
                         .try_collect()
                         .await
@@ -2236,7 +2236,7 @@ pub(crate) mod tests {
             let root = btree.create_tree().await.unwrap();
 
             let results: Vec<Value> = btree
-                .entries_at(root, Scan::from(None), None)
+                .entries_at((), root, Scan::from(None), None)
                 .map_ok(|(_, v)| v)
                 .try_collect()
                 .await
@@ -2261,7 +2261,7 @@ pub(crate) mod tests {
                     .await;
 
             let results: Vec<Value> = btree
-                .entries_at(r, Scan::from(None), None)
+                .entries_at((), r, Scan::from(None), None)
                 .map_ok(|(_, v)| v)
                 .try_collect()
                 .await
@@ -2287,7 +2287,7 @@ pub(crate) mod tests {
 
             // Only collect even numbers
             let results: Vec<i64> = btree
-                .entries_at(r, Scan::from(None), None)
+                .entries_at((), r, Scan::from(None), None)
                 .try_filter_map(|(_, data)| {
                     let out = match data {
                         Value::Integer(i) if i % 2 == 0 => Some(i),
@@ -2864,7 +2864,7 @@ pub(crate) mod tests {
             root: NodeId,
             scan: Scan,
         ) -> Vec<Key> {
-            bt.entries_at(root, scan, None)
+            bt.entries_at((), root, scan, None)
                 .map_ok(|(k, _)| k)
                 .try_collect()
                 .await

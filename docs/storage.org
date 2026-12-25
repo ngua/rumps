@@ -28,10 +28,10 @@ Before diving into implementation details, it helps to understand /what/ we're s
 In MUMPS (and RUMPS), all data lives in /sparse multi-dimensional arrays/ called "globals" (persistent) and "locals" (ephemeral). A global like =^PATIENT= is essentially a tree where each node can hold both a value /and/ children:
 
 #+begin_example
-^PATIENT(123)           = "Active"         ; Patient 123 has a status value
-^PATIENT(123,"NAME")    = "John Doe"       ; ...and also has children
-^PATIENT(123,"DOB")     = "1974-08-09"
-^PATIENT(123,"ADDR")    = "123 Main St"
+^PATIENT{123}           = "Active"         ; Patient 123 has a status value
+^PATIENT{123,"NAME"}    = "John Doe"       ; ...and also has children
+^PATIENT{123,"DOB"}     = "1974-08-09"
+^PATIENT{123,"ADDR"}    = "123 Main St"
 #+end_example
 
 This creates the logical structure:
@@ -53,19 +53,19 @@ All data is /inherently sorted/. The subscripts =[123, "ADDR"]=, =[123, "DOB"]=,
 
 This means operations like "get the next patient" or "iterate all fields for patient 123" are /naturally efficient/—they're just B-tree range scans.
 
-*** Flat Storage with Hierarchy Tracking
-Although the data /appears/ hierarchical (i.e. trie-like to the user), RUMPS stores it in a /flat B-tree/ where keys are complete paths. The key =^PATIENT(123,"NAME")= is stored as a single entry with key ~Key([123, "NAME"])~.
+*** Flat Storage, Hierarchy from Key Order
+Although the data /appears/ hierarchical (i.e. trie-like to the user), RUMPS stores it in a /flat B-tree/ where keys are complete paths. The key =^PATIENT{123,"NAME"}= is stored as a single entry with key ~Key([123, "NAME"])~.
 
-To preserve hierarchy information (needed for operations like =DATA= which asks "does this node have children?"), each value carries a ~has_descendants~ flag:
+The tree holds an entry /if and only if/ its key has a value; a key that only has descendants has no entry of its own. Hierarchy is therefore stored nowhere: it falls out of the sort order, since every descendant of ~k~ sorts immediately after ~k~ and starts with it. =DATA= reads it from two descents of one version, one for the entry at ~k~ and one for the smallest stored key greater than ~k~:
 
-| *State*      | ~value~   | ~has_descendants~ | =DATA= *result*              |
-|--------------+-----------+-------------------+------------------------------|
-| Empty        | ~None~    | ~false~           | =NoData= (MUMPS =0=)         |
-| Intermediate | ~None~    | ~true~            | =HasValue= (MUMPS =10=)      |
-| Leaf         | ~Some(v)~ | ~false~           | =HasDescendants= (MUMPS =1=) |
-| Both         | ~Some(v)~ | ~true~            | =Both= (MUMPS =11=)          |
+| *State*      | *Entry at* ~k~ | *Successor starts with* ~k~ | =DATA= *result*               |
+|--------------+----------------+-----------------------------+-------------------------------|
+| Empty        | no             | no                          | =NoData= (MUMPS =0=)          |
+| Leaf         | yes            | no                          | =HasValue= (MUMPS =1=)        |
+| Intermediate | no             | yes                         | =HasDescendants= (MUMPS =10=) |
+| Both         | yes            | yes                         | =Both= (MUMPS =11=)           |
 
-When you insert =^PATIENT(123,"NAME")=, RUMPS automatically creates an ancestor entry for =^PATIENT(123)= with ~has_descendants = true~. This makes hierarchy queries trivial—no tree scanning required.
+When you insert =^PATIENT{123,"NAME"}=, nothing else is written: no ancestor entry appears for =^PATIENT{123}=, and no flag anywhere is updated. A =KILL= likewise removes exactly the entries whose keys start with its key, and reads nothing outside that range.
 * General Architecture
 RUMPS uses a three-layer architecture that separates concerns between the =Database= abstraction, the B-tree, and on-disk storage:
 
@@ -355,8 +355,8 @@ For a B-tree with minimum degree =t= (default =t = 3=):
 │  keys: Vec<Key>                                            ← Complete paths, sorted       │
 │    [Key([1]), Key([1,"A"]), Key([1,"B"]), Key([2])]                                       │
 │                                                                                           │
-│  values: Vec<NodeData>                                     ← One per key                  │
-│    [NodeData{..}, NodeData{..}, NodeData{..}, NodeData{..}]                               │
+│  values: Vec<Arc<Value>>                                   ← One per key, never empty     │
+│    [Arc("Smith"), Arc(42), Arc(true), Arc("Jones")]                                       │
 │                                                                                           │
 │  children: Vec<NodeId>                                     ← Empty for leaves, t-2t int.  │
 │    [NodeId(5), NodeId(7), NodeId(9), NodeId(12), NodeId(15)]                              │
@@ -365,16 +365,15 @@ For a B-tree with minimum degree =t= (default =t = 3=):
 └───────────────────────────────────────────────────────────────────────────────────────────┘
 #+end_example
 
-*** NodeData
+*** Values
 
-Each key has associated ~NodeData~:
+Each key has exactly one value, held behind an ~Arc~ so that copying a node on write copies pointers rather than data:
 
 #+BEGIN_SRC rust
-pub struct NodeData {
-    value: Option<Value>,     // The actual data (if any)
-    has_descendants: bool,    // Does this path have children?
-}
+pub(crate) type ValueVec = SmallVec<[Arc<Value>; INLINE_CAP]>;
 #+END_SRC
+
+There is no per-key flag and no ~Option~ around the value: a key with no value has no entry at all, so ~keys~ and ~values~ are always the same length and the value of an entry always exists. A node's page encoding stores each value without a tag byte.
 
 *** NodeId
 Nodes are referenced by ~NodeId~ (a =u64= page ID), not by pointers. This enables:
@@ -395,24 +394,41 @@ We chose B-tree because:
 3. Slightly fewer nodes overall (data isn't duplicated in leaves)
 
 ** Operations
-*** SET (Insert/Update)
+*** =set= (Insert/Update)
 #+begin_example
-SET ^PATIENT(123,"NAME") = "John Doe"
+@set ^PATIENT{123, "NAME"} "John Doe"
 
-1. Ensure ancestors exist:
-   - Key([123]) must exist with has_descendants=true
-
-2. Find or create target key:
+1. Find or create target key:
    - Navigate tree, splitting full nodes proactively
    - Insert Key([123,"NAME"]) with value
+   - No ancestor entry is created for Key([123]), and no
+     other entry is looked up or written
 
-3. Handle root split if needed:
+2. Handle root split if needed:
    - If root becomes full, split and create new root
 #+end_example
 
-*** GET (Retrieve)
+*** =increment= (Atomic Read-Modify-Write)
 #+begin_example
-GET ^PATIENT(123,"NAME")
+@increment ^PATIENT{123, "VISITS"} 1 → 1   ; An absent key starts at 0
+
+1. Read the entry at Key([123,"VISITS"])
+   - An absent entry counts as Integer(0), so a counter
+     needs no initializer
+
+2. Add the delta to it:
+   - Integer plus Integer stays an integer; overflow is an error
+   - Any other numeric pairing promotes the result to Double
+   - A non-numeric stored value is an error, and nothing is written
+
+3. Set the key to the new value, then return that value
+#+end_example
+
+On a local, the read and the write are one critical section, held until the new root is published, so two concurrent increments of the same local cannot both read the value they replace. On a global it is the transaction that pairs them: the read sees the transaction's own write buffer over its pinned version, the new value lands in that buffer, and validation at commit aborts the transaction if another commit wrote the key first. Locals therefore serialize and globals retry.
+
+*** =get= (Retrieve)
+#+begin_example
+@get ^PATIENT{123, "NAME"}
 
 1. Start at root
 2. Binary search for key in current node
@@ -422,31 +438,71 @@ GET ^PATIENT(123,"NAME")
    - If internal: descend to appropriate child, repeat
 #+end_example
 
-*** KILL (Delete Subtree)
+*** =data= (Value and Descendants)
 #+begin_example
-KILL ^PATIENT(123)   ; Removes patient 123 and ALL their fields
+@data ^PATIENT{123} → 10   ; Has fields, but no value of its own
+
+1. Descend for the entry at Key([123])            ; a value?
+2. Descend for the smallest key after Key([123])  ; a descendant?
+3. Combine: that successor counts as a descendant only when
+   it starts with Key([123])
+#+end_example
+
+The two descents are independent, so they run concurrently from the same root, and the answer therefore never mixes two versions. Step 2 is where hierarchy comes from: the tree stores no flag to consult, so =data= pays one extra descent, while =set= and =kill= pay nothing, writing no entry beyond the ones they were asked for.
+
+*** =kill= (Delete Subtree)
+#+begin_example
+@kill ^PATIENT{123}   ; Removes patient 123 and ALL their fields
 
 1. Find all keys with prefix Key([123])
-   - Key([123])
+   - Key([123])          ; only if it has a value of its own
    - Key([123,"ADDR"])
    - Key([123,"DOB"])
    - Key([123,"NAME"])
 
 2. Delete each key (deepest first to minimize rebalancing)
 
-3. Update ancestor has_descendants flags if no siblings remain
-
-4. Rebalance (merge/borrow) as needed
+3. Rebalance (merge/borrow) as needed
 #+end_example
 
-*** ORDER (Next Key)
+Nothing outside that range is read or written: a key that only has descendants has no entry, so no entry left behind can depend on what the kill removed. The range is /not/ bounded by ~k.prefix_upper_bound()~, which would also cover siblings of ~k~ when the last subscript of ~k~ has no successor.
+
+*** =query= (Next Key Path)
 #+begin_example
-ORDER(^PATIENT(123)) → 124   ; Next patient after 123
+@query ^PATIENT{123} → {123, "ADDR"}   ; Next entry, at any depth
 
-1. Find Key([123]) in tree
-2. Return next key in sorted order: Key([124])
-3. Caller extracts subscript: 124
+1. With no key given: find the leftmost entry in the tree
+2. With a key given: find the entry whose key is the smallest
+   one strictly greater than it
+3. Return that whole key path
 #+end_example
+
+=query= walks every key that has a value, descending into subtrees and climbing back out again, where =order= stays at one level. Since a key with no value of its own is not an entry, neither operation ever reports one.
+
+*** =order= (Next Subscript at a Level)
+#+begin_example
+@order ^PATIENT{123} → 124   ; Next patient after 123
+
+1. Seek past the prefix, or past prefix + [after] and all of
+   its descendants, in one descent
+2. Advance once, skipping the prefix's own entry if it has one
+3. If that key still starts with the prefix, return its
+   subscript at the prefix's length; otherwise None
+#+end_example
+
+One seek does it, so the cost does not depend on how many keys lie under the subscript being stepped over.
+
+*** =collect= (Stream a Range)
+#+begin_example
+@collect ^PATIENT   ; Every entry, in key order
+
+1. Seek a cursor to the near bound of the scan
+2. Yield (key, value), then advance the cursor, one amortized
+   O(1) step per entry rather than a descent per entry
+3. Stop at the far bound
+#+end_example
+
+A RUMPS extension, not in traditional MUMPS. The scan carries both its bounds and its direction, so =collect= runs forward or in reverse. The stream reads one pinned version for its whole life, however many commits are published while it is open, so it never mixes two versions, repeats a key or skips one.
 
 ** Node Splitting
 When a node reaches =2t-1= keys, split at the median:
@@ -516,14 +572,14 @@ All writes to globals /must/ occur within transactions. This ensures:
 ** Transaction Flow
 #+begin_example
 1. Begin transaction
-   - Allocate a TransactionId and take a snapshot
+   - Allocate a TransactionId and pin the current version
    - Nothing is written to the WAL; a transaction is identified by
      the txn_id its later records carry
 
 2. Execute operations
    - Each SET/KILL is buffered in memory, at most one op per key
    - The WAL and the B-tree are untouched
-   - Reads merge the buffer over the snapshot
+   - Reads merge the buffer over the pinned version
 
 3a. Commit
    - Validate the write set for conflicts, then record it
@@ -616,9 +672,8 @@ RUMPS storage is a fairly standard "pages + WAL + B-tree" architecture, but tail
 | Superblock    | Database metadata (format version, pointers)     |
 | Allocator     | Bitmap tracking free/used pages                  |
 | Registry      | Maps global names to B-tree roots                |
-| B-tree        | Sorted key-value storage with hierarchy tracking |
-| ~NodeData~    | Value + ~has_descendants~ flag per key           |
+| B-tree        | Sorted key-value storage, one entry per value    |
 | WAL           | Durability via write-ahead logging               |
 | Transactions  | ACID semantics for global writes                 |
 
-The key insight is that MUMPS's "sparse multi-dimensional arrays" map naturally to B-trees with complete-path keys. The ~has_descendants~ flag bridges the gap between flat storage and hierarchical semantics, enabling efficient =DATA=, =ORDER=, and =KILL= operations.
+The key insight is that MUMPS's "sparse multi-dimensional arrays" map naturally to B-trees with complete-path keys. Sort order alone bridges the gap between flat storage and hierarchical semantics: every descendant of a key sorts immediately after it and starts with it, so =DATA=, =ORDER= and =KILL= stay efficient without the tree storing any hierarchy of its own.

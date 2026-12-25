@@ -62,6 +62,7 @@ use crate::btree::Op;
 use crate::database::Database;
 use crate::error::StorageError;
 use crate::node::NodeId;
+use crate::version::Version;
 use crate::wal::WalRecord;
 
 /// One stream of snapshot entries, with the next entry peeked.
@@ -73,40 +74,31 @@ struct SnapshotState<'a> {
 }
 
 impl<'a> SnapshotState<'a> {
-    /// Opens the snapshot of `name` for a scan in `dir` over `bounds`.
+    /// Opens the entries of `name` in `pin` for a scan in `dir` over
+    /// `bounds`; the stream holds `pin` until it ends.
     ///
     /// A forward scan with `past` set starts after `past` and all of its
     /// descendants instead of at the start of `bounds`.
-    async fn open(
+    fn open(
         db: &'a Database,
-        name: &'a Name,
+        pin: Arc<Version>,
+        name: &Name,
         dir: Dir,
         bounds: Bounds,
         past: Option<Key>,
     ) -> Self {
-        let res = match (dir, past) {
-            (Dir::Forward, Some(p)) => db
-                .collect_past(name, p, bounds.end().clone())
-                .await
-                .map(StreamExt::boxed),
-            (Dir::Forward | Dir::Reverse, _) => db
-                .collect(name, Scan::new(bounds, dir))
-                .await
-                .map(StreamExt::boxed),
+        let (scan, past) = match (dir, past) {
+            (Dir::Forward, Some(p)) => (
+                Scan::forward((Bound::Unbounded, bounds.end().clone())),
+                Some(p),
+            ),
+            (Dir::Forward | Dir::Reverse, _) => (Scan::new(bounds, dir), None),
         };
-        match res {
-            Ok(stream) => Self {
-                stream,
-                next: None,
-                error: None,
-                done: false,
-            },
-            Err(e) => Self {
-                stream: stream::empty().boxed(),
-                next: None,
-                error: Some(e),
-                done: true,
-            },
+        Self {
+            stream: db.entries(pin, name, scan, past),
+            next: None,
+            error: None,
+            done: false,
         }
     }
 
@@ -136,8 +128,15 @@ impl<'a> SnapshotState<'a> {
 /// the entries a kill hides is read. Each snapshot entry costs one lookup
 /// among the outer kills buffered for the name, and nothing when there are
 /// none; each buffered write is visited once.
+///
+/// Every snapshot it opens reads `pin`, so reopening after a killed
+/// subtree never moves the scan to a newer version.
 struct MergeState<'a> {
     db: &'a Database,
+    /// The stream's own reference to the transaction's version, released
+    /// when the stream ends or is dropped, without releasing the
+    /// transaction's.
+    pin: Arc<Version>,
     name: &'a Name,
     /// The writes buffered for `name`, if any.
     writes: Option<OwnedRwLockReadGuard<BTreeMap<Name, Writes>, Writes>>,
@@ -225,9 +224,13 @@ impl MergeState<'_> {
                                 ),
                             };
                             self.snapshot = SnapshotState::open(
-                                self.db, self.name, self.dir, bounds, past,
-                            )
-                            .await;
+                                self.db,
+                                Arc::clone(&self.pin),
+                                self.name,
+                                self.dir,
+                                bounds,
+                                past,
+                            );
                             again = Some(());
                             None
                         }
@@ -1123,23 +1126,6 @@ impl Writes {
     }
 }
 
-/// Snapshot represents a consistent view of the database at a point in time.
-///
-/// Used for implementing snapshot isolation - each transaction sees
-/// the database as it existed at the start of the transaction.
-#[derive(Debug, Clone)]
-pub(crate) struct Snapshot {
-    /// The timestamp at which this snapshot was taken.
-    pub(crate) timestamp: TransactionTimestamp,
-    /// Root nodes at snapshot time (name → root mapping).
-    ///
-    /// In practice, this might reference:
-    /// - Immutable B-tree roots at this timestamp (MVCC)
-    /// - Or a copy-on-write data structure
-    /// - Or version chains with timestamps
-    pub(crate) roots: HashMap<Name, NodeId>,
-}
-
 /// An old B-tree root that was replaced by a COW commit and is
 /// pending garbage collection.
 ///
@@ -1246,18 +1232,21 @@ impl TransactionBuilder {
         // Allocate unique transaction ID from manager
         let id = db.txn_manager.allocate_txn_id();
 
-        // Get current timestamp for snapshot isolation
+        // Get current timestamp for snapshot isolation. Not yet the `ts` of
+        // the pinned version, which stays `0` until commits publish
+        // versions of their own
         let start_ts = db.txn_manager.current_timestamp();
 
         // Register transaction with manager
         let metadata = TransactionMetadata::new(id, start_ts);
         db.txn_manager.register(metadata).await?;
 
-        // Take snapshot of current database state
-        let snapshot = Arc::new(Snapshot {
-            timestamp: start_ts,
-            roots: HashMap::new(),
-        });
+        // Every read of the transaction resolves against this version,
+        // merged with its write buffer. It is pinned after `start_ts` is
+        // read, so that it includes every commit at or below `start_ts`
+        // that has been published by now; validation checks every commit
+        // above it
+        let pin = db.pin();
 
         // Calculate timeout deadline
         let timeout = self
@@ -1274,7 +1263,7 @@ impl TransactionBuilder {
             timeout,
             retry_count: self.retry_count,
             writes: Arc::new(RwLock::new(BTreeMap::new())),
-            snapshot,
+            pin,
             start_time: Instant::now(),
             owner: true,
         })
@@ -1331,8 +1320,12 @@ pub struct Transaction {
     // Write Buffering, per name
     writes: Arc<RwLock<BTreeMap<Name, Writes>>>,
 
-    // Snapshot Data
-    snapshot: Arc<Snapshot>,
+    /// The version pinned at start, which every read resolves against.
+    ///
+    /// Every clone of the transaction shares it, and it is released once
+    /// the last clone is dropped. Each `collect` stream holds a reference
+    /// of its own, so ending or dropping a stream never releases it.
+    pin: Arc<Version>,
 
     start_time: Instant,
 
@@ -1355,7 +1348,7 @@ impl Clone for Transaction {
             timeout: self.timeout,
             retry_count: self.retry_count,
             writes: Arc::clone(&self.writes),
-            snapshot: Arc::clone(&self.snapshot),
+            pin: Arc::clone(&self.pin),
             start_time: self.start_time,
             owner: false,
         }
@@ -1398,8 +1391,8 @@ impl Transaction {
 
     /// Gets a value from the database within this transaction's context.
     ///
-    /// Checks the write buffer for pending changes, then delegates to the
-    /// database if not found in the buffer.
+    /// Checks the write buffer for pending changes, then reads the version
+    /// pinned at start if not found in the buffer.
     ///
     /// # Transaction Semantics
     ///
@@ -1417,7 +1410,7 @@ impl Transaction {
 
         match buffered {
             Some(v) => Ok(v),
-            None => self.db.get(name, key).await,
+            None => self.db.get_from(&self.pin, name, key).await,
         }
     }
 
@@ -1585,6 +1578,11 @@ impl Transaction {
     /// A buffered write at a key replaces the snapshot entry there, and a
     /// buffered kill hides the snapshot entries under its key without
     /// reading them: the snapshot is reopened after the killed subtree.
+    ///
+    /// The snapshot is the version pinned when the transaction started.
+    /// The stream holds a reference of its own to it until the stream ends
+    /// or is dropped, so ending or dropping it never releases the
+    /// transaction's pin.
     ///
     /// While any write is buffered for `name`, the stream holds a read
     /// guard of the write buffer until it is dropped, so buffering a write
@@ -1878,8 +1876,8 @@ impl Transaction {
         Err(StorageError::InvalidConfiguration(msg.into()))
     }
 
-    /// Merges the writes buffered for `name` with the snapshot over `scan`;
-    /// every transaction read is built on it.
+    /// Merges the writes buffered for `name` with the version pinned at
+    /// start over `scan`; every transaction read is built on it.
     ///
     /// A forward scan with `past` set starts after `past` and all of its
     /// descendants instead of at its start bound.
@@ -1895,15 +1893,16 @@ impl Transaction {
         let bounds = scan.bounds().clone();
         let snapshot = SnapshotState::open(
             &self.db,
+            Arc::clone(&self.pin),
             name,
             dir,
             bounds.clone(),
             past.clone(),
-        )
-        .await;
+        );
 
         let mut state = MergeState {
             db: &self.db,
+            pin: Arc::clone(&self.pin),
             name,
             writes,
             bounds,

@@ -913,22 +913,30 @@ impl BTree {
     /// bound, in one descent, so a caller that skips a subtree reads none
     /// of its entries. No bound on a `Scan` can express that start when the
     /// last subscript of `past` has no successor.
-    pub(crate) fn entries_at(
+    ///
+    /// `root` must stay reachable for as long as the stream lives, which
+    /// `pin` is the caller's means of ensuring; the tree only carries it in
+    /// the stream's state and never reads it, so what it takes to keep
+    /// `root` alive is the caller's business. The stream releases `pin` as
+    /// soon as it ends, after its last entry or an error, without waiting to
+    /// be dropped; dropping it earlier releases it too.
+    pub(crate) fn entries_at<P: Send + 'static>(
         &self,
+        pin: P,
         root: NodeId,
         scan: Scan,
         past: Option<Key>,
     ) -> impl Stream<Item = Result<(Key, Value)>> + Send + '_ {
         let args = Arc::new((scan, past));
 
-        futures::stream::unfold(CollectState::NeedSeek, move |state| {
+        futures::stream::unfold(CollectState::NeedSeek(pin), move |state| {
             let args = Arc::clone(&args);
 
             async move {
                 let (scan, past) = &*args;
                 match state {
                     CollectState::Done => None,
-                    CollectState::NeedSeek => {
+                    CollectState::NeedSeek(pin) => {
                         let near = match scan.dir() {
                             Dir::Forward => scan.bounds().start(),
                             Dir::Reverse => scan.bounds().end(),
@@ -955,16 +963,21 @@ impl BTree {
                                 .map(|item| match item {
                                     Ok(v) => (
                                         Ok(v),
-                                        CollectState::Scanning(Box::new(cur)),
+                                        CollectState::Scanning(
+                                            Box::new(cur),
+                                            pin,
+                                        ),
                                     ),
                                     Err(e) => (Err(e), CollectState::Done),
                                 }),
                         }
                     }
-                    CollectState::Scanning(mut cur) => {
+                    CollectState::Scanning(mut cur, pin) => {
                         Self::scan_advance(&mut cur, scan).await.map(|item| {
                             match item {
-                                Ok(v) => (Ok(v), CollectState::Scanning(cur)),
+                                Ok(v) => {
+                                    (Ok(v), CollectState::Scanning(cur, pin))
+                                }
                                 Err(e) => (Err(e), CollectState::Done),
                             }
                         })
@@ -1587,9 +1600,14 @@ impl<'a> Cursor<'a> {
 }
 
 /// Unfold state for cursor-based `collect` streams.
-enum CollectState<'a> {
-    NeedSeek,
-    Scanning(Box<Cursor<'a>>),
+///
+/// Every state of a stream that has not ended holds the pin that keeps its
+/// nodes reachable; `Done` holds none, so an exhausted stream that is still
+/// alive holds back no reclamation. When a scan runs out of entries, the
+/// unfold ends and drops its state, which releases the pin the same way.
+enum CollectState<'a, P> {
+    NeedSeek(P),
+    Scanning(Box<Cursor<'a>>, P),
     Done,
 }
 

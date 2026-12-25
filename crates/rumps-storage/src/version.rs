@@ -99,6 +99,12 @@ impl Version {
         }
     }
 
+    /// The root of the tree of `name` in this version, or `None` when its
+    /// tree is empty.
+    pub(crate) fn root(&self, name: &Name) -> Option<NodeId> {
+        self.roots.get(name).copied()
+    }
+
     /// A version with the timestamps and chain of this one, and `roots` in
     /// place of its root map.
     ///

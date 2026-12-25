@@ -110,14 +110,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicBool};
 
 use arc_swap::ArcSwap;
 use fs2::FileExt;
-use futures::stream::{self, Stream, StreamExt, TryStreamExt};
+use futures::stream::{self, BoxStream, Stream, StreamExt, TryStreamExt};
 use imbl::OrdMap;
 use rumps_types::{
     DataStatus, Increment, Key, Name, Result, Scan, Subscript, Value,
@@ -708,6 +707,9 @@ impl Database {
     ///
     /// Returns `None` if the variable or key doesn't exist.
     ///
+    /// Reads only the version that is current when the call starts; a
+    /// commit published while the call runs is not seen.
+    ///
     /// # Examples
     ///
     /// ```
@@ -727,11 +729,7 @@ impl Database {
     /// # });
     /// ```
     pub async fn get(&self, name: &Name, key: &Key) -> Result<Option<Value>> {
-        let opt_root = self.get_root(name);
-        Ok(match opt_root {
-            Some(root) => self.btree.get_at(root, key).await?,
-            None => None,
-        })
+        self.get_from(&self.pin(), name, key).await
     }
 
     /// Deletes a key and all its descendants from the database.
@@ -800,6 +798,9 @@ impl Database {
     /// Returns information about whether a node has a value and/or descendants.
     /// Read-only operation - no WAL logging.
     ///
+    /// Reads only the version that is current when the call starts; a
+    /// commit published while the call runs is not seen.
+    ///
     /// # Examples
     ///
     /// ```
@@ -825,8 +826,8 @@ impl Database {
     /// # });
     /// ```
     pub async fn data(&self, name: &Name, key: &Key) -> Result<DataStatus> {
-        let opt_root = self.get_root(name);
-        Ok(match opt_root {
+        let pin = self.pin();
+        Ok(match pin.root(name) {
             Some(root) => self.btree.data_at(root, key).await?,
             None => DataStatus::NoData,
         })
@@ -839,6 +840,9 @@ impl Database {
     ///
     /// Pass `None` as `after` to get the first key. Returns `None` when
     /// there are no more keys. Read-only operation; no WAL logging.
+    ///
+    /// Reads only the version that is current when the call starts; a
+    /// commit published while the call runs is not seen.
     ///
     /// # Examples
     ///
@@ -871,8 +875,8 @@ impl Database {
         name: &Name,
         after: Option<&Key>,
     ) -> Result<Option<Key>> {
-        let opt_root = self.get_root(name);
-        Ok(match opt_root {
+        let pin = self.pin();
+        Ok(match pin.root(name) {
             Some(root) => self.btree.query_at(root, after).await?,
             None => None,
         })
@@ -886,6 +890,9 @@ impl Database {
     /// Pass `None` as `after` to get the first subscript. Returns `None` when
     /// there are no more subscripts at that level. Read-only operation; no WAL
     /// logging.
+    ///
+    /// Reads only the version that is current when the call starts; a
+    /// commit published while the call runs is not seen.
     ///
     /// # Examples
     ///
@@ -923,8 +930,8 @@ impl Database {
         prefix: &Key,
         after: Option<&Subscript>,
     ) -> Result<Option<Subscript>> {
-        let opt_root = self.get_root(name);
-        Ok(match opt_root {
+        let pin = self.pin();
+        Ok(match pin.root(name) {
             Some(root) => self.btree.order_at(root, prefix, after).await?,
             None => None,
         })
@@ -964,6 +971,12 @@ impl Database {
     /// stream combinators (`.filter()`, `.map()`, etc.) for filtering and
     /// transformation. Read-only operation; no WAL logging.
     ///
+    /// The stream reads only the version that was current when it was
+    /// created, however many commits are published while it is open. It
+    /// keeps that version alive until it ends or is dropped, whichever
+    /// comes first, so a stream kept open but not polled holds back the
+    /// reclamation of everything committed since.
+    ///
     /// # Examples
     ///
     /// ```
@@ -992,44 +1005,34 @@ impl Database {
         name: &Name,
         scan: impl Into<Scan>,
     ) -> Result<impl Stream<Item = Result<(Key, Value)>> + Send + '_> {
-        let opt_root = self.get_root(name);
-        let s = match opt_root {
-            Some(root) => self
-                .btree
-                .entries_at(root, scan.into(), None)
-                .err_into()
-                .boxed(),
-            None => stream::empty().boxed(),
-        };
-        Ok(s)
+        Ok(self.entries(self.pin(), name, scan.into(), None))
     }
 
-    /// Creates a forward stream of the entries of `name` after `key` and
-    /// all of its descendants, up to `end`.
+    /// Creates a stream of the entries of `name` in `pin` over `scan`; the
+    /// stream owns `pin` until it ends or is dropped. A name whose tree is
+    /// empty in `pin` yields an empty stream and releases `pin` at once,
+    /// since it has no node to keep alive.
     ///
-    /// No bound on a `Scan` can express this start when the last
-    /// subscript of `key` has no successor, so transaction reads use it to
-    /// step over a killed subtree without reading any of its entries.
-    pub(crate) async fn collect_past(
+    /// A forward scan with `past` set starts after `past` and all of its
+    /// descendants instead of at its start bound. No bound on a `Scan` can
+    /// express that start when the last subscript of `past` has no
+    /// successor, so transaction reads use it to step over a killed subtree
+    /// without reading any of its entries.
+    pub(crate) fn entries(
         &self,
+        pin: Arc<Version>,
         name: &Name,
-        key: Key,
-        end: Bound<Key>,
-    ) -> Result<impl Stream<Item = Result<(Key, Value)>> + Send + '_> {
-        let opt_root = self.get_root(name);
-        let s = match opt_root {
+        scan: Scan,
+        past: Option<Key>,
+    ) -> BoxStream<'_, Result<(Key, Value)>> {
+        match pin.root(name) {
             Some(root) => self
                 .btree
-                .entries_at(
-                    root,
-                    Scan::forward((Bound::Unbounded, end)),
-                    Some(key),
-                )
+                .entries_at(pin, root, scan, past)
                 .err_into()
                 .boxed(),
             None => stream::empty().boxed(),
-        };
-        Ok(s)
+        }
     }
 
     /// Returns diagnostic statistics for the database.
@@ -1373,6 +1376,27 @@ impl Database {
         Arc::new(ArcSwap::from_pointee(Version::new(ts, None, roots, chain)))
     }
 
+    /// Pins the current version: no node reachable from it is freed until
+    /// the returned `Arc` and every clone of it are dropped.
+    ///
+    /// One atomic load, with no lock and no work per name.
+    pub(crate) fn pin(&self) -> Arc<Version> {
+        self.current.load_full()
+    }
+
+    /// Gets the value of `name` at `key` in `pin`.
+    pub(crate) async fn get_from(
+        &self,
+        pin: &Version,
+        name: &Name,
+        key: &Key,
+    ) -> Result<Option<Value>> {
+        Ok(match pin.root(name) {
+            Some(root) => self.btree.get_at(root, key).await?,
+            None => None,
+        })
+    }
+
     /// Replaces the current version with one whose root map is the current
     /// one changed by `f`, and evaluates to the version it replaced.
     ///
@@ -1389,7 +1413,7 @@ impl Database {
     /// The root of the tree of `name` in the current version, or `None`
     /// when its tree is empty.
     fn get_root(&self, name: &Name) -> Option<NodeId> {
-        self.current.load().roots.get(name).copied()
+        self.current.load().root(name)
     }
 
     /// Gets or creates a root for a variable name.
@@ -1410,7 +1434,7 @@ impl Database {
                     roots.entry(name.clone()).or_insert(root);
                 });
 
-                match prev.roots.get(name).copied() {
+                match prev.root(name) {
                     // The other task registers its own root
                     Some(kept) => {
                         self.btree.delete_tree(root).await?;
@@ -4340,6 +4364,7 @@ mod tests {
 
     mod value_entries {
         use std::iter;
+        use std::ops::Bound;
 
         use rumps_types::{Dir, key, value};
         use serde_json::json;

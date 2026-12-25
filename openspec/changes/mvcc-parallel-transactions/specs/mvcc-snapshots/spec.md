@@ -49,9 +49,11 @@ The database SHALL expose committed state only through published versions. A ver
 
 ### Requirement: `collect` streams own their pin
 
-A stream returned by `Database::collect`, `Transaction::collect` or `Database::collect_past` SHALL read only from the version pinned when the stream was created. The stream SHALL own that pin, an `Arc<Version>` held in the stream's state, and SHALL release it when the stream ends or is dropped, whichever comes first. A `Transaction::collect` stream SHALL hold its own reference to the transaction's version, so releasing it SHALL NOT release the transaction's pin. No node reachable from the pinned version SHALL be freed while the stream holds its pin.
+A stream returned by `Database::collect`, `Transaction::collect` or `Database::entries` SHALL read only from the version pinned when the stream was created. The stream SHALL own that pin, an `Arc<Version>` held in the stream's state, and SHALL release it when the stream ends or is dropped, whichever comes first. A `Transaction::collect` stream SHALL hold its own reference to the transaction's version, so releasing it SHALL NOT release the transaction's pin. No node reachable from the pinned version SHALL be freed while the stream holds its pin.
 
-Pinning SHALL NOT change the shape of the returned stream. `Database::collect` and `Database::collect_past` SHALL return `Result<impl Stream<Item = Result<(Key, Value)>> + Send + '_>`, and `Transaction::collect` SHALL keep its signature with the same item type. The returned streams SHALL be `Unpin`, so that callers can poll them with `StreamExt::next` and compose them with stream combinators without pinning them.
+`BTree::entries_at` SHALL carry the pin in its stream's state without reading it, so the tree layer SHALL NOT depend on `Version`; `Database::entries` SHALL be the only caller that chooses what the pin is.
+
+Pinning SHALL NOT change the shape of the returned stream. `Database::collect` SHALL return `Result<impl Stream<Item = Result<(Key, Value)>> + Send + '_>`, `Database::entries` SHALL return `BoxStream<'_, Result<(Key, Value)>>`, and `Transaction::collect` SHALL keep its signature with the same item type. The returned streams SHALL be `Unpin`, so that callers can poll them with `StreamExt::next` and compose them with stream combinators without pinning them.
 
 #### Scenario: Concurrent commits do not affect an open stream
 

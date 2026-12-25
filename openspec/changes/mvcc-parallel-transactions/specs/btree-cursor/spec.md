@@ -24,10 +24,10 @@ The cursor SHALL hold `NodeId`s (not `Arc<Node>` references), loading nodes on d
 - **WHEN** `collect` is called with `Scan { dir: Dir::Reverse, .. }`
 - **THEN** entries are yielded from largest to smallest key
 
-#### Scenario: collect_past starts after a subtree
-- **WHEN** `Database::collect_past` is called with key `k` and end bound `end`
+#### Scenario: A scan past a subtree starts after it
+- **WHEN** `Database::entries` is called with a forward `Scan` ending at `end` and `past` set to key `k`
 - **THEN** the cursor is positioned with `Seek::Past(k)`, the stream yields no key that is `<= k` or starts with `k`, and it stops at `end`
 
-#### Scenario: collect_past reads none of the skipped subtree
-- **WHEN** `Database::collect_past` is called with a key `k` that has `10^5` descendants
+#### Scenario: A scan past a subtree reads none of it
+- **WHEN** `Database::entries` is called with `past` set to a key `k` that has `10^5` descendants
 - **THEN** the cursor yields none of the descendants of `k`; it reaches the first key after them in one descent
