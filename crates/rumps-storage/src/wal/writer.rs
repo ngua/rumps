@@ -37,6 +37,7 @@
 //! [`sync`]: WalWriter::sync
 //! [`append_batch`]: WalWriter::append_batch
 
+use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -213,26 +214,42 @@ impl WalTask {
 
     /// Handle an append of the group `recs`, batching any pending appends via
     /// `try_recv`.
+    ///
+    /// The other commands gathered meanwhile run only after the batch is
+    /// written, in the order they arrived, so none of them overtakes an
+    /// append that arrived before it. An `fsync` run first would let a
+    /// commit whose records are still in the batch be reported durable.
+    /// Deferring never runs a command too early: a `Sync` covers more bytes
+    /// than it was asked to; a `Rotate` leaves the appends that arrived
+    /// before it in the older file, and the ones gathered after it as
+    /// well, which costs nothing, since `write_batch` holds the file
+    /// within `max_file_size` on its own and recovery reads the files in
+    /// sequence order; a `Checkpoint` archives the batch above
+    /// `flushed_seq`, so `cleanup_archived_files` keeps it; and a
+    /// `Shutdown` syncs the batch too.
     async fn handle_append_batched(
         &mut self,
         recs: Vec<WalRecord>,
         reply: oneshot::Sender<Result<WalSequence>>,
     ) -> TaskSignal {
         let mut batch = vec![(recs, reply)];
-        let mut signal = TaskSignal::Continue;
+        let mut deferred = VecDeque::new();
 
         while let Ok(cmd) = self.rx.try_recv() {
             match cmd {
                 WalCommand::AppendBatch { recs, reply } => {
                     batch.push((recs, reply))
                 }
-                other => {
-                    signal = signal.or(self.handle_interleaved(other).await)
-                }
+                other => deferred.push_back(other),
             }
         }
 
         self.handle_append_batch(batch).await;
+
+        let mut signal = TaskSignal::Continue;
+        while let Some(cmd) = deferred.pop_front() {
+            signal = signal.or(self.handle_interleaved(cmd).await);
+        }
         signal
     }
 
@@ -524,6 +541,19 @@ impl WalTask {
     }
 }
 
+/// A batch handed to the WAL task by [`WalWriter::send_batch`], whose
+/// position in the log is already fixed but which may not be written yet.
+#[derive(Debug)]
+pub(crate) struct PendingAppend(oneshot::Receiver<Result<WalSequence>>);
+
+impl PendingAppend {
+    /// Waits for the batch to be written, and returns the sequence of its
+    /// last record.
+    pub(crate) async fn wait(self) -> Result<WalSequence> {
+        self.0.await.map_err(|_| StorageError::WalShutdown)?
+    }
+}
+
 /// WAL writer that appends records and manages file rotation.
 ///
 /// # Construction
@@ -640,8 +670,8 @@ impl WalWriter {
 
     /// Append a WAL record and return its sequence number.
     ///
-    /// Only for tests; a commit appends all of its records with one
-    /// [`append_batch`](Self::append_batch).
+    /// Only for tests; a commit sends all of its records with one
+    /// [`send_batch`](Self::send_batch).
     ///
     /// The record is serialized and written to the current WAL file.
     /// If `SyncMode::Immediate`, the write is synced before returning.
@@ -673,6 +703,24 @@ impl WalWriter {
         &self,
         recs: Vec<WalRecord>,
     ) -> Result<WalSequence> {
+        self.send_batch(recs).await?.wait().await
+    }
+
+    /// Hands `recs` to the background task as one batch, without waiting
+    /// for it to be written, and returns the handle that waits for it.
+    ///
+    /// The task writes batches in the order their sends complete, so
+    /// callers that send one at a time, under a lock, fix the order of
+    /// their batches in the log before any of them is written. The batch is
+    /// written as [`append_batch`](Self::append_batch) describes, whether
+    /// or not the handle is awaited.
+    ///
+    /// Fails with `InvalidOperation` when `recs` is empty, since there is
+    /// then no last record.
+    pub(crate) async fn send_batch(
+        &self,
+        recs: Vec<WalRecord>,
+    ) -> Result<PendingAppend> {
         if recs.is_empty() {
             Err(StorageError::InvalidOperation("empty WAL batch".into()))
         } else {
@@ -684,7 +732,7 @@ impl WalWriter {
             .send(WalCommand::AppendBatch { recs, reply: tx })
             .await
             .map_err(|_| StorageError::WalShutdown)?;
-        rx.await.map_err(|_| StorageError::WalShutdown)?
+        Ok(PendingAppend(rx))
     }
 
     /// Explicitly flush and sync the WAL to disk.

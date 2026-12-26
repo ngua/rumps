@@ -42,7 +42,7 @@
 //! ```
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::ops::{Bound, Deref};
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicU64};
@@ -50,6 +50,7 @@ use std::time::{Duration, Instant};
 use std::{fmt, future, mem};
 
 use futures::Stream;
+use futures::future::OptionFuture;
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use rumps_types::{
     Bounds, DataStatus, Dir, Error, Increment, Key, Name, Result, Scan,
@@ -63,7 +64,7 @@ use crate::database::Database;
 use crate::error::StorageError;
 use crate::sequencer::Marks;
 use crate::version::Version;
-use crate::wal::WalRecord;
+use crate::wal::{PendingAppend, WalRecord};
 
 /// One stream of snapshot entries, with the next entry peeked.
 struct SnapshotState<'a> {
@@ -596,28 +597,18 @@ impl fmt::Display for TransactionMetadata {
 /// Default maximum concurrent transactions.
 const DEFAULT_MAX_CONCURRENT_TRANSACTIONS: usize = 1024;
 
-/// A committed transaction's write set, used for conflict detection.
-#[derive(Debug, Clone)]
-struct CommittedWriteSet {
-    /// Timestamp when this transaction committed.
-    commit_ts: TransactionTimestamp,
-    /// Keys that were written by this transaction.
-    keys: HashSet<(Name, Key)>,
-}
-
 /// Manages concurrent transactions and their lifecycles.
 ///
 /// The `TransactionManager` is responsible for:
 /// - Allocating unique transaction IDs
 /// - Tracking active transactions
-/// - Validating transactions for conflicts at commit time
 ///
 /// Commit timestamps come from the `Sequencer`.
 ///
 /// # Thread Safety
 ///
-/// Uses an atomic for the `next_txn_id` counter and `RwLock` for
-/// collections requiring consistent reads/writes.
+/// Uses an atomic for the `next_txn_id` counter and an `RwLock` for the
+/// active set.
 #[derive(Debug)]
 pub(crate) struct TransactionManager {
     /// Monotonically increasing transaction ID counter.
@@ -629,13 +620,6 @@ pub(crate) struct TransactionManager {
     /// Currently active transactions (`txn_id` → metadata).
     active: RwLock<HashMap<TransactionId, TransactionMetadata>>,
 
-    /// Write sets of recently committed transactions.
-    ///
-    /// Used for conflict detection: a transaction conflicts if it tries
-    /// to write a key that was written by a transaction that committed
-    /// after this transaction's start timestamp.
-    committed_writes: RwLock<Vec<CommittedWriteSet>>,
-
     /// Maximum allowed concurrent transactions.
     max_concurrent: usize,
 }
@@ -646,7 +630,6 @@ impl TransactionManager {
         Self {
             next_txn_id: AtomicU64::new(1), // Transaction IDs start at 1
             active: RwLock::new(HashMap::new()),
-            committed_writes: RwLock::new(Vec::new()),
             max_concurrent,
         }
     }
@@ -662,12 +645,6 @@ impl TransactionManager {
     /// of the version `pin` takes, and returns that version. Returns
     /// `TooManyConcurrentTransactions`, without pinning, if the limit is
     /// reached.
-    ///
-    /// `pin` runs under the lock of the active set. `cleanup_old_commits`
-    /// runs under the publication mutex, so it either sees the transaction,
-    /// or read the active set before the transaction pinned, while no
-    /// commit could publish; every write set it removes was then published
-    /// at or below the transaction's start timestamp, or never published.
     pub(crate) async fn register(
         &self,
         id: TransactionId,
@@ -710,149 +687,6 @@ impl TransactionManager {
     pub(crate) async fn is_active(&self, txn_id: TransactionId) -> bool {
         let active = self.active.read().await;
         active.contains_key(&txn_id)
-    }
-
-    /// Validates that there are no write-write conflicts with other transactions.
-    ///
-    /// For snapshot isolation, a conflict occurs when this transaction tries
-    /// to write a key that was written by another transaction that committed
-    /// AFTER this transaction started.
-    ///
-    /// # First-Committer-Wins Rule
-    ///
-    /// If transaction A starts, then transaction B starts, both write to key X,
-    /// and B commits first, then A will fail validation because B committed
-    /// after A's start timestamp.
-    pub(crate) async fn validate_no_conflicts(
-        &self,
-        txn_id: TransactionId,
-        start_ts: TransactionTimestamp,
-        write_set: &HashSet<(Name, Key)>,
-    ) -> crate::error::Result<()> {
-        let committed = self.committed_writes.read().await;
-
-        // Check if any transaction that committed after our start timestamp
-        // wrote to keys that we're trying to write (write-write conflict)
-        committed
-            .iter()
-            .filter(|cws| cws.commit_ts > start_ts)
-            .try_for_each(|cws| {
-                let conflict =
-                    write_set.iter().find(|key| cws.keys.contains(key));
-                match conflict {
-                    Some((name, key)) => Err(StorageError::WriteConflict {
-                        txn_id: *txn_id,
-                        name: name.clone(),
-                        key: key.clone(),
-                    }),
-                    None => Ok(()),
-                }
-            })
-    }
-
-    /// Records a transaction's write set upon successful commit at
-    /// `commit_ts`.
-    ///
-    /// This is called after validation passes but before the transaction
-    /// is removed from the active set. Other transactions that started
-    /// before this commit will check against this write set.
-    pub(crate) async fn record_commit(
-        &self,
-        commit_ts: TransactionTimestamp,
-        write_set: HashSet<(Name, Key)>,
-    ) -> crate::error::Result<()> {
-        // Only record if there were actual writes
-        if !write_set.is_empty() {
-            let mut committed = self.committed_writes.write().await;
-            committed.push(CommittedWriteSet {
-                commit_ts,
-                keys: write_set,
-            });
-        }
-
-        Ok(())
-    }
-
-    /// Atomically validates a transaction's write set and records it at
-    /// `commit_ts`, the timestamp the transaction took from the
-    /// `Sequencer`.
-    ///
-    /// This combines validation and recording under a single write lock to
-    /// prevent race conditions where two transactions both pass validation
-    /// before either records their commit.
-    ///
-    /// # First-Committer-Wins Rule
-    ///
-    /// If transaction A starts, then transaction B starts, both write to key X,
-    /// and B commits first, then A will fail validation because B's commit
-    /// will be recorded before A can validate.
-    pub(crate) async fn validate_and_record(
-        &self,
-        txn_id: TransactionId,
-        start_ts: TransactionTimestamp,
-        commit_ts: TransactionTimestamp,
-        write_set: HashSet<(Name, Key)>,
-        conflict_strategy: ConflictStrategy,
-    ) -> crate::error::Result<()> {
-        // Early exit if nothing to validate/record
-        if write_set.is_empty() {
-            Ok(())
-        } else {
-            // Take exclusive lock for atomic validation + recording
-            let mut committed = self.committed_writes.write().await;
-
-            // Validate: check for write-write conflicts with transactions
-            // that committed after our start timestamp.
-            // Skip validation for Overwrite strategy (last-write-wins).
-            if conflict_strategy != ConflictStrategy::Overwrite {
-                committed
-                    .iter()
-                    .filter(|cws| cws.commit_ts > start_ts)
-                    .try_for_each(|cws| {
-                        write_set
-                            .iter()
-                            .find(|key| cws.keys.contains(key))
-                            .map_or(Ok(()), |(name, key)| {
-                                Err(StorageError::WriteConflict {
-                                    txn_id: *txn_id,
-                                    name: name.clone(),
-                                    key: key.clone(),
-                                })
-                            })
-                    })?;
-            }
-
-            // Record immediately (still holding lock)
-            committed.push(CommittedWriteSet {
-                commit_ts,
-                keys: write_set,
-            });
-
-            Ok(())
-        }
-    }
-
-    /// Cleans up old committed write sets that are no longer needed.
-    ///
-    /// A committed write set can be removed once all transactions that
-    /// started before the commit have finished.
-    pub(crate) async fn cleanup_old_commits(&self) {
-        let active = self.active.read().await;
-
-        // Find the oldest active transaction's start timestamp
-        let oldest_start = active.values().map(|m| m.start_timestamp).min();
-
-        drop(active);
-
-        // Remove committed write sets older than the oldest active transaction
-        if let Some(oldest) = oldest_start {
-            let mut committed = self.committed_writes.write().await;
-            committed.retain(|cws| cws.commit_ts >= oldest);
-        } else {
-            // No active transactions, clear all committed write sets
-            let mut committed = self.committed_writes.write().await;
-            committed.clear();
-        }
     }
 
     /// Returns the number of currently active transactions.
@@ -1520,13 +1354,14 @@ impl Transaction {
     ///
     /// # Commit Protocol
     ///
-    /// 1. Compute the conflict marks of the buffered writes, deduplicated
+    /// 1. Compute the conflict marks of the buffered writes, deduplicated,
+    ///    and build the WAL records of every write to a global, followed by
+    ///    `TxnCommit`
     /// 2. Take the publication mutex, which steps 3 to 6 hold
     /// 3. In the sequencer, check the marks, take the commit timestamp,
-    ///    prune the records no open transaction can conflict with, and
-    ///    record the marks
-    /// 4. Append the WAL records of every write to a global, followed by
-    ///    `TxnCommit`, with one `append_batch`
+    ///    prune the records no open transaction can conflict with, record
+    ///    the marks, and send the WAL records to the WAL task as one batch
+    /// 4. Wait for the batch to be written
     /// 5. Apply writes in parallel (grouped by Name), each from the current
     ///    version
     /// 6. Publish every Name's new root in one version at the commit
@@ -1535,12 +1370,13 @@ impl Transaction {
     /// 7. Flush (group commit batches concurrent flushes)
     ///
     /// Step 3 is one section of the sequencer, so two transactions cannot
-    /// both pass validation before either records its marks, and a commit
-    /// that fails validation takes no timestamp and records nothing.
-    /// Holding the publication mutex from step 3 to step 6 makes the
-    /// timestamps of the published versions increase along the chain, puts
-    /// commits in the log in timestamp order, and lets no reader see part of
-    /// a commit. A transaction that wrote nothing skips steps 2 to 6.
+    /// both pass validation before either records its marks, a commit that
+    /// fails validation takes no timestamp, records nothing and logs
+    /// nothing, and commits reach the log in timestamp order. Holding the
+    /// publication mutex from step 3 to step 6 makes the timestamps of the
+    /// published versions increase along the chain and lets no reader see
+    /// part of a commit. A transaction that wrote nothing skips steps 2
+    /// to 6.
     ///
     /// Fails if the transaction has already been committed/aborted, or if
     /// conflict detection rejects it.
@@ -1576,45 +1412,18 @@ impl Transaction {
         // A transaction that wrote nothing has nothing to validate, apply or
         // publish
         if let Some(marks) = marks {
-            // Held across validation, the WAL append, the applies and
-            // publication, so that the version this commit publishes follows
-            // the one its applies started from, and its timestamp is above
-            // that of every version published before it
-            let mut publ = self.db.publication.lock().await;
-
-            // Under the publication, so that commit timestamps increase in
-            // the order in which commits publish. Validation, the commit
-            // timestamp and the recording of the marks happen in one
-            // section, so two commits cannot both pass validation before
-            // either records, and a commit that fails takes no timestamp
-            let ts = self.db.sequencer.lock().await.sequence(
-                marks,
-                self.id,
-                &self.pin,
-                self.conflict_strategy,
-            )?;
-
-            // Group the writes by Name, one `Database::apply` each, and
-            // drain the buffer to take ownership of its keys and values
-            // without cloning: commit is terminal, so nothing reads the
-            // buffer after it
-            let by_name: BTreeMap<Name, BTreeMap<Key, WriteOp>> =
-                mem::take(&mut *writes)
-                    .into_iter()
-                    .map(|(n, w)| (n, w.ops))
-                    .collect();
-            drop(writes);
-
             // Log every write to a global, then `TxnCommit`, as one batch
             // before applying any of them. A `KillSet` is a `Kill` followed
-            // by a `Set` of its key, the order in which it is applied.
+            // by a `Set` of its key, the order in which it is applied. The
+            // records are built before the publication is taken, so that
+            // the sequencer only sends them
             let txn_id = self.id;
             let global_ops = || {
-                by_name
+                writes
                     .iter()
                     .filter(|(n, _)| matches!(n, Name::Global(_)))
-                    .flat_map(|(n, ops)| {
-                        ops.iter().map(move |(k, op)| (n, k, op))
+                    .flat_map(|(n, w)| {
+                        w.ops.iter().map(move |(k, op)| (n, k, op))
                     })
             };
             // One record per write, two for a `KillSet`, plus the `TxnCommit`
@@ -1650,9 +1459,43 @@ impl Transaction {
             recs.extend(
                 wrote_global.then_some(WalRecord::TxnCommit { txn_id }),
             );
-            // Under the publication, so the log holds commits in timestamp
-            // order
-            let seq = self.db.wal_append_batch(recs).await?;
+
+            // Held across validation, the WAL append, the applies and
+            // publication, so that the version this commit publishes follows
+            // the one its applies started from, and its timestamp is above
+            // that of every version published before it
+            let mut publ = self.db.publication.lock().await;
+
+            // Validation, the commit timestamp and the recording of the
+            // marks happen in one section, so two commits cannot both pass
+            // validation before either records, and a commit that fails
+            // takes no timestamp and sends nothing to the WAL. The batch is
+            // sent in the same section, so the log holds commits in
+            // timestamp order
+            let mut sequencer = self.db.sequencer.lock().await;
+            let ts = sequencer.sequence(
+                marks,
+                self.id,
+                &self.pin,
+                self.conflict_strategy,
+            )?;
+            let pending = self.db.wal_send_batch(recs).await?;
+            drop(sequencer);
+
+            let seq = OptionFuture::from(pending.map(PendingAppend::wait))
+                .await
+                .transpose()?;
+
+            // Group the writes by Name, one `Database::apply` each, and
+            // drain the buffer to take ownership of its keys and values
+            // without cloning: commit is terminal, so nothing reads the
+            // buffer after it
+            let by_name: BTreeMap<Name, BTreeMap<Key, WriteOp>> =
+                mem::take(&mut *writes)
+                    .into_iter()
+                    .map(|(n, w)| (n, w.ops))
+                    .collect();
+            drop(writes);
 
             let publ = &mut *publ;
 

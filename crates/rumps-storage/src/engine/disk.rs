@@ -20,7 +20,7 @@ use crate::error::{Result, StorageError};
 use crate::node::{Node, NodeId};
 use crate::page::{self, DirtyPages, PageAllocator, PageId};
 use crate::wal::{
-    CommittedOp, SyncMode, WalReader, WalRecord, WalSequence, WalWriter,
+    CommittedOp, PendingAppend, SyncMode, WalReader, WalRecord, WalWriter,
 };
 
 /// Indirect page data loaded from disk during superblock loading.
@@ -1637,19 +1637,21 @@ impl Disk {
             .collect()
     }
 
-    /// Append `recs` to the Write-Ahead Log as one contiguous batch.
+    /// Hand `recs` to the Write-Ahead Log as one contiguous batch, without
+    /// waiting for it to be written.
     ///
     /// This is called by the Database layer to log a transaction's logical
     /// operations (`Set`, `Kill`) and its commit before they are applied to
     /// the in-memory B-tree. The WAL ensures crash recovery and durability.
     ///
-    /// Returns the WAL sequence number of the last record. Fails when `recs`
-    /// is empty, since there is then no last record.
-    pub(crate) async fn wal_append_batch(
+    /// Returns the handle that waits for the batch and yields the WAL
+    /// sequence number of its last record. Fails when `recs` is empty, since
+    /// there is then no last record.
+    pub(crate) async fn wal_send_batch(
         &self,
         recs: Vec<WalRecord>,
-    ) -> Result<WalSequence> {
-        self.wal.append_batch(recs).await
+    ) -> Result<PendingAppend> {
+        self.wal.send_batch(recs).await
     }
 
     /// Flush and sync the Write-Ahead Log to disk, whatever the `SyncMode`.

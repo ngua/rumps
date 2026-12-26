@@ -38,7 +38,7 @@ pub(crate) use reader::WalReader;
 pub(crate) use recovery::{CommittedOp, WalOp, recover_from_dir};
 use rumps_types::{Key, Name, Value};
 use serde::{Deserialize, Serialize};
-pub(crate) use writer::WalWriter;
+pub(crate) use writer::{PendingAppend, WalWriter};
 pub use writer::{SyncMode, WalWriterConfig};
 
 use crate::transaction::TransactionId;

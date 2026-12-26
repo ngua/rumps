@@ -139,7 +139,9 @@ use crate::transaction::{
 use crate::version::{
     Backlog, Chain, Publication, Reclaimer, Version, VersionStats,
 };
-use crate::wal::{CommittedOp, SyncMode, WalOp, WalRecord, WalSequence};
+use crate::wal::{
+    CommittedOp, PendingAppend, SyncMode, WalOp, WalRecord, WalSequence,
+};
 
 /// Database providing namespace management over a B-tree.
 ///
@@ -1297,18 +1299,23 @@ impl Database {
         })
     }
 
-    /// Appends `recs` to the WAL as one contiguous batch, and returns the
-    /// sequence of its last record.
+    /// Hands `recs` to the WAL as one contiguous batch, without waiting for
+    /// it to be written, and returns the handle that waits for it and yields
+    /// the sequence of its last record.
+    ///
+    /// Batches are written in the order their sends complete, so a commit
+    /// calls this under the sequencer, which then fixes log order to
+    /// timestamp order.
     ///
     /// Does nothing and returns `None` when `recs` is empty or the database
     /// is in memory.
-    pub(crate) async fn wal_append_batch(
+    pub(crate) async fn wal_send_batch(
         &self,
         recs: Vec<WalRecord>,
-    ) -> crate::error::Result<Option<WalSequence>> {
+    ) -> crate::error::Result<Option<PendingAppend>> {
         match self.storage.as_ref() {
             Some(storage) if !recs.is_empty() => {
-                storage.wal_append_batch(recs).await.map(Some)
+                storage.wal_send_batch(recs).await.map(Some)
             }
             _ => Ok(None),
         }
