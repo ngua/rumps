@@ -250,6 +250,12 @@ impl Version {
         self.roots.get(name).copied()
     }
 
+    /// The timestamp of the oldest version alive on this version's chain;
+    /// see `Chain::oldest`.
+    pub(crate) fn oldest(&self) -> TransactionTimestamp {
+        self.chain.oldest()
+    }
+
     /// The diagnostics of this version's chain, with the lag measured from
     /// this version; `Database::debug` takes the current one.
     pub(crate) fn stats(&self) -> VersionStats {

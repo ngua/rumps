@@ -61,6 +61,7 @@ use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 use crate::btree::Op;
 use crate::database::Database;
 use crate::error::StorageError;
+use crate::sequencer::Marks;
 use crate::version::Version;
 use crate::wal::WalRecord;
 
@@ -1519,10 +1520,11 @@ impl Transaction {
     ///
     /// # Commit Protocol
     ///
-    /// 1. Build write set from buffered writes
+    /// 1. Compute the conflict marks of the buffered writes, deduplicated
     /// 2. Take the publication mutex, which steps 3 to 6 hold
-    /// 3. Take the commit timestamp from the sequencer, then atomically
-    ///    validate + record
+    /// 3. In the sequencer, check the marks, take the commit timestamp,
+    ///    prune the records no open transaction can conflict with, and
+    ///    record the marks
     /// 4. Append the WAL records of every write to a global, followed by
     ///    `TxnCommit`, with one `append_batch`
     /// 5. Apply writes in parallel (grouped by Name), each from the current
@@ -1532,8 +1534,9 @@ impl Transaction {
     ///    garbage the applies retired
     /// 7. Flush (group commit batches concurrent flushes)
     ///
-    /// The atomic validate+record step prevents race conditions where two
-    /// transactions both pass validation before either records their commit.
+    /// Step 3 is one section of the sequencer, so two transactions cannot
+    /// both pass validation before either records its marks, and a commit
+    /// that fails validation takes no timestamp and records nothing.
     /// Holding the publication mutex from step 3 to step 6 makes the
     /// timestamps of the published versions increase along the chain, puts
     /// commits in the log in timestamp order, and lets no reader see part of
@@ -1564,17 +1567,15 @@ impl Transaction {
         // retry
         let mut writes = self.writes.write().await;
 
-        // Build write set for conflict detection
-        let write_set: HashSet<(Name, Key)> = writes
-            .iter()
-            .flat_map(|(n, w)| w.ops.keys().map(|k| (n.clone(), k.clone())))
-            .collect();
+        // The conflict marks, hashed before taking any lock
+        let marks =
+            Marks::new(writes.iter().flat_map(|(n, w)| {
+                w.ops.iter().map(move |(k, op)| (n, k, op))
+            }));
 
         // A transaction that wrote nothing has nothing to validate, apply or
         // publish
-        if write_set.is_empty() {
-            drop(writes);
-        } else {
+        if let Some(marks) = marks {
             // Held across validation, the WAL append, the applies and
             // publication, so that the version this commit publishes follows
             // the one its applies started from, and its timestamp is above
@@ -1582,22 +1583,16 @@ impl Transaction {
             let mut publ = self.db.publication.lock().await;
 
             // Under the publication, so that commit timestamps increase in
-            // the order in which commits publish
-            let ts = self.db.sequencer.lock().await.next_ts();
-
-            // Atomically validate and record. This prevents race conditions
-            // where two transactions both pass validation before either
-            // records their commit.
-            self.db
-                .txn_manager
-                .validate_and_record(
-                    self.id,
-                    self.pin.ts,
-                    ts,
-                    write_set,
-                    self.conflict_strategy,
-                )
-                .await?;
+            // the order in which commits publish. Validation, the commit
+            // timestamp and the recording of the marks happen in one
+            // section, so two commits cannot both pass validation before
+            // either records, and a commit that fails takes no timestamp
+            let ts = self.db.sequencer.lock().await.sequence(
+                marks,
+                self.id,
+                &self.pin,
+                self.conflict_strategy,
+            )?;
 
             // Group the writes by Name, one `Database::apply` each, and
             // drain the buffer to take ownership of its keys and values
@@ -1691,10 +1686,8 @@ impl Transaction {
 
             // Every Name at once, in one version at the commit timestamp
             self.db.publish(publ, ts, seq, applied).await?;
-
-            // Under the publication, so that no commit records a write set
-            // while old ones are pruned
-            self.db.txn_manager.cleanup_old_commits().await;
+        } else {
+            drop(writes);
         }
 
         // Sync the WAL as the sync mode requires and flush (group commit
