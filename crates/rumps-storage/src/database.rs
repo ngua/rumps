@@ -2661,6 +2661,647 @@ mod tests {
         }
     }
 
+    /// Reads through pinned versions: what transactions and streams see
+    /// while later commits are published, and how long the nodes they can
+    /// reach stay allocated.
+    mod versions {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::time::Duration;
+
+        use futures::future;
+        use rumps_types::{key, value};
+        use tokio::sync::Barrier;
+        use tokio::{task, time};
+
+        use super::*;
+        use crate::btree::tests::tests::reachable;
+
+        /// Commits `ops` on `name` in one transaction.
+        async fn commit(
+            db: &Database,
+            name: &Name,
+            ops: impl IntoIterator<Item = (Key, Op)>,
+        ) {
+            let txn = db.txn().await.unwrap();
+            stream::iter(ops)
+                .for_each(|(k, op)| {
+                    let txn = &txn;
+                    async move {
+                        match op {
+                            Op::Set(v) => txn.set(name, &k, v).await,
+                            Op::Kill => txn.kill(name, &k).await,
+                        }
+                        .unwrap()
+                    }
+                })
+                .await;
+            txn.commit().await.unwrap();
+        }
+
+        /// The sets of `key![i] = value!(i)` for each `i` of `is`.
+        fn sets(
+            is: impl IntoIterator<Item = i64>,
+        ) -> impl Iterator<Item = (Key, Op)> {
+            is.into_iter().map(|i| (key![i], Op::Set(value!(i))))
+        }
+
+        /// The entries of `name` in the current version over `scan`.
+        async fn entries(
+            db: &Database,
+            name: &Name,
+            scan: Scan,
+        ) -> Vec<(Key, Value)> {
+            db.collect(name, scan)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap()
+        }
+
+        /// The nodes of the tree of `name` in the current version, walked
+        /// under a pin, so that a commit cannot free one mid walk.
+        async fn nodes(db: &Database, name: &Name) -> HashSet<NodeId> {
+            let pin = db.pin();
+            let root = pin.root(name).unwrap();
+            reachable(&db.btree, root).await
+        }
+
+        /// Gives the reclaimer the chance to free what it was sent.
+        async fn idle() {
+            stream::iter(0..10).for_each(|_| task::yield_now()).await
+        }
+
+        /// Yields until `f` holds, failing after `5` seconds with `what`,
+        /// which names the condition that never came true.
+        async fn until<F: Future<Output = bool>>(
+            what: &str,
+            f: impl FnMut() -> F,
+        ) {
+            time::timeout(
+                Duration::from_secs(5),
+                stream::repeat_with(f)
+                    .then(|f| f)
+                    .take_while(|done| future::ready(!done))
+                    .for_each(|_| task::yield_now()),
+            )
+            .await
+            .expect(what)
+        }
+
+        /// A transaction reads the version it pinned at start, however
+        /// many times it reads and whatever commits are published in
+        /// between, across names; its own writes still show over that
+        /// version, and one started afterwards sees the commits.
+        #[tokio::test]
+        async fn later_commits_are_invisible_and_reads_repeat() {
+            let db = Database::in_memory().await.unwrap();
+            let a = global!("A");
+            let b = global!("B");
+            commit(&db, &a, sets(0..10)).await;
+            let old = entries(&db, &a, Scan::forward(..)).await;
+
+            let t = db.txn().await.unwrap();
+            assert_eq!(t.get(&a, &key![1]).await.unwrap(), Some(value!(1)));
+
+            commit(
+                &db,
+                &a,
+                [
+                    (key![1], Op::Set(value!("new"))),
+                    (key![2], Op::Kill),
+                    (key![20], Op::Set(value!(20))),
+                ],
+            )
+            .await;
+            commit(&db, &b, sets([1])).await;
+            assert_eq!(
+                db.get(&a, &key![1]).await.unwrap(),
+                Some(value!("new"))
+            );
+
+            let reads = |t: &Transaction| {
+                let t = t.clone();
+                let (a, b) = (a.clone(), b.clone());
+                async move {
+                    assert_eq!(
+                        t.get(&a, &key![1]).await.unwrap(),
+                        Some(value!(1))
+                    );
+                    assert_eq!(
+                        t.get(&a, &key![2]).await.unwrap(),
+                        Some(value!(2))
+                    );
+                    assert_eq!(t.get(&b, &key![1]).await.unwrap(), None);
+                    assert_eq!(
+                        t.data(&a, &key![20]).await.unwrap(),
+                        DataStatus::NoData
+                    );
+                    assert_eq!(
+                        t.query(&a, Some(&key![9])).await.unwrap(),
+                        None
+                    );
+                    assert_eq!(
+                        t.order(&a, &key![], Some(&Subscript::from(9)))
+                            .await
+                            .unwrap(),
+                        None
+                    );
+                    t.collect(&a, Scan::forward(..))
+                        .await
+                        .unwrap()
+                        .try_collect::<Vec<_>>()
+                        .await
+                        .unwrap()
+                }
+            };
+            assert_eq!(reads(&t).await, old);
+            assert_eq!(reads(&t).await, old);
+
+            t.set(&a, &key![3], value!("mine")).await.unwrap();
+            assert_eq!(
+                t.get(&a, &key![3]).await.unwrap(),
+                Some(value!("mine"))
+            );
+            let mine: Vec<(Key, Value)> = old
+                .iter()
+                .cloned()
+                .map(|(k, v)| {
+                    if k == key![3] {
+                        (k, value!("mine"))
+                    } else {
+                        (k, v)
+                    }
+                })
+                .collect();
+            assert_eq!(reads(&t).await, mine);
+            t.rollback().await.unwrap();
+
+            let t = db.txn().await.unwrap();
+            assert_eq!(t.get(&a, &key![1]).await.unwrap(), Some(value!("new")));
+            assert_eq!(t.get(&a, &key![2]).await.unwrap(), None);
+            assert_eq!(t.get(&b, &key![1]).await.unwrap(), Some(value!(1)));
+            t.rollback().await.unwrap();
+        }
+
+        /// Readers running alongside a stream of commits never see part of
+        /// one: a transaction sees all of a commit's writes across names or
+        /// none, and so does a single `collect` or `data` outside one.
+        ///
+        /// Each commit sets `^A{1}`, `^A{2}` and `^B{1}` to its own number,
+        /// and either sets both `^C{1}` and `^C{1,"x"}` or kills `^C{1}`.
+        /// `seen` counts only the passes that read a committed value, so
+        /// the checks cannot all hold over an empty database.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_reader_never_sees_part_of_a_commit() {
+            const N: i64 = 500;
+            const READERS: usize = 3;
+            let db = Database::in_memory().await.unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let start = Arc::new(Barrier::new(READERS + 1));
+            let seen = Arc::new(AtomicU64::new(0));
+
+            let readers: Vec<_> = (0..READERS)
+                .map(|_| {
+                    let db = db.clone();
+                    let done = Arc::clone(&done);
+                    let start = Arc::clone(&start);
+                    let seen = Arc::clone(&seen);
+                    tokio::spawn(async move {
+                        start.wait().await;
+                        stream::repeat(())
+                            .take_while(|_| {
+                                future::ready(!done.load(Ordering::Acquire))
+                            })
+                            .for_each(|_| async {
+                                let (a, b) = (global!("A"), global!("B"));
+                                let t = db.txn().await.unwrap();
+                                let a1 = t.get(&a, &key![1]).await.unwrap();
+                                let a2 = t.get(&a, &key![2]).await.unwrap();
+                                let b1 = t.get(&b, &key![1]).await.unwrap();
+                                assert!(
+                                    a1 == a2 && a2 == b1,
+                                    "{a1:?} {a2:?} {b1:?}"
+                                );
+                                t.rollback().await.unwrap();
+
+                                let vs: Vec<Value> =
+                                    entries(&db, &a, Scan::forward(..))
+                                        .await
+                                        .into_iter()
+                                        .map(|(_, v)| v)
+                                        .collect();
+                                assert!(
+                                    vs.iter().all(|v| Some(v) == vs.first()),
+                                    "{vs:?}"
+                                );
+
+                                let c = db
+                                    .data(&global!("C"), &key![1])
+                                    .await
+                                    .unwrap();
+                                assert!(
+                                    matches!(
+                                        c,
+                                        DataStatus::NoData | DataStatus::Both
+                                    ),
+                                    "{c:?}"
+                                );
+                                seen.fetch_add(
+                                    u64::from(a1.is_some()),
+                                    Ordering::Relaxed,
+                                );
+                            })
+                            .await
+                    })
+                })
+                .collect();
+
+            start.wait().await;
+            stream::iter(1..=N)
+                .for_each(|i| {
+                    let db = &db;
+                    async move {
+                        let txn = db.txn().await.unwrap();
+                        let (a, b, c) =
+                            (global!("A"), global!("B"), global!("C"));
+                        txn.set(&a, &key![1], value!(i)).await.unwrap();
+                        txn.set(&a, &key![2], value!(i)).await.unwrap();
+                        txn.set(&b, &key![1], value!(i)).await.unwrap();
+                        if i % 2 == 1 {
+                            txn.set(&c, &key![1], value!(i)).await.unwrap();
+                            txn.set(&c, &key![1, "x"], value!(i))
+                                .await
+                                .unwrap();
+                        } else {
+                            txn.kill(&c, &key![1]).await.unwrap();
+                        }
+                        txn.commit().await.unwrap();
+                    }
+                })
+                .await;
+            done.store(true, Ordering::Release);
+
+            stream::iter(readers)
+                .for_each(|r| async move { r.await.unwrap() })
+                .await;
+            assert_ne!(
+                seen.load(Ordering::Relaxed),
+                0,
+                "no pass read a committed value"
+            );
+        }
+
+        /// A `collect` stream that has yielded half of its entries yields
+        /// exactly the rest of its pinned version, in either direction,
+        /// while commits rewrite every node ahead of it, split them with
+        /// inserts and merge them with kills, and none of the nodes the
+        /// commits retire is freed while it is open.
+        #[tokio::test]
+        async fn an_open_stream_yields_exactly_its_pinned_version() {
+            const N: i64 = 400;
+            let half = usize::try_from(N / 2).unwrap();
+
+            stream::iter([Scan::forward(..), Scan::reverse(..)])
+                .for_each(|scan| async move {
+                    let db = Database::builder()
+                        .min_degree(2)
+                        .in_memory()
+                        .await
+                        .unwrap();
+                    let a = global!("A");
+                    commit(&db, &a, sets(0..N)).await;
+                    let want = entries(&db, &a, scan.clone()).await;
+                    let old = nodes(&db, &a).await;
+
+                    let mut s = db.collect(&a, scan).await.unwrap();
+                    let mut got: Vec<(Key, Value)> =
+                        s.by_ref().take(half).try_collect().await.unwrap();
+
+                    // Every value replaced, so every leaf is copied
+                    commit(
+                        &db,
+                        &a,
+                        (0..N).map(|i| (key![i], Op::Set(value!(-i)))),
+                    )
+                    .await;
+                    // An insert after every key, in many commits, splits
+                    stream::iter(0..N / 20)
+                        .for_each(|c| {
+                            let (db, a) = (&db, &a);
+                            commit(
+                                db,
+                                a,
+                                (c * 20..(c + 1) * 20).map(|i| {
+                                    (key![i, "x"], Op::Set(value!(i)))
+                                }),
+                            )
+                        })
+                        .await;
+                    // Kills of every other key, then of a contiguous run,
+                    // merge
+                    commit(
+                        &db,
+                        &a,
+                        (0..N).step_by(2).map(|i| (key![i], Op::Kill)),
+                    )
+                    .await;
+                    commit(
+                        &db,
+                        &a,
+                        (N / 4..N * 3 / 4).map(|i| (key![i], Op::Kill)),
+                    )
+                    .await;
+
+                    let new = nodes(&db, &a).await;
+                    let gone: Vec<NodeId> =
+                        old.difference(&new).copied().collect();
+                    assert_eq!(gone.len(), old.len(), "every node replaced");
+                    idle().await;
+                    gone.iter().for_each(|&id| {
+                        assert!(db.btree.resolve_node(id).is_some(), "{id:?}");
+                    });
+
+                    got.extend(s.try_collect::<Vec<_>>().await.unwrap());
+                    assert_eq!(got, want);
+                })
+                .await;
+        }
+
+        /// A stream held open across `10^4` commits, each rewriting a key
+        /// and so copying a whole root to leaf path of the version it
+        /// pinned, completes with exactly that version's entries, and no
+        /// node it could reach is freed while it is open.
+        #[tokio::test]
+        async fn a_stream_outlives_many_commits() {
+            const N: i64 = 200;
+            const COMMITS: i64 = 10_000;
+            let half = usize::try_from(N / 2).unwrap();
+
+            let db =
+                Database::builder().min_degree(2).in_memory().await.unwrap();
+            let a = global!("A");
+            commit(&db, &a, sets(0..N)).await;
+            let want = entries(&db, &a, Scan::forward(..)).await;
+            let old = nodes(&db, &a).await;
+
+            let mut s = db.collect(&a, Scan::forward(..)).await.unwrap();
+            let mut got: Vec<(Key, Value)> =
+                s.by_ref().take(half).try_collect().await.unwrap();
+
+            stream::iter(0..COMMITS)
+                .for_each(|c| {
+                    let (db, a) = (&db, &a);
+                    commit(db, a, [(key![c % N], Op::Set(value!(c)))])
+                })
+                .await;
+            let held = db.debug().await.versions;
+            assert_eq!(held.live, COMMITS.unsigned_abs() + 1);
+            assert_ne!(held.unreclaimed_nodes, 0);
+
+            idle().await;
+            old.iter().for_each(|&id| {
+                assert!(db.btree.resolve_node(id).is_some(), "{id:?}");
+            });
+
+            got.extend(s.try_collect::<Vec<_>>().await.unwrap());
+            assert_eq!(got, want);
+        }
+
+        /// Nodes a commit retires stay allocated while any pin can reach
+        /// them, an older one included: a transaction pins `V1`, a stream
+        /// pins the later `V2`, and a commit retires nodes of `V2`. Dropping
+        /// the stream frees none of them, since the transaction's `V1`
+        /// keeps `V2` alive; ending the transaction frees them all.
+        #[tokio::test]
+        async fn retired_nodes_survive_until_the_last_pin_drops() {
+            let db =
+                Database::builder().min_degree(2).in_memory().await.unwrap();
+            let a = global!("A");
+            commit(&db, &a, sets(0..100)).await;
+            let r1 = db.txn().await.unwrap();
+
+            commit(&db, &a, sets(100..200)).await;
+            let v2 = nodes(&db, &a).await;
+            let mut r2 = db.collect(&a, Scan::forward(..)).await.unwrap();
+            assert_eq!(r2.next().await.unwrap().unwrap(), (key![0], value!(0)));
+
+            commit(&db, &a, (100..200).map(|i| (key![i], Op::Kill))).await;
+            let v3 = nodes(&db, &a).await;
+            let gone: Vec<NodeId> = v2.difference(&v3).copied().collect();
+            assert!(!gone.is_empty());
+
+            drop(r2);
+            idle().await;
+            gone.iter().for_each(|&id| {
+                assert!(db.btree.resolve_node(id).is_some(), "{id:?}");
+            });
+            assert_eq!(db.debug().await.versions.live, 3);
+            assert_eq!(r1.get(&a, &key![0]).await.unwrap(), Some(value!(0)));
+            assert_eq!(r1.get(&a, &key![150]).await.unwrap(), None);
+
+            r1.rollback().await.unwrap();
+            assert_eq!(db.debug().await.versions.live, 1);
+            until("the garbage of `V2` freed once `V1` was released", || {
+                future::ready(
+                    gone.iter().all(|&id| db.btree.resolve_node(id).is_none()),
+                )
+            })
+            .await;
+            v3.iter().for_each(|&id| {
+                assert!(db.btree.resolve_node(id).is_some(), "{id:?}");
+            });
+        }
+
+        /// A stream that has returned `None` holds no pin while it is still
+        /// alive, and neither does one over a name with no tree, which has
+        /// no node to keep alive: a later commit's garbage is freed at once.
+        #[tokio::test]
+        async fn an_exhausted_stream_holds_no_pin() {
+            let db =
+                Database::builder().min_degree(2).in_memory().await.unwrap();
+            let a = global!("A");
+            commit(&db, &a, sets(0..100)).await;
+            let want = entries(&db, &a, Scan::forward(..)).await;
+            let old = nodes(&db, &a).await;
+
+            let mut s = db.collect(&a, Scan::forward(..)).await.unwrap();
+            let got: Vec<(Key, Value)> =
+                s.by_ref().try_collect().await.unwrap();
+            assert_eq!(got, want);
+            let empty =
+                db.collect(&global!("Z"), Scan::forward(..)).await.unwrap();
+
+            commit(&db, &a, (0..50).map(|i| (key![i], Op::Kill))).await;
+            let new = nodes(&db, &a).await;
+            let gone: Vec<NodeId> = old.difference(&new).copied().collect();
+            assert!(!gone.is_empty());
+
+            let st = db.debug().await.versions;
+            assert_eq!(st.live, 1);
+            assert_eq!(st.lag, 0);
+            until("the commit's garbage freed, nothing pinning it", || {
+                future::ready(
+                    gone.iter().all(|&id| db.btree.resolve_node(id).is_none()),
+                )
+            })
+            .await;
+            drop(s);
+            drop(empty);
+        }
+
+        /// Exhausting one `Transaction::collect` stream and dropping
+        /// another part way leave the transaction's pin in place: it still
+        /// reads the version it started on, and the nodes a later commit
+        /// retired from that version stay allocated until it ends.
+        #[tokio::test]
+        async fn transaction_streams_leave_the_transaction_pin() {
+            let db =
+                Database::builder().min_degree(2).in_memory().await.unwrap();
+            let a = global!("A");
+            commit(&db, &a, sets(0..100)).await;
+            let want = entries(&db, &a, Scan::forward(..)).await;
+            let old = nodes(&db, &a).await;
+
+            let t = db.txn().await.unwrap();
+            let mut done = t.collect(&a, Scan::forward(..)).await.unwrap();
+            let got: Vec<(Key, Value)> =
+                done.by_ref().try_collect().await.unwrap();
+            assert_eq!(got, want);
+            let mut part = t.collect(&a, Scan::reverse(..)).await.unwrap();
+            assert_eq!(
+                part.next().await.unwrap().unwrap(),
+                (key![99], value!(99))
+            );
+            drop(part);
+
+            commit(
+                &db,
+                &a,
+                (0..50)
+                    .map(|i| (key![i], Op::Kill))
+                    .chain((50..100).map(|i| (key![i], Op::Set(value!(-i))))),
+            )
+            .await;
+            let new = nodes(&db, &a).await;
+            let gone: Vec<NodeId> = old.difference(&new).copied().collect();
+            assert!(!gone.is_empty());
+
+            let held = |t: &Transaction| {
+                let (t, a, db) = (t.clone(), a.clone(), db.clone());
+                let (gone, want) = (gone.clone(), want.clone());
+                async move {
+                    idle().await;
+                    gone.iter().for_each(|&id| {
+                        assert!(db.btree.resolve_node(id).is_some(), "{id:?}");
+                    });
+                    assert_eq!(db.debug().await.versions.live, 2);
+                    assert_eq!(
+                        t.get(&a, &key![0]).await.unwrap(),
+                        Some(value!(0))
+                    );
+                    let got: Vec<(Key, Value)> = t
+                        .collect(&a, Scan::forward(..))
+                        .await
+                        .unwrap()
+                        .try_collect()
+                        .await
+                        .unwrap();
+                    assert_eq!(got, want);
+                }
+            };
+            held(&t).await;
+            drop(done);
+            held(&t).await;
+
+            t.rollback().await.unwrap();
+            assert_eq!(db.debug().await.versions.live, 1);
+            until("the garbage freed once the transaction ended", || {
+                future::ready(
+                    gone.iter().all(|&id| db.btree.resolve_node(id).is_none()),
+                )
+            })
+            .await;
+        }
+
+        /// `Database::collect` and `Transaction::collect` streams are
+        /// `Unpin`: they poll with `StreamExt::next` and chain combinators
+        /// without `pin_mut!` or `Box::pin`.
+        #[tokio::test]
+        async fn collect_streams_compose_without_pinning() {
+            let db = Database::in_memory().await.unwrap();
+            let a = global!("A");
+            commit(&db, &a, sets(0..10)).await;
+            let odd: Vec<Value> =
+                (0..10).filter(|i| i % 2 == 1).map(|i| value!(i)).collect();
+            let is_odd = |v: &Value| {
+                future::ready(matches!(v, Value::Integer(i) if i % 2 == 1))
+            };
+
+            let mut s = db.collect(&a, Scan::forward(..)).await.unwrap();
+            assert_eq!(s.next().await.unwrap().unwrap(), (key![0], value!(0)));
+            let got: Vec<Value> = db
+                .collect(&a, Scan::forward(..))
+                .await
+                .unwrap()
+                .map(|r| r.map(|(_, v)| v))
+                .try_filter(is_odd)
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(got, odd);
+
+            let t = db.txn().await.unwrap();
+            let mut s = t.collect(&a, Scan::forward(..)).await.unwrap();
+            assert_eq!(s.next().await.unwrap().unwrap(), (key![0], value!(0)));
+            let got: Vec<Value> = t
+                .collect(&a, Scan::forward(..))
+                .await
+                .unwrap()
+                .map(|r| r.map(|(_, v)| v))
+                .try_filter(is_odd)
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(got, odd);
+            drop(s);
+            t.rollback().await.unwrap();
+        }
+
+        /// Dropping a pin taken `10^5` commits ago releases every version
+        /// since, one at a time rather than recursively, which would
+        /// overflow the test thread's stack, and their garbage is freed.
+        #[tokio::test]
+        async fn dropping_a_pin_far_behind_does_not_recurse() {
+            const N: i64 = 100_000;
+            let k = N.unsigned_abs();
+            let db = Database::in_memory().await.unwrap();
+            let a = global!("A");
+
+            let pin = db.pin();
+            stream::iter(0..N)
+                .for_each(|i| {
+                    let (db, a) = (&db, &a);
+                    commit(db, a, [(key![1], Op::Set(value!(i)))])
+                })
+                .await;
+            let held = db.debug().await.versions;
+            assert_eq!(held.live, k + 1);
+            assert_eq!(held.lag, k);
+
+            drop(pin);
+            let st = db.debug().await.versions;
+            assert_eq!(st.live, 1);
+            assert_eq!(st.lag, 0);
+            until("every version's garbage freed", || async {
+                let st = db.debug().await.versions;
+                st.unreclaimed_nodes == 0 && st.unreclaimed_subtrees == 0
+            })
+            .await;
+        }
+    }
+
     #[tokio::test]
     async fn get_root_returns_none_for_unknown() {
         let db = Database::in_memory().await.unwrap();

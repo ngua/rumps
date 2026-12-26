@@ -6,7 +6,7 @@ The database SHALL expose committed state only through published versions. A ver
 
 #### Scenario: A commit becomes visible all at once
 
-- **WHEN** a transaction sets `^A{1}`, `^A{2}` and `^B{1}` and commits while another task repeatedly reads all three keys outside a transaction
+- **WHEN** a transaction sets `^A{1}`, `^A{2}` and `^B{1}` and commits while another task repeatedly reads all three keys in a transaction of its own
 - **THEN** each pass of reads observes either all three new values or none of them
 
 #### Scenario: Versions are prefixes of the commit order
