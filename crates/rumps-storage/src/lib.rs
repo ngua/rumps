@@ -41,6 +41,7 @@ pub(crate) mod engine;
 pub(crate) mod error;
 pub(crate) mod node;
 pub(crate) mod page;
+pub(crate) mod sequencer;
 pub(crate) mod transaction;
 pub(crate) mod version;
 pub(crate) mod wal;

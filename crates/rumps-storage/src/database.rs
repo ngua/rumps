@@ -131,6 +131,7 @@ use crate::engine::{
 use crate::error::StorageError;
 use crate::node::NodeId;
 use crate::page::{self, DirtyPageStats};
+use crate::sequencer::Sequencer;
 use crate::transaction::{
     Transaction, TransactionBuilder, TransactionId, TransactionManager,
     TransactionTimestamp,
@@ -172,6 +173,13 @@ pub struct Database {
     /// empty tree; replaced by a new version whenever a root changes, only
     /// through `publication`.
     current: Arc<ArcSwap<Version>>,
+
+    /// The sequencer, which orders commits and hands out their timestamps,
+    /// starting after the timestamp of the initial version.
+    ///
+    /// Every path that takes it holds `publication` already and never the
+    /// reverse, so the two cannot deadlock.
+    pub(crate) sequencer: Arc<Mutex<Sequencer>>,
 
     /// The publication mutex: the only way to replace `current`.
     ///
@@ -311,6 +319,7 @@ impl Database {
         let publ = Self::initial(&btree, OrdMap::new()).await;
         Ok(Self {
             current: publ.readers(),
+            sequencer: Arc::new(Mutex::new(Sequencer::new(publ.current().ts))),
             publication: Arc::new(Mutex::new(publ)),
             btree,
             storage: Some(storage),
@@ -1336,6 +1345,7 @@ impl Database {
         let publ = Self::initial(&btree, OrdMap::new()).await;
         Ok(Self {
             current: publ.readers(),
+            sequencer: Arc::new(Mutex::new(Sequencer::new(publ.current().ts))),
             publication: Arc::new(Mutex::new(publ)),
             btree,
             storage: None,
@@ -1399,7 +1409,7 @@ impl Database {
                     .and_then(|(name, ops)| self.apply(publ, name, ops))
                     .try_collect()
                     .await?;
-                let ts = self.txn_manager.current_timestamp();
+                let ts = self.sequencer.lock().await.next_ts();
                 self.publish(publ, ts, Some(seq), applied).await?;
                 Ok(publ)
             })
@@ -1411,8 +1421,8 @@ impl Database {
     /// `roots` in `btree`, at timestamp `0`, on a chain whose garbage goes
     /// to a new reclaimer of `btree`.
     ///
-    /// Every commit has a newer timestamp, since `TransactionManager`
-    /// hands out timestamps from `1`.
+    /// Every commit has a newer timestamp, since the `Sequencer` built from
+    /// it hands out timestamps from `1`.
     async fn initial(
         btree: &Arc<BTree>,
         roots: OrdMap<Name, NodeId>,
@@ -1577,7 +1587,7 @@ impl Database {
         publ: &mut Publication,
         name: &Name,
     ) -> crate::error::Result<()> {
-        let ts = self.txn_manager.current_timestamp();
+        let ts = self.sequencer.lock().await.next_ts();
         let applied = Applied {
             name: name.clone(),
             root: None,
@@ -1598,7 +1608,7 @@ impl Database {
         name: &Name,
         new_root: NodeId,
     ) -> crate::error::Result<()> {
-        let ts = self.txn_manager.current_timestamp();
+        let ts = self.sequencer.lock().await.next_ts();
         let applied = Applied {
             name: name.clone(),
             root: Some(new_root),
@@ -1873,6 +1883,7 @@ impl DatabaseBuilder {
         let publ = Database::initial(&btree, OrdMap::new()).await;
         Ok(Database {
             current: publ.readers(),
+            sequencer: Arc::new(Mutex::new(Sequencer::new(publ.current().ts))),
             publication: Arc::new(Mutex::new(publ)),
             btree,
             storage: Some(storage),
@@ -1966,6 +1977,7 @@ impl DatabaseOverride {
         let publ = Database::initial(&btree, roots).await;
         let db = Database {
             current: publ.readers(),
+            sequencer: Arc::new(Mutex::new(Sequencer::new(publ.current().ts))),
             publication: Arc::new(Mutex::new(publ)),
             btree,
             storage: Some(Arc::clone(&storage)),

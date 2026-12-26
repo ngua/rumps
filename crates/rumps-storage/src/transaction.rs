@@ -609,13 +609,14 @@ struct CommittedWriteSet {
 /// The `TransactionManager` is responsible for:
 /// - Allocating unique transaction IDs
 /// - Tracking active transactions
-/// - Providing timestamps for snapshot isolation
 /// - Validating transactions for conflicts at commit time
+///
+/// Commit timestamps come from the `Sequencer`.
 ///
 /// # Thread Safety
 ///
-/// Uses atomics for simple counters (`next_txn_id`, `next_timestamp`) and
-/// `RwLock` for collections requiring consistent reads/writes.
+/// Uses an atomic for the `next_txn_id` counter and `RwLock` for
+/// collections requiring consistent reads/writes.
 #[derive(Debug)]
 pub(crate) struct TransactionManager {
     /// Monotonically increasing transaction ID counter.
@@ -623,18 +624,6 @@ pub(crate) struct TransactionManager {
     /// Uses `AtomicU64` with `Relaxed` ordering; we only need uniqueness,
     /// not ordering guarantees. Transaction IDs are opaque identifiers.
     next_txn_id: AtomicU64,
-
-    /// Monotonically increasing timestamp for snapshot isolation; the next
-    /// one handed out, starting at `1`, above the `0` of a database's
-    /// initial version.
-    ///
-    /// Uses `AtomicU64` with `Relaxed` ordering; relative ordering between
-    /// commits is established by the publication mutex, under which each
-    /// commit takes its timestamp and publishes its version. What matters is
-    /// `commit_ts > start_ts` for the same transaction, which holds since
-    /// its start timestamp is that of a version published before it took
-    /// its commit timestamp.
-    next_timestamp: AtomicU64,
 
     /// Currently active transactions (`txn_id` → metadata).
     active: RwLock<HashMap<TransactionId, TransactionMetadata>>,
@@ -655,7 +644,6 @@ impl TransactionManager {
     pub(crate) fn new(max_concurrent: usize) -> Self {
         Self {
             next_txn_id: AtomicU64::new(1), // Transaction IDs start at 1
-            next_timestamp: AtomicU64::new(1),
             active: RwLock::new(HashMap::new()),
             committed_writes: RwLock::new(Vec::new()),
             max_concurrent,
@@ -666,13 +654,6 @@ impl TransactionManager {
     pub(crate) fn allocate_txn_id(&self) -> TransactionId {
         TransactionId::from(
             self.next_txn_id.fetch_add(1, atomic::Ordering::Relaxed),
-        )
-    }
-
-    /// Gets a new timestamp for snapshot isolation (lock-free).
-    pub(crate) fn current_timestamp(&self) -> TransactionTimestamp {
-        TransactionTimestamp::from(
-            self.next_timestamp.fetch_add(1, atomic::Ordering::Relaxed),
         )
     }
 
@@ -768,17 +749,17 @@ impl TransactionManager {
             })
     }
 
-    /// Records a transaction's write set upon successful commit.
+    /// Records a transaction's write set upon successful commit at
+    /// `commit_ts`.
     ///
     /// This is called after validation passes but before the transaction
     /// is removed from the active set. Other transactions that started
     /// before this commit will check against this write set.
     pub(crate) async fn record_commit(
         &self,
+        commit_ts: TransactionTimestamp,
         write_set: HashSet<(Name, Key)>,
-    ) -> crate::error::Result<TransactionTimestamp> {
-        let commit_ts = self.current_timestamp();
-
+    ) -> crate::error::Result<()> {
         // Only record if there were actual writes
         if !write_set.is_empty() {
             let mut committed = self.committed_writes.write().await;
@@ -788,18 +769,16 @@ impl TransactionManager {
             });
         }
 
-        Ok(commit_ts)
+        Ok(())
     }
 
-    /// Atomically validates a transaction's write set and reserves a commit slot.
+    /// Atomically validates a transaction's write set and records it at
+    /// `commit_ts`, the timestamp the transaction took from the
+    /// `Sequencer`.
     ///
     /// This combines validation and recording under a single write lock to
     /// prevent race conditions where two transactions both pass validation
     /// before either records their commit.
-    ///
-    /// Returns the commit timestamp and an index into `committed_writes` where
-    /// the commit was recorded. If the commit needs to be rolled back (e.g.,
-    /// apply_writes fails), call `rollback_commit` with this index.
     ///
     /// # First-Committer-Wins Rule
     ///
@@ -810,16 +789,13 @@ impl TransactionManager {
         &self,
         txn_id: TransactionId,
         start_ts: TransactionTimestamp,
+        commit_ts: TransactionTimestamp,
         write_set: HashSet<(Name, Key)>,
         conflict_strategy: ConflictStrategy,
-    ) -> crate::error::Result<TransactionTimestamp> {
-        // Pre-allocate commit timestamp before taking the write lock
-        // to avoid nested lock acquisition
-        let commit_ts = self.current_timestamp();
-
+    ) -> crate::error::Result<()> {
         // Early exit if nothing to validate/record
         if write_set.is_empty() {
-            Ok(commit_ts)
+            Ok(())
         } else {
             // Take exclusive lock for atomic validation + recording
             let mut committed = self.committed_writes.write().await;
@@ -851,7 +827,7 @@ impl TransactionManager {
                 keys: write_set,
             });
 
-            Ok(commit_ts)
+            Ok(())
         }
     }
 
@@ -1545,7 +1521,8 @@ impl Transaction {
     ///
     /// 1. Build write set from buffered writes
     /// 2. Take the publication mutex, which steps 3 to 6 hold
-    /// 3. Atomically validate + record, which assigns the commit timestamp
+    /// 3. Take the commit timestamp from the sequencer, then atomically
+    ///    validate + record
     /// 4. Append the WAL records of every write to a global, followed by
     ///    `TxnCommit`, with one `append_batch`
     /// 5. Apply writes in parallel (grouped by Name), each from the current
@@ -1604,15 +1581,19 @@ impl Transaction {
             // that of every version published before it
             let mut publ = self.db.publication.lock().await;
 
+            // Under the publication, so that commit timestamps increase in
+            // the order in which commits publish
+            let ts = self.db.sequencer.lock().await.next_ts();
+
             // Atomically validate and record. This prevents race conditions
             // where two transactions both pass validation before either
             // records their commit.
-            let ts = self
-                .db
+            self.db
                 .txn_manager
                 .validate_and_record(
                     self.id,
                     self.pin.ts,
+                    ts,
                     write_set,
                     self.conflict_strategy,
                 )
