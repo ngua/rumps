@@ -24,30 +24,71 @@ use crate::node::NodeId;
 use crate::transaction::TransactionTimestamp;
 use crate::wal::WalSequence;
 
+/// The garbage a chain has retired and not yet freed.
+///
+/// Garbage counts as retired from the moment a superseded version holds
+/// it, and also as pending once a released version has queued it for the
+/// reclaimer; both counts fall as the reclaimer frees each item. Pending
+/// therefore reads `0` exactly when nothing queued is waiting, and the
+/// retired counts also cover garbage that a pinned version still holds
+/// back. The chain counts garbage in, and the reclaimer task counts it off.
+#[derive(Debug, Default)]
+pub(crate) struct Backlog {
+    /// The items queued for the reclaimer and not yet freed.
+    pending: AtomicU64,
+    /// The `Garbage::Node`s retired and not yet freed.
+    nodes: AtomicU64,
+    /// The `Garbage::Subtree`s retired and not yet freed.
+    subtrees: AtomicU64,
+}
+
+impl Backlog {
+    /// The count of retired items of the kind of `g`.
+    fn retired(&self, g: &Garbage) -> &AtomicU64 {
+        match g {
+            Garbage::Node(_) => &self.nodes,
+            Garbage::Subtree(_) => &self.subtrees,
+        }
+    }
+
+    /// Counts each item of `garbage` as retired.
+    fn retire(&self, garbage: &[Garbage]) {
+        garbage.iter().for_each(|g| {
+            self.retired(g).fetch_add(1, Ordering::AcqRel);
+        })
+    }
+
+    /// Counts off `g`, which was queued for the reclaimer and has now left
+    /// the queue: freed, leaked by a failure to free it, or no longer in
+    /// need of freeing.
+    pub(crate) fn free(&self, g: &Garbage) {
+        self.pending.fetch_sub(1, Ordering::AcqRel);
+        self.retired(g).fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// The half of the reclaimer that the chain holds: where the garbage of a
-/// released version is queued, and how much of it is still waiting to be
+/// released version is queued, and how much garbage is still waiting to be
 /// freed.
 ///
-/// The count rises as garbage is queued and falls as each item is freed,
-/// so it reads `0` exactly when nothing this chain retired is waiting.
 /// `Database` holds the other half: the task that receives the garbage,
-/// frees each item and then counts it off.
+/// frees each item and then counts it off its `Backlog`.
 #[derive(Debug)]
 pub(crate) struct Reclaimer {
     /// Sends the garbage of each released version to the reclaimer task.
     tx: UnboundedSender<Vec<Garbage>>,
-    /// The items queued and not yet freed, shared with that task.
-    pending: Arc<AtomicU64>,
+    /// The garbage retired and not yet freed, shared with that task.
+    backlog: Arc<Backlog>,
 }
 
 impl Reclaimer {
     /// The chain's half of a reclaimer that receives on the other end of
-    /// `tx` and decrements `pending` as it frees each item.
+    /// `tx` and counts each item off `backlog` as it frees it.
     pub(crate) fn new(
         tx: UnboundedSender<Vec<Garbage>>,
-        pending: Arc<AtomicU64>,
+        backlog: Arc<Backlog>,
     ) -> Self {
-        Self { tx, pending }
+        Self { tx, backlog }
     }
 
     /// Queues `garbage`, which counts as pending until the reclaimer frees
@@ -55,28 +96,44 @@ impl Reclaimer {
     ///
     /// The count rises before the send, so it never reads low. The
     /// reclaimer is gone only when its runtime has shut down, and then the
-    /// garbage no longer needs freeing, so it stops being pending.
+    /// garbage no longer needs freeing, so it is counted off at once.
     fn send(&self, garbage: Vec<Garbage>) {
-        let n = garbage.len() as u64;
-        self.pending.fetch_add(n, Ordering::AcqRel);
-        self.tx.send(garbage).unwrap_or_else(|_| {
-            self.pending.fetch_sub(n, Ordering::AcqRel);
-        });
+        self.backlog
+            .pending
+            .fetch_add(garbage.len() as u64, Ordering::AcqRel);
+        self.tx
+            .send(garbage)
+            .unwrap_or_else(|e| e.0.iter().for_each(|g| self.backlog.free(g)));
     }
 
     /// The number of garbage items queued and not yet freed.
     pub(crate) fn pending(&self) -> u64 {
-        self.pending.load(Ordering::Acquire)
+        self.backlog.pending.load(Ordering::Acquire)
+    }
+
+    /// The number of `Garbage::Node`s retired and not yet freed, whether
+    /// queued here or still held back by a pinned version.
+    fn nodes(&self) -> u64 {
+        self.backlog.nodes.load(Ordering::Acquire)
+    }
+
+    /// The number of `Garbage::Subtree`s retired and not yet freed,
+    /// counted the way `nodes` counts single nodes.
+    fn subtrees(&self) -> u64 {
+        self.backlog.subtrees.load(Ordering::Acquire)
     }
 }
 
 /// The state that every version of one database shares: where released
-/// garbage goes, and the oldest pinned timestamp.
+/// garbage goes, the oldest pinned timestamp, and how many versions are
+/// alive.
 pub(crate) struct Chain {
     /// Where the garbage of each released version goes.
     reclaim: Reclaimer,
     /// The `ts` of the oldest version still alive.
     oldest: AtomicU64,
+    /// The number of versions created on this chain and not yet dropped.
+    live: AtomicU64,
 }
 
 impl Chain {
@@ -86,6 +143,7 @@ impl Chain {
         Self {
             reclaim,
             oldest: AtomicU64::new(ts.into()),
+            live: AtomicU64::new(0),
         }
     }
 
@@ -100,11 +158,44 @@ impl Chain {
     /// The number of garbage items released to the reclaimer and not yet
     /// freed.
     ///
-    /// It is `0` when every node this chain has retired is free, which is
-    /// what a checkpoint needs to call its page bitmap exact.
+    /// It is `0` when nothing this chain has released is still waiting,
+    /// which is what a checkpoint needs to call its page bitmap exact.
+    /// Garbage that a pinned version still holds back is not counted
+    /// here, since that version has not released it yet.
     pub(crate) fn pending(&self) -> u64 {
         self.reclaim.pending()
     }
+}
+
+/// Diagnostics of the published versions of a database and of the garbage
+/// they hold back from reclamation.
+///
+/// A pin held for long shows up here: it keeps alive every version from
+/// its own to the current one, along with the nodes each of them retired.
+///
+/// Every field is read on its own, so a version published or dropped
+/// while the stats are taken can leave them disagreeing; a `live` from
+/// before a drop beside an `oldest_ts` from after it, say. These are
+/// diagnostics, and no field is consistent with the rest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct VersionStats {
+    /// The number of versions alive: the current one, every pinned one, and
+    /// every one between them, which the pinned ones keep alive.
+    pub live: u64,
+    /// The timestamp of the oldest version alive; no pin is older.
+    pub oldest_ts: u64,
+    /// How many timestamps the oldest version alive is behind the current
+    /// one: `0` when no older version is pinned. Every publication takes a
+    /// timestamp, and so does a commit that fails validation.
+    pub lag: u64,
+    /// The single retired nodes not yet freed: shadowed originals, merged
+    /// away siblings and collapsed roots, either held by a version a pin
+    /// keeps alive or queued for the reclaimer.
+    pub unreclaimed_nodes: u64,
+    /// The retired subtrees not yet freed, each unlinked whole by a kill
+    /// and counted as `1` however many nodes it holds, since nothing walks
+    /// it before it is freed.
+    pub unreclaimed_subtrees: u64,
 }
 
 /// What a version receives when it is superseded: its successor, and the
@@ -143,6 +234,7 @@ impl Version {
         roots: OrdMap<Name, NodeId>,
         chain: Arc<Chain>,
     ) -> Self {
+        chain.live.fetch_add(1, Ordering::AcqRel);
         Self {
             ts,
             seq,
@@ -156,6 +248,21 @@ impl Version {
     /// tree is empty.
     pub(crate) fn root(&self, name: &Name) -> Option<NodeId> {
         self.roots.get(name).copied()
+    }
+
+    /// The diagnostics of this version's chain, with the lag measured from
+    /// this version; `Database::debug` takes the current one.
+    pub(crate) fn stats(&self) -> VersionStats {
+        let c = &self.chain;
+        let oldest = u64::from(c.oldest());
+        VersionStats {
+            live: c.live.load(Ordering::Acquire),
+            oldest_ts: oldest,
+            // No version alive is older than the oldest, this one included
+            lag: u64::from(self.ts).saturating_sub(oldest),
+            unreclaimed_nodes: c.reclaim.nodes(),
+            unreclaimed_subtrees: c.reclaim.subtrees(),
+        }
     }
 
     /// Supersedes this version with `next`, handing it `garbage`: the nodes
@@ -184,12 +291,22 @@ impl Version {
             version: next,
             garbage,
         };
-        self.next.set(next).map_err(|n| {
-            StorageError::InvalidOperation(format!(
-                "version `{}` already superseded; cannot supersede it with `{}`",
-                self.ts, n.version.ts
-            ))
-        })
+        self.next
+            .set(next)
+            .map_err(|n| {
+                StorageError::InvalidOperation(format!(
+                    "version `{}` already superseded; cannot supersede it with `{}`",
+                    self.ts, n.version.ts
+                ))
+            })
+            .map(|()| {
+                // This version cannot be released while borrowed here, so its
+                // garbage is counted in before the reclaimer can count it off
+                self.next
+                    .get()
+                    .iter()
+                    .for_each(|n| self.chain.reclaim.backlog.retire(&n.garbage))
+            })
     }
 
     /// Sends this version's garbage to the reclaimer and takes its
@@ -275,6 +392,7 @@ impl Drop for Version {
     /// holder of, one at a time rather than recursively, and records the
     /// first successor still alive as the oldest pinned version.
     fn drop(&mut self) {
+        self.chain.live.fetch_sub(1, Ordering::AcqRel);
         let mut next = self.release();
         // Each successor unwrapped here is dropped at the end of its arm,
         // after `release` emptied it, so its own `Drop` does nothing.
@@ -306,7 +424,7 @@ mod tests {
     /// ever counted off as freed.
     fn chain() -> (Arc<Chain>, UnboundedReceiver<Vec<Garbage>>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let reclaim = Reclaimer::new(tx, Arc::new(AtomicU64::new(0)));
+        let reclaim = Reclaimer::new(tx, Arc::new(Backlog::default()));
         (
             Arc::new(Chain::new(reclaim, TransactionTimestamp::from(0))),
             rx,
@@ -380,6 +498,113 @@ mod tests {
         drop(rx);
         drop(v1);
         assert_eq!(c.pending(), 0);
+    }
+
+    /// A version counts as live from its creation to its drop, including
+    /// the successors a drop releases one at a time.
+    #[test]
+    fn live_counts_versions_until_dropped() {
+        let (c, _rx) = chain();
+        let v1 = version(&c, 1);
+        let v2 = version(&c, 2);
+        let v3 = version(&c, 3);
+        v1.supersede(Arc::clone(&v2), vec![]).unwrap();
+        v2.supersede(Arc::clone(&v3), vec![]).unwrap();
+        assert_eq!(v3.stats().live, 3);
+
+        drop(v2);
+        assert_eq!(v3.stats().live, 3, "`v1` keeps `v2` alive");
+
+        drop(v1);
+        assert_eq!(v3.stats().live, 1);
+    }
+
+    /// Garbage counts as unreclaimed, by kind, from the moment a version
+    /// is superseded, while a pin still holds it back, until the reclaimer
+    /// counts it off; garbage that a failed supersede drops never counts.
+    #[test]
+    fn retired_garbage_counts_until_freed() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let backlog = Arc::new(Backlog::default());
+        let reclaim = Reclaimer::new(tx, Arc::clone(&backlog));
+        let c = Arc::new(Chain::new(reclaim, TransactionTimestamp::from(0)));
+        let v1 = version(&c, 1);
+        let v2 = version(&c, 2);
+        v1.supersede(
+            Arc::clone(&v2),
+            vec![
+                Garbage::Node(NodeId::from(7)),
+                Garbage::Subtree(NodeId::from(8)),
+                Garbage::Node(NodeId::from(9)),
+            ],
+        )
+        .unwrap();
+        assert!(
+            v1.supersede(version(&c, 3), vec![Garbage::Node(NodeId::from(1))])
+                .is_err()
+        );
+
+        let held = VersionStats {
+            live: 2,
+            oldest_ts: 0,
+            lag: 2,
+            unreclaimed_nodes: 2,
+            unreclaimed_subtrees: 1,
+        };
+        assert_eq!(v2.stats(), held);
+        assert_eq!(c.pending(), 0);
+
+        drop(v1);
+        assert_eq!(
+            v2.stats(),
+            VersionStats {
+                live: 1,
+                oldest_ts: 2,
+                lag: 0,
+                ..held
+            }
+        );
+        assert_eq!(c.pending(), 3);
+
+        received(&mut rx).iter().for_each(|g| backlog.free(g));
+        assert_eq!(
+            v2.stats(),
+            VersionStats {
+                live: 1,
+                oldest_ts: 2,
+                ..VersionStats::default()
+            }
+        );
+        assert_eq!(c.pending(), 0);
+    }
+
+    /// The oldest pin and its lag behind the version the stats are taken
+    /// from follow the first version still alive.
+    #[test]
+    fn stats_report_the_oldest_pin_and_its_lag() {
+        let (c, _rx) = chain();
+        let v0 = version(&c, 0);
+        let v1 = version(&c, 1);
+        let v2 = version(&c, 2);
+        let v3 = version(&c, 3);
+        v0.supersede(Arc::clone(&v1), vec![]).unwrap();
+        v1.supersede(Arc::clone(&v2), vec![]).unwrap();
+        v2.supersede(Arc::clone(&v3), vec![]).unwrap();
+        drop(v2);
+        let at = |live, oldest_ts| VersionStats {
+            live,
+            oldest_ts,
+            lag: 3 - oldest_ts,
+            ..VersionStats::default()
+        };
+
+        assert_eq!(v3.stats(), at(4, 0));
+
+        drop(v0);
+        assert_eq!(v3.stats(), at(3, 1));
+
+        drop(v1);
+        assert_eq!(v3.stats(), at(1, 3));
     }
 
     #[test]

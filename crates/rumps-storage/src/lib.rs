@@ -57,4 +57,5 @@ pub use rumps_types::{DataStatus, Increment, Result};
 pub use transaction::{
     ConflictStrategy, IsolationLevel, Transaction, TransactionBuilder,
 };
+pub use version::VersionStats;
 pub use wal::{SyncMode, WalWriterConfig};

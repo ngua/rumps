@@ -162,6 +162,9 @@ impl ApplyCtx {
     /// which it returns.
     async fn create(&mut self, tree: &BTree, node: Node) -> Result<NodeId> {
         let id = tree.allocator.allocate().await?;
+        update_stats!(tree, |stats| {
+            stats.node_count += 1;
+        });
         self.owned.insert(id, node);
         Ok(id)
     }
@@ -278,6 +281,10 @@ impl ApplyCtx {
     /// which its boundary paths bound, so there are too few of them to be
     /// worth batching.
     pub(crate) async fn finish(self, tree: &BTree) -> Result<Vec<Garbage>> {
+        update_stats!(tree, |stats| {
+            stats.node_count =
+                stats.node_count.saturating_sub(self.freed.len());
+        });
         futures::stream::iter(self.freed)
             .map(Ok)
             .try_for_each(|id| tree.allocator.deallocate(id))
@@ -307,6 +314,11 @@ impl ApplyCtx {
     /// apply, never one from cleaning up after it, and a page that could
     /// not be freed is only leaked.
     async fn abort(self, tree: &BTree) {
+        update_stats!(tree, |stats| {
+            stats.node_count = stats
+                .node_count
+                .saturating_sub(self.owned.len() + self.freed.len());
+        });
         futures::stream::iter(self.owned.into_keys().chain(self.freed))
             .for_each(|id| tree.allocator.deallocate(id).map(drop))
             .await
@@ -336,7 +348,14 @@ pub(crate) enum Op {
 pub struct BTreeStats {
     /// Current height of the tree.
     pub height: usize,
-    /// Total number of nodes.
+    /// Number of nodes allocated and not yet freed: the nodes of the trees
+    /// in the current version, plus the retired nodes that pinned versions
+    /// or the reclaimer still hold.
+    ///
+    /// Counted from open, so for a persistent database it leaves out the
+    /// nodes written before it was opened; freeing one of those saturates
+    /// the count at `0` rather than wrapping it, which can leave it
+    /// reading low while nodes allocated since are still live.
     pub node_count: usize,
     /// Average fill factor (keys per node / max keys per node).
     pub avg_fill_factor: f64,
@@ -639,7 +658,6 @@ impl BTree {
                                 let id =
                                     ctx.create(self, Node::new_leaf()).await?;
                                 update_stats!(self, |stats| {
-                                    stats.node_count += 1;
                                     stats.height = 1;
                                 });
                                 id
@@ -1142,6 +1160,9 @@ impl BTree {
         match g {
             Garbage::Node(id) => {
                 self.nodes.remove(id);
+                update_stats!(self, |stats| {
+                    stats.node_count = stats.node_count.saturating_sub(1);
+                });
                 self.allocator.deallocate(id).await
             }
             Garbage::Subtree(id) => self.delete_tree(id).await.map(drop),
@@ -1923,10 +1944,6 @@ impl BTree {
             l.keys.extend(r.keys);
             l.values.extend(r.values);
 
-            update_stats!(self, |stats| {
-                stats.node_count = stats.node_count.saturating_sub(1);
-            });
-
             let p = ctx.modify(parent_id)?;
             p.keys.drain(start..end);
             p.values.drain(start..end);
@@ -2012,9 +2029,6 @@ impl BTree {
         l.keys.extend(r.keys);
         l.values.extend(r.values);
         let over = l.keys.len() > max;
-        update_stats!(self, |stats| {
-            stats.node_count = stats.node_count.saturating_sub(1);
-        });
 
         // Split the merged leaf if it overflowed.
         let mut pending: Option<(Key, Arc<Value>, NodeId)> = if over {
@@ -2062,10 +2076,6 @@ impl BTree {
             }
             let over = l.keys.len() > max;
 
-            update_stats!(self, |stats| {
-                stats.node_count = stats.node_count.saturating_sub(1);
-            });
-
             pending = if over {
                 Some(self.split_node(ctx, lid).await?)
             } else {
@@ -2104,7 +2114,6 @@ impl BTree {
                     ctx.discard(cur);
                     update_stats!(self, |stats| {
                         stats.height = 0;
-                        stats.node_count = stats.node_count.saturating_sub(1);
                     });
                     ControlFlow::Break(None)
                 }
@@ -2112,7 +2121,6 @@ impl BTree {
                     ctx.discard(cur);
                     update_stats!(self, |stats| {
                         stats.height = stats.height.saturating_sub(1);
-                        stats.node_count = stats.node_count.saturating_sub(1);
                     });
                     ControlFlow::Continue(child)
                 }
@@ -2343,7 +2351,6 @@ impl BTree {
 
         update_stats!(self, |stats| {
             stats.splits += 1;
-            stats.node_count += 1;
         });
 
         Ok((k, v, rid))
@@ -2392,7 +2399,6 @@ impl BTree {
 
         update_stats!(self, |stats| {
             stats.splits += 1;
-            stats.node_count += 1;
         });
 
         Ok(())
@@ -2472,7 +2478,6 @@ impl BTree {
             // Update statistics
             update_stats!(self, |stats| {
                 stats.merges += 1;
-                stats.node_count = stats.node_count.saturating_sub(1);
             });
 
             Ok(())
@@ -2571,7 +2576,6 @@ impl BTree {
 
             update_stats!(self, |stats| {
                 stats.height += 1;
-                stats.node_count += 1;
             });
 
             nr

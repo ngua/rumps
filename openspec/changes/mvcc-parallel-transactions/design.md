@@ -213,7 +213,7 @@ An error caused by the caller's input never poisons. After the sequencer, the on
 
 ### 14. Diagnostics
 
-`DatabaseStats` gains the number of live versions, the oldest pinned timestamp and its lag behind the current one, and the number of retired nodes not yet reclaimed. It also reports node memory (Decision 19): resident bytes and the budget, dirty bytes, and counts of evictions, spills and backpressure waits.
+`DatabaseStats` gains the number of live versions, the oldest pinned timestamp and its lag behind the current one, and the number of retired nodes and of retired subtrees not yet reclaimed; a subtree a kill unlinked counts as one, since nothing walks it before the reclaimer does. It also reports node memory (Decision 19): resident bytes and the budget, dirty bytes, and counts of evictions, spills and backpressure waits.
 
 ### 15. Redo-only WAL, one append per commit
 

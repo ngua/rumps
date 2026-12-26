@@ -49,7 +49,7 @@ A freed page that the durable image does not reference SHALL be reusable immedia
 
 ### Requirement: Reclamation diagnostics
 
-`DatabaseStats` SHALL report the number of live versions, the timestamp of the oldest pinned version and its lag behind the current version, and the number of retired nodes not yet reclaimed.
+`DatabaseStats` SHALL report the number of live versions, the timestamp of the oldest pinned version and its lag behind the current version, and the number of retired nodes and of retired subtrees not yet reclaimed, counting retired garbage still held by a pinned version as well as garbage queued for the reclaimer. A retired subtree SHALL count as one, since it is not walked before it is reclaimed.
 
 #### Scenario: A held stream is visible
 

@@ -111,7 +111,7 @@ use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{self, AtomicBool, AtomicU64};
+use std::sync::atomic::{self, AtomicBool};
 use std::{fs, mem};
 
 use arc_swap::ArcSwap;
@@ -135,7 +135,9 @@ use crate::transaction::{
     Transaction, TransactionBuilder, TransactionId, TransactionManager,
     TransactionTimestamp,
 };
-use crate::version::{Chain, Publication, Reclaimer, Version};
+use crate::version::{
+    Backlog, Chain, Publication, Reclaimer, Version, VersionStats,
+};
 use crate::wal::{CommittedOp, SyncMode, WalOp, WalRecord, WalSequence};
 
 /// Database providing namespace management over a B-tree.
@@ -1062,8 +1064,8 @@ impl Database {
     ///
     /// **Note**: The `btree` field requires the `debug` feature to be enabled.
     /// Without it, B-tree stats (node count, key count, splits, merges, etc.)
-    /// will be zeros. Other fields (`root_count`, `cache`, `storage`,
-    /// `active_txns`, `in_memory`) are always available.
+    /// will be zeros. Other fields (`root_count`, `versions`, `dirty`,
+    /// `storage`, `active_txns`, `in_memory`) are always available.
     ///
     /// # Examples
     ///
@@ -1090,6 +1092,7 @@ impl Database {
         };
         DatabaseStats {
             root_count: self.root_count(),
+            versions: self.current.load().stats(),
             btree: self.btree.stats().await,
             dirty,
             storage,
@@ -1421,7 +1424,7 @@ impl Database {
 
     /// Starts the background reclaimer of `btree`, and returns the chain's
     /// half of it: the sender that feeds it the garbage of each released
-    /// version, and the count of what it has not freed yet.
+    /// version, and the backlog of what it has not freed yet.
     ///
     /// The reclaimer frees garbage one item at a time, in the order it
     /// arrives, with `BTree::reclaim`, counting each item off as it goes,
@@ -1436,15 +1439,15 @@ impl Database {
     /// It is `async` because it spawns, which needs a runtime.
     async fn reclaimer(btree: &Arc<BTree>) -> Reclaimer {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let pending = Arc::new(AtomicU64::new(0));
+        let backlog = Arc::new(Backlog::default());
+        let reclaim = Reclaimer::new(tx, Arc::clone(&backlog));
         let bt = Arc::downgrade(btree);
-        let count = Arc::clone(&pending);
         tokio::spawn(
             stream::poll_fn(move |cx| rx.poll_recv(cx))
                 .flat_map(stream::iter)
                 .for_each(move |g| {
                     let bt = bt.upgrade();
-                    let count = Arc::clone(&count);
+                    let backlog = Arc::clone(&backlog);
                     async move {
                         if let Some(bt) = bt {
                             bt.reclaim(g).await.unwrap_or_else(|e| {
@@ -1454,11 +1457,11 @@ impl Database {
                         // The item has left the queue either way: freed,
                         // leaked by the failure above, or dropped because
                         // the tree it belonged to is already gone
-                        count.fetch_sub(1, atomic::Ordering::AcqRel);
+                        backlog.free(&g);
                     }
                 }),
         );
-        Reclaimer::new(tx, pending)
+        reclaim
     }
 
     /// Pins the current version: no node reachable from it is freed until
@@ -1697,6 +1700,8 @@ pub struct DatabaseStats {
     /// For a persistent database this counts every global in the registry
     /// from the moment it opens, not only the ones accessed since.
     pub root_count: usize,
+    /// Published versions, the oldest pin and the garbage it holds back.
+    pub versions: VersionStats,
     /// B-tree statistics (requires `debug` feature; zeros otherwise).
     pub btree: BTreeStats,
     /// Dirty page statistics (persistent DBs only).
@@ -2563,6 +2568,8 @@ mod tests {
                 assert!(bt.resolve_node(id).is_some(), "{id:?}");
             });
             assert_eq!(chain.pending(), 0, "released while `v0` was pinned");
+            #[cfg(feature = "debug")]
+            assert_eq!(bt.stats().await.node_count, new.len() + gone.len());
 
             drop(pin);
             time::timeout(
@@ -2584,6 +2591,73 @@ mod tests {
                 assert!(bt.resolve_node(id).is_some(), "{id:?}");
             });
             assert_eq!(bt.node_count(), new.len());
+            #[cfg(feature = "debug")]
+            assert_eq!(bt.stats().await.node_count, new.len());
+        }
+
+        /// A `collect` stream held open while `1000` commits publish shows
+        /// in `DatabaseStats` as an oldest pin `1000` commits behind that
+        /// keeps every version since alive along with the nodes they
+        /// retired, all of which go once the stream is dropped.
+        #[tokio::test]
+        async fn a_held_stream_is_visible() {
+            const N: i64 = 1000;
+            let k = N.unsigned_abs();
+            let db = Database::in_memory().await.unwrap();
+            let name = global!("A");
+            let n = name.clone();
+            db.transaction(|txn| async move {
+                txn.set(&n, &key![0], value!(0)).await
+            })
+            .await
+            .unwrap();
+
+            let idle = db.debug().await.versions;
+            assert_eq!(idle.live, 1);
+            assert_eq!(idle.lag, 0);
+
+            let mut s = db.collect(&name, Scan::forward(..)).await.unwrap();
+            assert_eq!(s.next().await.unwrap().unwrap(), (key![0], value!(0)));
+
+            stream::iter(1..=N)
+                .for_each(|i| {
+                    let n = name.clone();
+                    let db = &db;
+                    async move {
+                        db.transaction(|txn| async move {
+                            txn.set(&n, &key![i], value!(i)).await
+                        })
+                        .await
+                        .unwrap()
+                    }
+                })
+                .await;
+
+            let held = db.debug().await.versions;
+            assert_eq!(held.live, k + 1);
+            assert_eq!(held.oldest_ts, idle.oldest_ts);
+            assert_eq!(held.lag, k);
+            assert_ne!(held.unreclaimed_nodes, 0);
+
+            drop(s);
+            time::timeout(
+                Duration::from_secs(5),
+                stream::repeat(())
+                    .then(|_| db.debug())
+                    .take_while(|st| {
+                        future::ready(
+                            st.versions.unreclaimed_nodes != 0
+                                || st.versions.unreclaimed_subtrees != 0,
+                        )
+                    })
+                    .for_each(|_| task::yield_now()),
+            )
+            .await
+            .unwrap();
+            let freed = db.debug().await.versions;
+            assert_eq!(freed.live, 1);
+            assert_eq!(freed.lag, 0);
+            assert_eq!(freed.oldest_ts, idle.oldest_ts + k);
         }
     }
 
